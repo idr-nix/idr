@@ -1,4 +1,6 @@
 top: {lib, ...}: {
+  imports = top.idr-lib.importApplyAll top [./checks/resources.nix];
+
   flake.modules.service.livekit-sip-resources = lib.modules.importApply ./service-module.nix top;
 
   perSystem = {

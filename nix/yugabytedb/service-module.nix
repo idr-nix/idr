@@ -14,10 +14,11 @@ top: {
   unit = config.systemd.unitName;
   name = "idr-yugabytedb-${unit}";
   # A user's name has at most 31 characters.
-  user =
-    if builtins.stringLength name <= 31
-    then name
-    else "idr-yb-${builtins.substring 0 24 (builtins.hashString "sha256" unit)}";
+  user = top.idr-lib.boundedName {
+    prefix = "idr-yb-";
+    name = unit;
+    preferred = name;
+  };
   state = "/var/lib/${name}";
   runtime = "/run/${name}";
 

@@ -15,44 +15,50 @@ read. The [member](../etcd/admission/README.md) exports the public part of
 its generated WireGuard identity. Give each group its own SOPS file.
 
 ```nix
-# Alpha
+# nix/role/etcd/nixos-module.nix, enabled on Alpha
 top: {config, lib, ...}: let
+  meta = top.self.idr.meta.roles.etcd;
+  cfg = config.idr.roles.${meta.name};
   machines = top.self.nixosConfigurations;
-  member = config.system.services.etcd-main.idr.etcd;
+  member = config.system.services."etcd-main-${meta.id}".idr.etcd;
 in {
+  # ... generated role declarations
   imports = with top.inputs.idr.modules.nixos; [etcd mesh];
-  idr.connectivity.lan.advertise = true;
-  idr.network.wireguardMTU.enable = true;
-  disko.devices.zpool.p1.datasets.etcd-main.type = "zfs_fs";
-  system.services.etcd-main = {
-    imports = [top.inputs.idr.modules.service.etcd];
-    idr.dataDirs.default = {path = "/p1/etcd-main"; requiredMount = true;};
-    idr.etcd = {
-      mode = "host";
-      cluster = "main";
-      name = "alpha";
-      clusterToken = "example-main";
-      clientNetwork.privateKey = {
-        sopsFile = ./member.enc.json;
-        key = "private";
-        generate.wireguard = {};
-        rotate = null;
+
+  config = lib.mkIf cfg.enable {
+    idr.connectivity.lan.advertise = true;
+    idr.network.wireguardMTU.enable = true;
+    disko.devices.zpool.p1.datasets."etcd-main-${meta.id}".type = "zfs_fs";
+    system.services."etcd-main-${meta.id}" = {
+      imports = [top.inputs.idr.modules.service.etcd];
+      idr.dataDirs.default = {path = "/p1/etcd-main-${meta.id}"; requiredMount = true;};
+      idr.etcd = {
+        mode = "host";
+        cluster = "main";
+        name = "alpha";
+        clusterToken = "example-main";
+        clientNetwork.privateKey = {
+          sopsFile = ./member.enc.json;
+          key = "private";
+          generate.wireguard = {};
+          rotate = null;
+        };
+        clients.beta.psk = {sopsFile = ./beta.enc.json; key = "psk"; generate.wireguard.psk = true;};
+        clients.gamma.psk = {sopsFile = ./gamma.enc.json; key = "psk"; generate.wireguard.psk = true;};
       };
-      clients.beta.psk = {sopsFile = ./beta.enc.json; key = "psk"; generate.wireguard.psk = true;};
-      clients.gamma.psk = {sopsFile = ./gamma.enc.json; key = "psk"; generate.wireguard.psk = true;};
     };
-  };
-  idr.etcd.clusters.main.rbac = lib.mkMerge [
-    {rootPassword = {sopsFile = ./member.enc.json; key = "root"; generate.password = {}; rotate = null;};}
-    (top.idr-lib.meshRbac "main" machines)
-  ];
-  idr.mesh = {
-    enable = true;
-    etcd.main = {
-      ipv6Prefix = "fddf:31c2:9a73";
-      endpoints.alpha = member.localEndpoint;
-      username = "alpha-mesh";
-      password = {sopsFile = ./alpha.enc.json; key = "mesh"; generate.password = {}; rotate = null;};
+    idr.etcd.clusters.main.rbac = lib.mkMerge [
+      {rootPassword = {sopsFile = ./member.enc.json; key = "root"; generate.password = {}; rotate = null;};}
+      (top.idr-lib.meshRbac "main" machines)
+    ];
+    idr.mesh = {
+      enable = true;
+      etcd.main = {
+        ipv6Prefix = "fddf:31c2:9a73";
+        endpoints.alpha = member.localEndpoint;
+        username = "alpha-mesh";
+        password = {sopsFile = ./alpha.enc.json; key = "mesh"; generate.password = {}; rotate = null;};
+      };
     };
   };
 }
@@ -67,7 +73,7 @@ filesystem. Enter the project's development shell to create Alpha's
 # Beta
 top: {...}: let
   host = top.self.nixosConfigurations.alpha.config;
-  member = host.system.services.etcd-main.idr.etcd;
+  member = host.system.services."etcd-main-${top.self.idr.meta.roles.etcd.id}".idr.etcd;
 in {
   imports = [top.inputs.idr.modules.nixos.mesh];
   idr.network.wireguardMTU.enable = true;
@@ -119,7 +125,7 @@ enables connectivity itself.
 ```nix
 # Beta, for an optional server on a machine called public
 top: {...}: let
-  server = top.self.nixosConfigurations.public.config.system.services.connectivity;
+  server = top.self.nixosConfigurations.public.config.system.services."connectivity-${top.self.idr.meta.roles.connectivity.id}";
 in {
   imports = [top.inputs.idr.modules.nixos.connectivity];
   idr.connectivity = {
@@ -145,7 +151,7 @@ single setting such as `idr.connectivity.stun.public.enable = false`.
 # Beta
 top: {...}: let
   endpoints = name: let
-    server = top.self.nixosConfigurations.${name}.config.system.services.connectivity;
+    server = top.self.nixosConfigurations.${name}.config.system.services."connectivity-${top.self.idr.meta.roles.connectivity.id}";
   in server.idr.connectivity.clients.beta.endpoints;
   east = endpoints "public-east";
   west = endpoints "public-west";
@@ -345,7 +351,10 @@ The application must authenticate the sender of each vote and protect
 its contents.
 
 ```nix
+# nix/role/votes/nixos-module.nix
 top: {config, lib, ...}: let
+  meta = top.self.idr.meta.roles.votes;
+  cfg = config.idr.roles.${meta.name};
   members = {
     "111111111111" = ["192.0.2.11" "2001:db8:1::11"];
     "222222222222" = ["192.0.2.12" "2001:db8:1::12"];
@@ -353,20 +362,24 @@ top: {config, lib, ...}: let
   };
   me = config.idr.preset.base.id;
   grant = {
-    psk = config.idr.secrets.votes;
+    psk = config.idr.secrets."votes-${meta.id}";
     ports = [7000];
   };
 in {
   imports = [top.inputs.idr.modules.nixos.connectivity];
-  idr.secrets.votes = {sopsFile = ./votes.enc.json; key = "psk"; generate.wireguard.psk = true;};
-  idr.connectivity = {
-    enable = true;
-    ipv4Prefix = "10.249";
-    ipv6Prefix = "fd72:069c:42ae";
-    publish."votes-${me}" = grant;
-    peers = lib.mapAttrs' (id: addresses:
-      lib.nameValuePair "votes-${id}" (grant // {inherit addresses;})
-    ) (removeAttrs members [me]);
+  # ... generated role declarations
+
+  config = lib.mkIf cfg.enable {
+    idr.secrets."votes-${meta.id}" = {sopsFile = ./votes.enc.json; key = "psk"; generate.wireguard.psk = true;};
+    idr.connectivity = {
+      enable = true;
+      ipv4Prefix = "10.249";
+      ipv6Prefix = "fd72:069c:42ae";
+      publish."votes-${me}-${meta.id}" = grant;
+      peers = lib.mapAttrs' (id: addresses:
+        lib.nameValuePair "votes-${id}-${meta.id}" (grant // {inherit addresses;})
+      ) (removeAttrs members [me]);
+    };
   };
 }
 ```
@@ -386,8 +399,8 @@ For example, on the first machine the file might contain
 {
   "version": 1,
   "peers": {
-    "votes-222222222222": ["fd72:69c:42ae:8a11:be42:ec14:58fa:28a8"],
-    "votes-333333333333": ["10.249.7.19"]
+    "votes-222222222222-<role-id>": ["fd72:69c:42ae:8a11:be42:ec14:58fa:28a8"],
+    "votes-333333333333-<role-id>": ["10.249.7.19"]
   }
 }
 ```

@@ -7,19 +7,27 @@ The application sends bytes to `clamd` and decides what to do with the result.
 
 Enable the same role on two machines with separate
 [persistent directories](../systemd/README.md#data-directories-of-modular-services).
-Each scanner starts from a local copy of the signatures. Use the same
-`antivirusId` on both machines and the application's mesh ID for `uploadsId`.
+Each scanner starts from a local copy of the signatures. The roles declare
+their services' mesh IDs in their [metadata](../../docs/mk-role.md#role-metadata).
+
+```nix
+# nix/role/antivirus/flake-module.nix
+idr.meta.roles.antivirus.antivirusId = "222222222222";
+
+# nix/role/uploads/flake-module.nix
+idr.meta.roles.uploads.uploadsId = "333333333333";
+```
 
 ```nix
 # In the antivirus role on machines with /persist
-system.services.antivirus = {
+system.services."antivirus-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.clamav];
   idr.mesh = {
-    id = antivirusId;
+    id = meta.antivirusId;
     rolling.enable = true;
   };
   idr.dataDirs.default = {
-    path = "/persist/antivirus";
+    path = "/persist/antivirus-${meta.id}";
     requiredMount = "/persist";
   };
   idr.clamav = {
@@ -31,7 +39,7 @@ system.services.antivirus = {
       AlertEncrypted = true;
     };
     clients.uploads = {
-      meshId = uploadsId;
+      meshId = top.self.idr.meta.roles.uploads.uploadsId;
       psk = {
         sopsFile = ./uploads.enc.json;
         key = "psk";
@@ -81,23 +89,23 @@ instead, use an existing [Envoy egress](../envoy/README.md#gateways) with
 uplink DNS and a route to TCP port 443.
 
 ```nix
-# In the antivirus role, alongside feed.seed
-system.services.antivirus = {
-  imports = [top.inputs.idr.modules.service.envoy-gateways];
-  idr.envoy.gateways.outbound = {
-    id = egressId;
-    psk = {sopsFile = ./mirror.enc.json; key = "psk"; generate.wireguard.psk = true;};
-    egress.hosts = ["mirror.example.com:443"];
-  };
-  idr.clamav.feed = {
-    interval = "4h";
-    settings.PrivateMirror = "https://mirror.example.com";
-  };
+# In the antivirus service, alongside feed.seed
+imports = [top.inputs.idr.modules.service.envoy-gateways];
+idr.envoy.gateways.outbound = {
+  id = top.self.idr.meta.roles.egress.egressId;
+  psk = {sopsFile = ./mirror.enc.json; key = "psk"; generate.wireguard.psk = true;};
+  egress.hosts = ["mirror.example.com:443"];
 };
+idr.clamav.feed = {
+  interval = "4h";
+  settings.PrivateMirror = "https://mirror.example.com";
+};
+```
 
-# In the egress role
-system.services.egress.imports = [
-  top.self.nixosConfigurations.av1.config.system.services.antivirus.idr.envoy.gateways.outbound.module
+```nix
+# In the egress service
+imports = [
+  top.self.nixosConfigurations.av1.config.system.services."antivirus-${top.self.idr.meta.roles.antivirus.id}".idr.envoy.gateways.outbound.module
 ];
 ```
 
@@ -121,12 +129,12 @@ each ClamAV service you import in one application.
 
 ```nix
 # In the uploads role
-system.services.uploads = {config, ...}: let
-  antivirus = top.self.nixosConfigurations.av1.config.system.services.antivirus;
+system.services."uploads-${meta.id}" = {config, ...}: let
+  antivirus = top.self.nixosConfigurations.av1.config.system.services."antivirus-${top.self.idr.meta.roles.antivirus.id}";
   scanner = config.idr.clamav-client.uploads;
 in {
   imports = [antivirus.idr.clamav.clients.uploads.module];
-  idr.mesh.id = uploadsId;
+  idr.mesh.id = meta.uploadsId;
   # ... the upload process
   systemd.service.environment = {
     CLAMAV_HOST = scanner.host;
@@ -144,8 +152,8 @@ Use [`INSTREAM`](https://docs.clamav.net/manual/Usage/ClamdProtocol.html#instrea
 to send the exact version of the file awaiting release. The scanner needs
 no access to the upload directory or bucket. Its TCP protocol has no
 authentication of its own. Grant access only to trusted clients. The mesh
-encrypts connections and resolves `<antivirusId>.mesh` to ready scanners
-on TCP port 3310 by default.
+encrypts connections and resolves `<id>.mesh`, with the scanners' ID, to
+ready scanners on TCP port 3310 by default.
 
 Release only that version after an `OK` reply. Block detected content.
 Keep a file pending on a timeout, error or incomplete scan. If a connection
@@ -160,30 +168,29 @@ and temporary rejection on scan failure. Configure the mail gateway to
 honor these actions.
 
 ```nix
-# In the antivirus role
-system.services.antivirus.idr.clamav.clients.scan = {
-  meshId = scanId;
+# In the antivirus service
+idr.clamav.clients.scan = {
+  meshId = top.self.idr.meta.roles.scan.scanId;
   psk = {sopsFile = ./scan.enc.json; key = "psk"; generate.wireguard.psk = true;};
 };
 
-# In the Rspamd role
-system.services.scan = {config, ...}: let
-  antivirus = top.self.nixosConfigurations.av1.config.system.services.antivirus;
-  scanner = config.idr.clamav-client.scan;
-in {
-  imports = [antivirus.idr.clamav.clients.scan.module];
-  idr.rspamd.local = {
-    "antivirus.conf".clamav = {
-      type = "clamav";
-      symbol = "CLAM_VIRUS";
-      action = "reject";
-      servers = "${scanner.host}:${toString scanner.port}";
-    };
-    "force_actions.conf".rules.SCAN_FAILED = {
-      expression = "CLAM_VIRUS_FAIL";
-      action = "soft reject";
-      honor_action = ["reject"];
-    };
+# In the scan service, written as {config, ...}: { ... }
+imports = [
+  top.self.nixosConfigurations.av1.config.system.services."antivirus-${top.self.idr.meta.roles.antivirus.id}".idr.clamav.clients.scan.module
+];
+idr.rspamd.local = {
+  "antivirus.conf".clamav = let
+    scanner = config.idr.clamav-client.scan;
+  in {
+    type = "clamav";
+    symbol = "CLAM_VIRUS";
+    action = "reject";
+    servers = "${scanner.host}:${toString scanner.port}";
+  };
+  "force_actions.conf".rules.SCAN_FAILED = {
+    expression = "CLAM_VIRUS_FAIL";
+    action = "soft reject";
+    honor_action = ["reject"];
   };
 };
 ```
@@ -196,19 +203,23 @@ Share the socket with a trusted process through a
 [private group](../private-groups/README.md).
 
 ```nix
-# In a role with /persist, config is the machine configuration
-idr.privateGroups = [{name = "scan-clients"; owner = "local antivirus";}];
-system.services.antivirus = {
+# In the uploads role with /persist, in place of its service above. Here config
+# is the machine's.
+idr.privateGroups = [{name = "scan-clients-${meta.id}"; owner = "local antivirus";}];
+system.services."antivirus-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.clamav];
-  idr.dataDirs.default = {path = "/persist/antivirus"; requiredMount = "/persist";};
+  idr.dataDirs.default = {path = "/persist/antivirus-${meta.id}"; requiredMount = "/persist";};
   idr.clamav = {
     feed.seed = top.inputs.clamav-seed.outPath;
-    settings.LocalSocketGroup = "scan-clients";
+    settings.LocalSocketGroup = "scan-clients-${meta.id}";
   };
 };
-system.services.uploads.systemd.service = {
-  serviceConfig.SupplementaryGroups = ["scan-clients"];
-  environment.CLAMAV_SOCKET = config.system.services.antivirus.idr.clamav.socket;
+system.services."uploads-${meta.id}" = {
+  # ... the upload process
+  systemd.service = {
+    serviceConfig.SupplementaryGroups = ["scan-clients-${meta.id}"];
+    environment.CLAMAV_SOCKET = config.system.services."antivirus-${meta.id}".idr.clamav.socket;
+  };
 };
 ```
 

@@ -1,4 +1,8 @@
-_: {lib, ...}: {
+top: {lib, ...}: {
+  imports = top.idr-lib.importModules ./checks top;
+
+  flake.modules.service.kubernetes-ceph-csi = lib.modules.importApply ./service-module.nix top;
+  flake.modules.nixos.kubernetes-ceph-csi = lib.modules.importApply ./nixos-module.nix top;
   perSystem = {
     pkgs,
     system,

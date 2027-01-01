@@ -86,6 +86,26 @@
       idr.mesh.id = "444444444444";
     };
   };
+  # One PSK written in place for several clients of one peer, as a module
+  # with a list of clients takes it.
+  severalClients = hostWith {
+    app = {config, ...}: {
+      imports = [top.self.modules.service.mesh];
+      options.clients = lib.mkOption {type = lib.types.attrsOf top.idr-lib.types.secret;};
+      config = {
+        clients = lib.genAttrs ["first" "second"] (_: {
+          sopsFile = role + "/psk.enc.json";
+          key = "psk";
+          generate.wireguard.psk = true;
+        });
+        idr.mesh = {
+          id = "222222222222";
+          peers."555555555555".psk = lib.mkMerge (lib.attrValues config.clients);
+        };
+        process.argv = ["true"];
+      };
+    };
+  };
   rulesFor = host:
     (top.inputs.flake-parts.lib.mkFlake {
         inputs = {
@@ -101,8 +121,10 @@
         imports = [
           (lib.modules.importApply ../../idr/sops/flake-module.nix top)
           (lib.modules.importApply ../../idr/certs/flake-module.nix top)
+          (lib.modules.importApply ../../idr/roles/flake-module.nix top)
         ];
         systems = [];
+        idr.meta.roles.app.id = "a1b2c3d4e5f6";
         # A certificate that no machine of the project uses.
         idr.secrets.tls-issued = {
           sopsFile = role + "/issued.enc.json";
@@ -134,6 +156,7 @@ in
   && lib.assertMsg (generated unlisted.system.services.app "444444444444"
     == [{wireguard.psk = true;}]
     && generated localGateway.system.services.egress "222222222222" == [{wireguard.psk = true;}]) "Both machines must ask for a PSK written in place with the same generator."
+  && lib.assertMsg (generated severalClients.system.services.app "555555555555" == [{wireguard.psk = true;}]) "A peer that takes one PSK written in place for several clients must still ask for its generator."
   && lib.assertMsg (builtins.elem (rule "certs.enc.json" [(key ./fixtures/gateway-host.json)]) rules) "A gateway's certificate must be readable by the machines its declaration lists, and only them."
   && lib.assertMsg (builtins.elem (keyRule [(key ./fixtures/gateway-host.json)]) rules) "A nested gateway input must be readable by an explicitly listed machine of another project."
   && lib.assertMsg (lib.all (entry: entry.rule.path_regex != (keyRule []).rule.path_regex) (rulesFor unlisted)) "An unlisted external gateway must not add a sharing rule for the nested input."

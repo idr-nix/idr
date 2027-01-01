@@ -7,26 +7,38 @@ initial namespace.
 
 ### PostgreSQL
 
-Run the database role on three machines with separate datasets. Set up
-a dedicated mesh etcd service and backups as in the PostgreSQL guide.
-Use its mesh ID as `storeId` and share the client PSK between the two services.
+Run the `history` role on three machines with separate datasets. Set up
+a dedicated mesh etcd service, here `history-store`, and backups as in the
+PostgreSQL guide. Share the client PSK between the two services. The roles
+declare their services' mesh IDs in their
+[metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-# In the database role
-system.services.history = {
+# nix/role/history/flake-module.nix
+idr.meta.roles.history.historyId = "aaaaaaaaaaaa";
+idr.meta.roles.history.historyStoreId = "bbbbbbbbbbbb";
+
+# nix/role/messages/flake-module.nix
+idr.meta.roles.messages.messagesId = "cccccccccccc";
+```
+
+```nix
+# In the history role
+disko.devices.zpool.p1.datasets."history-${meta.id}".type = "zfs_fs";
+system.services."history-${meta.id}" = {
   imports = [
     top.inputs.idr.modules.service.postgresql
     top.inputs.idr.modules.service.documentdb
   ];
   idr.mesh = {
-    inherit id;
-    peers.${storeId}.psk = {sopsFile = ./store-client.enc.json; key = "psk"; generate.wireguard.psk = true;};
-    peers.${id}.psk = {sopsFile = ./members.enc.json; key = "psk"; generate.wireguard.psk = true;};
+    id = meta.historyId;
+    peers.${meta.historyStoreId}.psk = {sopsFile = ./store-client.enc.json; key = "psk"; generate.wireguard.psk = true;};
+    peers.${meta.historyId}.psk = {sopsFile = ./members.enc.json; key = "psk"; generate.wireguard.psk = true;};
     tls.caSecret = {sopsFile = ./members.enc.json; key = "ca"; generate.random = {};};
   };
-  idr.dataDirs.default = {path = "/p1/history"; requiredMount = true;};
+  idr.dataDirs.default = {path = "/p1/history-${meta.id}"; requiredMount = true;};
   idr.postgresql = {
-    etcd.meshId = storeId;
+    etcd.meshId = meta.historyStoreId;
     databases.postgres.sql = ''
       SELECT documentdb_api.create_collection('messages', 'events');
     '';
@@ -34,7 +46,7 @@ system.services.history = {
   idr.documentdb = {
     backend = "postgresql";
     clients.messages = {
-      meshId = top.self.nixosConfigurations.messages-1.config.system.services.messages.idr.mesh.id;
+      meshId = top.self.idr.meta.roles.messages.messagesId;
       psk = {sopsFile = ./messages.enc.json; key = "psk"; generate.wireguard.psk = true;};
       password = {sopsFile = ./messages.enc.json; key = "password"; generate.password = {}; rotate = null;};
       access = "readWriteAnyDatabase";
@@ -63,15 +75,15 @@ Applications that rely on MongoDB's result metadata need native MongoDB.
 ### Applications
 
 ```nix
-# In the application role
-system.services.messages = {config, ...}: let
-  server = top.self.nixosConfigurations.db1.config.system.services.history;
+# In the messages role
+system.services."messages-${meta.id}" = {config, ...}: let
+  server = top.self.nixosConfigurations.db1.config.system.services."history-${top.self.idr.meta.roles.history.id}";
   client = config.idr.documentdb-client.messages;
 in {
   imports = [
     server.idr.documentdb.clients.messages.module
   ];
-  idr.mesh.id = id;
+  idr.mesh.id = meta.messagesId;
   systemd.service.environment = {
     MONGODB_URI = client.url;
     MONGODB_USER = client.user;
@@ -111,11 +123,15 @@ its placement and backup settings. Add the DocumentDB module and the
 mesh CA as above. Use the following backend settings in the service.
 
 ```nix
-system.services.history.idr.documentdb = {
+# nix/role/reports/flake-module.nix
+idr.meta.roles.reports.reportsId = "dddddddddddd";
+
+# In the history service on YugabyteDB, in place of idr.documentdb above
+idr.documentdb = {
   backend = "yugabytedb";
   allowPreview = true;
   clients.reports = {
-    meshId = top.self.nixosConfigurations.reports-1.config.system.services.reports.idr.mesh.id;
+    meshId = top.self.idr.meta.roles.reports.reportsId;
     psk = {sopsFile = ./reports.enc.json; key = "psk"; generate.wireguard.psk = true;};
     password = {sopsFile = ./reports.enc.json; key = "password"; generate.password = {}; rotate = null;};
     access = "readAnyDatabase";
@@ -136,23 +152,27 @@ YugabyteDB trusts the extension's local SQL connections. Give applications
 only the MongoDB port through a [socket proxy](../network/README.md#proxy-individual-sockets).
 
 ```nix
-# In the role
+# In the messages role, in place of the service above
 {
+  disko.devices.zpool.p1.datasets."history-${meta.id}".type = "zfs_fs";
   idr.network.namespaces = {
-    history = {};
-    messages.links.history.proxies.documents = {
+    "history-${meta.id}" = {};
+    "messages-${meta.id}".links."history-${meta.id}".proxies.documents = {
       listen = "127.0.0.1:10260";
       target = "127.0.0.1:10260";
     };
   };
-  system.services.messages.idr.network.join = "messages";
-  system.services.history = {
+  system.services."messages-${meta.id}" = {
+    idr.network.join = "messages-${meta.id}";
+    # ... the application's process and unit settings
+  };
+  system.services."history-${meta.id}" = {
     imports = [
       top.inputs.idr.modules.service.postgresql
       top.inputs.idr.modules.service.documentdb
     ];
-    idr.network.join = "history";
-    idr.dataDirs.default = {path = "/p1/history"; requiredMount = true;};
+    idr.network.join = "history-${meta.id}";
+    idr.dataDirs.default = {path = "/p1/history-${meta.id}"; requiredMount = true;};
     idr.documentdb = {
       backend = "postgresql";
       users.messages = {
@@ -183,7 +203,8 @@ For a personal login, give the same password and access options as for
 a client, without a mesh peer.
 
 ```nix
-system.services.history.idr.documentdb.users.alice = {
+# In the history service
+idr.documentdb.users.alice = {
   password = {sopsFile = ./alice.enc.json; key = "password"; generate.password = {}; rotate = null;};
   access = "readAnyDatabase";
 };

@@ -11,61 +11,75 @@ reopens each worker once it is Ready again. The controller also
 
 Run the controller on the mesh. This role reads the identities of the workers
 from the cluster's [enrollment registry](../kubernetes-enrollment/README.md).
+It declares the controller's mesh ID in its
+[metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-# In the cluster administration role
-top: {...}: let
-  psk = key: {sopsFile = ./maintenance.enc.json; inherit key; generate.wireguard.psk = true;};
+# nix/role/administration/flake-module.nix
+idr.meta.roles.administration.maintenanceId = "dddddddddddd";
+```
+
+```nix
+# In the administration role
+top: {config, lib, pkgs, ...}: let
+  roles = top.self.idr.meta.roles;
+  meta = roles.administration;
+  cfg = config.idr.roles.${meta.name};
+  maintenancePsk = key: {sopsFile = ./maintenance.enc.json; inherit key; generate.wireguard.psk = true;};
   username = "blue:drain";
-  root = top.config.idr.secrets."kube-<id>".certificate.caBundle;
+  root = top.config.idr.secrets."kube-${roles.kube-ca.id}".certificate.caBundle;
 in {
+  # ... generated role declarations
   imports = [top.inputs.idr.modules.nixos.certificates];
-  system.services.maintenance = {config, ...}: let
-    inherit (config.idr.certificates.cluster) issue;
-    api = {
-      server = "https://aaaaaaaaaaaa.mesh:6443";
-      caFile = root;
-      client = issue.drain;
-    };
-  in {
-    imports = with top.inputs.idr.modules.service; [
-      kubernetes-drain-controller
-      kubernetes-enrollment-reader
-      certificates
-    ];
-    idr.certificates.cluster = {
-      id = "777777777777";
-      psk = psk "ca-psk";
-      rootCertificate = root;
-      issue = {
-        https.domains = ["dddddddddddd.mesh"];
-        drain.client.commonName = username;
+
+  config = lib.mkIf cfg.enable {
+    system.services."maintenance-${meta.id}" = {config, ...}: let
+      inherit (config.idr.certificates.cluster) issue;
+      api = {
+        server = "https://${roles.control.apiId}.mesh:6443";
+        caFile = root;
+        client = issue.drain;
       };
-    };
-    idr.mesh = {
-      id = "dddddddddddd";
-      peers."aaaaaaaaaaaa".psk = psk "api-psk";
-      peers."222222222222" = {
-        psk = {sopsFile = ./workers.enc.json; key = "drain-peer"; generate.wireguard.psk = true;};
-        inbound.drain = {proto = "tcp"; port = 9444;};
+    in {
+      imports = with top.inputs.idr.modules.service; [
+        kubernetes-drain-controller
+        kubernetes-enrollment-reader
+        certificates
+      ];
+      idr.certificates.cluster = {
+        id = roles.control.caId;
+        psk = maintenancePsk "ca-psk";
+        rootCertificate = root;
+        issue = {
+          https.domains = ["${meta.maintenanceId}.mesh"];
+          drain.client.commonName = username;
+        };
       };
-    };
-    idr.kubernetes-enrollment-reader = {
-      inherit api username;
-      cluster = "blue";
-    };
-    idr.kubernetes-drain-controller = {
-      inherit api username;
-      inherit (config.idr.kubernetes-enrollment-reader) bindingCommand;
-      port = 9444;
-      serving = issue.https;
-      maxConcurrentTurns = 1;
+      idr.mesh = {
+        id = meta.maintenanceId;
+        peers.${roles.control.apiId}.psk = maintenancePsk "api-psk";
+        peers.${roles.workers.poolId} = {
+          psk = {sopsFile = ./workers.enc.json; key = "drain-peer"; generate.wireguard.psk = true;};
+          inbound.drain = {proto = "tcp"; port = 9444;};
+        };
+      };
+      idr.kubernetes-enrollment-reader = {
+        inherit api username;
+        cluster = "blue";
+      };
+      idr.kubernetes-drain-controller = {
+        inherit api username;
+        inherit (config.idr.kubernetes-enrollment-reader) bindingCommand;
+        port = 9444;
+        serving = issue.https;
+        maxConcurrentTurns = 1;
+      };
     };
   };
 }
 ```
 
-The [bootstrap role](../kubernetes-bootstrap/README.md#the-administration-role)
+The [bootstrap service](../kubernetes-bootstrap/README.md#the-administration-role)
 installs the `resources` of both services and takes the controller's
 `isolation` and `infrastructure`. Name the controller's user in `maintenance`
 of the [state declaration](../kubernetes-state/README.md), which admits it to
@@ -181,12 +195,10 @@ workers its account also needs an
 [exception from Pod isolation](../kubernetes-bootstrap/README.md#exceptions).
 
 ```nix
-# In the cluster administration role
-{
-  system.services.maintenance.idr.kubernetes-drain-controller.managedDaemonSets."operations/node-logs".hostPaths = {
-    varlog = "/var/log";
-  };
-}
+# In the maintenance service. With the add-ons, give both in a lib.mkMerge.
+idr.kubernetes-drain-controller.managedDaemonSets."operations/node-logs".hostPaths = {
+  varlog = "/var/log";
+};
 ```
 
 On its Pod template, set the annotation `idr.io/daemon-maintenance` to
@@ -204,22 +216,18 @@ declarations describe them in `managedInfrastructure`. Leave these DaemonSets
 out of `managedDaemonSets`.
 
 ```nix
-# In the cluster administration role
-top: {pkgs, ...}: let
-  kv = top.idr-lib.kubevirt pkgs {
-    guests.guests = {};
-  };
-in {
-  system.services.maintenance.idr.kubernetes-drain-controller = {
-    inherit (kv) managedInfrastructure capabilities;
-    kubevirtNamespaces = builtins.attrNames kv.state.namespaces;
-  };
-}
+# In the `let` of the administration role, with control as in the bootstrap guide
+kv = control."initialize-${meta.id}".idr.kubevirt-cluster;
+
+# In the maintenance service
+idr.kubernetes-drain-controller = {
+  inherit (kv) managedInfrastructure capabilities;
+  kubevirtNamespaces = builtins.attrNames kv.state.namespaces;
+};
 ```
 
 Merge the maps of several declarations with `//` and their `capabilities`
-with `++`. In bootstrap, put the controller's `infrastructure` after
-KubeVirt's, since it protects KubeVirt's objects during a migration.
+with `++`.
 
 For a custom driver, design the worker's `capabilities`, `releaseChecks`
 and `restageChecks` under `idr.kubernetes-drain` to read local files or
@@ -387,25 +395,21 @@ To add a capability of your own, give the worker a command that tests it and
 allow the name on the controller.
 
 ```nix
-# In the worker role
-{pkgs, ...}: {
-  system.services.pool.idr.kubernetes-drain.capabilities.fast-disk = [
-    (pkgs.writers.writeNu "fast-disk" ''
-      if not ("/dev/disk/by-label/fast" | path exists) {
-        print --stderr "no fast disk"
-        exit 1
-      }
-      print "v1"
-    '')
-  ];
-}
+# In the pool service of the workers role, whose module takes pkgs as an argument
+idr.kubernetes-drain.capabilities.fast-disk = [
+  (pkgs.writers.writeNu "fast-disk" ''
+    if not ("/dev/disk/by-label/fast" | path exists) {
+      print --stderr "no fast disk"
+      exit 1
+    }
+    print "v1"
+  '')
+];
 ```
 
 ```nix
-# In the cluster administration role
-{
-  system.services.maintenance.idr.kubernetes-drain-controller.capabilities = ["fast-disk"];
-}
+# In the maintenance service
+idr.kubernetes-drain-controller.capabilities = ["fast-disk"];
 ```
 
 The output is the label's value. Exit status 1 removes the label, and 75 means
@@ -471,18 +475,25 @@ does. Otherwise such a volume blocks the Pod's move.
 
 To take a worker out of service for good, add its Node name to the registrar's
 [`retired`](../kubernetes-enrollment/README.md#retirement). Pass that list to
-the machine under the worker's service name, here `pool`, even if the same
-deployment removes that service. Deploy both roles together, in any order.
+the machine under the worker's service name, here `pool-<role-id>`, even if the
+same deployment removes that service. Deploy both roles together, in any order.
 Start a replacement first if the remaining workers lack room for
 its Pods: a guest that no other worker can host stays off until one can. Copy
 local volumes that you want to keep.
 
 ```nix
-# In the worker role
-top: {...}: let
-  registrar = top.self.nixosConfigurations.control.config.system.services.reg.idr.kubernetes-registrar;
+# In the workers role, as in the worker guide
+top: {config, lib, ...}: let
+  roles = top.self.idr.meta.roles;
+  meta = roles.workers;
+  cfg = config.idr.roles.${meta.name};
+  registrar = top.self.nixosConfigurations.control.config.system.services."reg-${roles.administration.id}".idr.kubernetes-registrar;
 in {
-  idr.kubernetes-drain.retire.pool = registrar.retired;
+  # ... generated role declarations
+
+  config = lib.mkIf cfg.enable {
+    idr.kubernetes-drain.retire."pool-${meta.id}" = registrar.retired;
+  };
 }
 ```
 

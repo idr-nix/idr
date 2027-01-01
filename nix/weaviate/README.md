@@ -3,16 +3,29 @@
 For high availability, run [Weaviate](https://docs.weaviate.io/weaviate)
 on three machines in the [service mesh](../mesh/README.md). Enable
 the same `catalog` role on each. The `admin` client manages collections
-and access, and `search` queries the vectors stored in `Notes`.
+and access, and `search` queries the vectors stored in `Notes`. The roles
+declare their services' mesh IDs in their
+[metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-# In the catalog role, adminId and searchId are the clients' mesh IDs.
+# nix/role/catalog/flake-module.nix
+idr.meta.roles.catalog.catalogId = "aaaaaaaaaaaa";
+
+# nix/role/admin/flake-module.nix
+idr.meta.roles.admin.adminId = "bbbbbbbbbbbb";
+
+# nix/role/search/flake-module.nix
+idr.meta.roles.search.searchId = "cccccccccccc";
+```
+
+```nix
+# In the catalog role
 config = lib.mkIf cfg.enable {
-  disko.devices.zpool.p1.datasets.catalog.type = "zfs_fs";
-  system.services.catalog = {config, ...}: {
+  disko.devices.zpool.p1.datasets."catalog-${meta.id}".type = "zfs_fs";
+  system.services."catalog-${meta.id}" = {config, ...}: {
     imports = [top.inputs.idr.modules.service.weaviate];
-    idr.mesh.id = id;
-    idr.dataDirs.default = {path = "/p1/catalog"; requiredMount = true;};
+    idr.mesh.id = meta.catalogId;
+    idr.dataDirs.default = {path = "/p1/catalog-${meta.id}"; requiredMount = true;};
     idr.weaviate = {
       cluster = {
         enable = true;
@@ -24,13 +37,13 @@ config = lib.mkIf cfg.enable {
         AUTOSCHEMA_ENABLED = false;
       };
       clients.admin = {
-        meshId = adminId;
+        meshId = top.self.idr.meta.roles.admin.adminId;
         user = "catalog-admin";
         psk = {sopsFile = ./admin.enc.json; key = "psk"; generate.wireguard.psk = true;};
         keys.first = {sopsFile = ./admin.enc.json; key = "api-key"; generate.random = {};};
       };
       clients.search = {
-        meshId = searchId;
+        meshId = top.self.idr.meta.roles.search.searchId;
         psk = {sopsFile = ./search.enc.json; key = "psk"; generate.wireguard.psk = true;};
         keys.first = {sopsFile = ./search.enc.json; key = "api-key"; generate.random = {};};
       };
@@ -59,8 +72,8 @@ checkout. Keep a SOPS file per client. Its machines can read the whole file.
 
 Give each member its own
 [persistent directory](../systemd/README.md#data-directories-of-modular-services).
-The example keeps the database under `/p1/catalog/data`. The first
-startup waits for all `cluster.voters` members of the Raft group for
+The example keeps the database under `/p1/catalog-<role-id>/data`. The
+first startup waits for all `cluster.voters` members of the Raft group for
 collection metadata. Keep a majority available after that.
 The [replication factor](https://docs.weaviate.io/deploy/configuration/replication)
 of `Notes` gives each shard three copies. Use `QUORUM` for reads and writes
@@ -74,12 +87,12 @@ API key from a file on each request.
 
 ```nix
 # In the search role
-system.services.search = {config, ...}: let
-  catalog = top.self.nixosConfigurations.db1.config.system.services.catalog;
+system.services."search-${meta.id}" = {config, ...}: let
+  catalog = top.self.nixosConfigurations.db1.config.system.services."catalog-${top.self.idr.meta.roles.catalog.id}";
   db = config.idr.weaviate-client.search;
 in {
   imports = [catalog.idr.weaviate.clients.search.module];
-  idr.mesh.id = searchId;
+  idr.mesh.id = meta.searchId;
   idr.weaviate-client.search.onChange = "none";
   # ... the search process
   systemd.service.environment = {
@@ -151,25 +164,23 @@ collection use a remote vectorizer through an [Envoy egress](../envoy/README.md#
 extend the database service as follows.
 
 ```nix
-# In the catalog role
-system.services.catalog = {
-  imports = [
-    top.inputs.idr.modules.service.weaviate
-    top.inputs.idr.modules.service.envoy-gateways
-  ];
-  idr.weaviate.settings = {
-    ENABLE_MODULES = "text2vec-openai";
-    OPENAI_APIKEY = {sopsFile = ./provider.enc.json; key = "api-key";};
-  };
-  idr.envoy.gateways.provider = {
-    id = egressId;
-    psk = {sopsFile = ./egress.enc.json; key = "psk"; generate.wireguard.psk = true;};
-    egress.hosts = ["api.openai.com:443"];
-  };
+# In the catalog service
+imports = [
+  top.inputs.idr.modules.service.weaviate
+  top.inputs.idr.modules.service.envoy-gateways
+];
+idr.weaviate.settings = {
+  ENABLE_MODULES = "text2vec-openai";
+  OPENAI_APIKEY = {sopsFile = ./provider.enc.json; key = "api-key";};
+};
+idr.envoy.gateways.provider = {
+  id = top.self.idr.meta.roles.egress.egressId;
+  psk = {sopsFile = ./egress.enc.json; key = "psk"; generate.wireguard.psk = true;};
+  egress.hosts = ["api.openai.com:443"];
 };
 ```
 
-Import `catalog.idr.envoy.gateways.provider.module` on the gateway
+Import the `catalog` service's `idr.envoy.gateways.provider.module` on the gateway
 and give it DNS and a route to the provider. Select `text2vec-openai`
 as the collection's vectorizer. When changing the provider key, keep
 the old one valid until all members have restarted with the new one.
@@ -184,7 +195,7 @@ the old key until they restart by turns at the end of that interval.
 Applications and the provisioner use only the current key.
 IDR requests each expiry restart once. Verify that the old key receives
 HTTP 401 on each member. On a member that still accepts it, run
-`systemctl restart catalog` once the others are ready.
+`systemctl restart catalog-<role-id>` once the others are ready.
 
 For a raw `AUTHENTICATION_APIKEY_ALLOWED_KEYS` list, stage both keys
 before switching callers. For `CLUSTER_BASIC_AUTH_PASSWORD`, keep
@@ -213,15 +224,32 @@ Keep `cluster.voters` fixed. It places no limit on the number of machines.
 Existing shards stay in place.
 
 The mesh generates an [instance name](../mesh/README.md#named-instances)
-at first start and keeps it in `/p1/catalog/instance-name.json`. To
-choose a fixed name, set
-`system.services.catalog.idr.mesh.instanceName = "catalog-04";` on that
-machine before first start. Give each such instance a unique name.
+at first start and keeps it in
+`/p1/catalog-<role-id>/instance-name.json`. To choose a fixed name, give
+the role an option for it and set that on the machine before first start.
+Give each such instance a unique name.
+
+```nix
+# In the catalog role, in options.idr.roles.${meta.name}
+instanceName = lib.mkOption {
+  type = lib.types.nullOr lib.types.str;
+  default = null;
+  description = "Name of this machine's instance, in place of a generated one.";
+};
+
+# In the catalog service
+idr.mesh.instanceName = lib.mkIf (cfg.instanceName != null) cfg.instanceName;
+```
+
+```nix
+# nix/machine/db4/configuration.nix
+idr.roles.${top.self.idr.meta.roles.catalog.name}.instanceName = "catalog-04";
+```
 
 Inspect `GET /v1/cluster/statistics` for Raft membership and
 `GET /v1/nodes?output=verbose` for shard placement. To replace a machine,
-stop its role and move the entire `/p1/catalog` directory to the
-replacement with the same instance name before starting it. Never
+stop its role and move the entire `/p1/catalog-<role-id>` directory to
+the replacement with the same instance name before starting it. Never
 give a member's name to a machine with empty storage.
 
 To retire a member permanently, first verify that no shards or namespaces
@@ -235,16 +263,17 @@ membership is stable again.
    [shared value](../mesh/README.md#shared-values) `weaviate-voters`,
    replace only the retiring entry in `members`. Use the new member's
    `name` as the key and `storage` as its value, both from
-   `/p1/catalog/data/.idr-weaviate.json`. Wait for the new revision to
-   reach every member. Restart the new member. In `GET /v1/cluster/statistics`,
-   check the leader's `raft.latestConfiguration`. The new member should
-   have `suffrage` 0 (voter).
+   `/p1/catalog-<role-id>/data/.idr-weaviate.json`. Wait for the new
+   revision to reach every member. Restart the new member. In
+   `GET /v1/cluster/statistics`, check the leader's
+   `raft.latestConfiguration`. The new member should have `suffrage` 0
+   (voter).
 2. Disable the retiring role. On a remaining member, run the following
    command as root, substituting the retired member's name. It uses the
    internal data port. Supply HTTP Basic credentials if configured.
 
    ```console
-   # nsenter --net=/run/idr-mesh-netns/catalog/namespace curl -fsS -g --json '{"node":"retired-name"}' 'http://[::1]:7947/v1/cluster/remove'
+   # nsenter --net=/run/idr-mesh-netns/catalog-<role-id>/namespace curl -fsS -g --json '{"node":"retired-name"}' 'http://[::1]:7947/v1/cluster/remove'
    ```
 
 3. Verify that the retired name is absent from Raft membership and
@@ -259,22 +288,22 @@ keep it with `idr.mesh.enable = false`. Put the database and its trusted
 client in a private [network namespace](../network/README.md#place-a-service).
 
 ```nix
-# In the role on a machine with /persist
+# In the catalog role, on a machine with /persist, in place of the service above
 config = lib.mkIf cfg.enable {
-  idr.network.namespaces.local-catalog = {};
-  system.services.catalog = {
+  idr.network.namespaces."local-catalog-${meta.id}" = {};
+  system.services."catalog-${meta.id}" = {
     imports = [top.inputs.idr.modules.service.weaviate];
-    idr.mesh = {inherit id; enable = false;};
-    idr.network.join = "local-catalog";
-    idr.dataDirs.default = {path = "/persist/catalog"; requiredMount = "/persist";};
+    idr.mesh = {id = meta.catalogId; enable = false;};
+    idr.network.join = "local-catalog-${meta.id}";
+    idr.dataDirs.default = {path = "/persist/catalog-${meta.id}"; requiredMount = "/persist";};
     idr.weaviate = {
       settings.AUTHORIZATION_RBAC_ROOT_USERS = "admin";
       clients.admin.keys.first = {sopsFile = ./admin.enc.json; key = "api-key"; generate.random = {};};
     };
   };
-  system.services.admin = {
-    imports = [config.system.services.catalog.idr.weaviate.clients.admin.module];
-    idr.network.join = "local-catalog";
+  system.services."admin-${meta.id}" = {
+    imports = [config.system.services."catalog-${meta.id}".idr.weaviate.clients.admin.module];
+    idr.network.join = "local-catalog-${meta.id}";
     # ... the administration process
   };
 };
@@ -290,8 +319,8 @@ reach Weaviate's internal listeners too.
 With [monitoring](../../docs/monitoring.md), the collector scrapes
 Prometheus metrics per member. Default alerts cover failed scrapes,
 read-only shards, slow searches, rejected memory allocations, high CPU
-usage and slow or failed provisioning. Inspect `journalctl -u catalog-provision`
-for errors applying declarations.
+usage and slow or failed provisioning. Inspect
+`journalctl -u catalog-<role-id>-provision` for errors applying declarations.
 Set `PROMETHEUS_MONITORING_GROUP = false;` in `settings` to break
 metrics down by collection and shard. `DEBUG_ENDPOINTS_ENABLED = true;`
 enables profiles, and `EXPERIMENTAL_OTEL_ENABLED = true;` enables traces.

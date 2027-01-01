@@ -19,9 +19,9 @@ buckets in the Ceph storage role, with the URL of its
 [RADOS gateway](../ceph/README.md#rados-gateways).
 
 ```nix
-# nix/role/storage/nixos-module.nix, in the role's config
-system.services.ceph.idr.ceph.cluster.rgw = {
-  endpoint = "http://b2b2b2b2b2b2.mesh";
+# nix/role/storage/nixos-module.nix, in the ceph service
+idr.ceph.cluster.rgw = {
+  endpoint = "http://${top.self.idr.meta.roles.gateway.s3Id}.mesh";
   users.loki.keys.AKIAEXAMPLE000000001 = {sopsFile = ./loki-s3.enc.json; key = "secret"; generate.password.length = 40; rotate = null;};
   buckets = {
     loki-logs.owner = "loki";
@@ -30,17 +30,21 @@ system.services.ceph.idr.ceph.cluster.rgw = {
 };
 ```
 
-In the RADOS gateway role, allow Loki to reach the S3 port.
+In the RADOS gateway role, allow Loki to reach the S3 port. The logs role
+declares the mesh IDs of Loki and of its sub-service `gateway` in its
+[metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-# nix/role/gateway/nixos-module.nix, in the role's config
-system.services.s3 = {config, ...}: {
-  # ... the RADOS gateway's imports and client
-  idr.mesh.id = "b2b2b2b2b2b2";
-  idr.mesh.peers."10c100000001" = {
-    psk = {sopsFile = ./loki-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-    inbound.rgw = {proto = "tcp"; inherit (config.idr.ceph-rgw) port;};
-  };
+# nix/role/logs/flake-module.nix
+idr.meta.roles.logs.lokiId = "10c100000001";
+idr.meta.roles.logs.lokiGatewayId = "10c100000011";
+```
+
+```nix
+# nix/role/gateway/nixos-module.nix, in the s3 service, written as {config, ...}: { ... }
+idr.mesh.peers.${top.self.idr.meta.roles.logs.lokiId} = {
+  psk = {sopsFile = ./loki-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+  inbound.rgw = {proto = "tcp"; inherit (config.idr.ceph-rgw) port;};
 };
 ```
 
@@ -52,15 +56,14 @@ gateway.
 ```nix
 # nix/role/logs/nixos-module.nix
 top: {config, lib, ...}: let
-  roleName = "logs-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
-  lokiId = "10c100000001";
-  lokiGatewayId = "10c100000011";
+  meta = top.self.idr.meta.roles.logs;
+  cfg = config.idr.roles.${meta.name};
+  roles = top.self.idr.meta.roles;
   accessKey = "AKIAEXAMPLE000000001";
-  ceph = top.self.nixosConfigurations.storage-a.config.system.services.ceph.idr.ceph;
-  rgw = top.self.nixosConfigurations.gateway-a.config.system.services.s3.idr;
+  ceph = top.self.nixosConfigurations.storage-a.config.system.services."ceph-${roles.storage.id}".idr.ceph;
+  rgw = top.self.nixosConfigurations.gateway-a.config.system.services."s3-${roles.gateway.id}".idr;
   s3 = {
-    endpoint = "${rgw.mesh.id}.mesh:${toString rgw.ceph-rgw.port}";
+    endpoint = "${roles.gateway.s3Id}.mesh:${toString rgw.ceph-rgw.port}";
     region = "us-east-1";
     insecure = true;
     s3forcepathstyle = true;
@@ -69,21 +72,21 @@ top: {config, lib, ...}: let
   };
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the log store role";
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the log store role";
 
   config = lib.mkIf cfg.enable {
-    system.services.loki = {
+    system.services."loki-${meta.id}" = {
       imports =
         [top.inputs.idr.modules.service.loki]
-        ++ top.idr-lib.alloy.sinkModules {service = "alloy"; sink = "logs"; id = lokiGatewayId;} top.self.nixosConfigurations;
-      idr.mesh.id = lokiId;
-      idr.mesh.peers.${rgw.mesh.id}.psk = rgw.mesh.peers.${lokiId}.psk;
+        ++ top.idr-lib.alloy.sinkModules {service = "alloy-${roles.monitoring.id}"; sink = "logs"; id = meta.lokiGatewayId;} top.self.nixosConfigurations;
+      idr.mesh.id = meta.lokiId;
+      idr.mesh.peers.${roles.gateway.s3Id}.psk = rgw.mesh.peers.${meta.lokiId}.psk;
       idr.dataDirs.default = {
-        path = "/p1/loki";
+        path = "/p1/loki-${meta.id}";
         requiredMount = true;
       };
       idr.loki = {
-        gateway.id = lokiGatewayId;
+        gateway.id = meta.lokiGatewayId;
         replicas = {
           enable = true;
           psk = {sopsFile = ./replicas.enc.json; key = "psk"; generate.wireguard.psk = true;};
@@ -109,7 +112,7 @@ in {
       };
     };
 
-    disko.devices.zpool.p1.datasets.loki.type = "zfs_fs";
+    disko.devices.zpool.p1.datasets."loki-${meta.id}".type = "zfs_fs";
   };
 }
 ```
@@ -148,9 +151,9 @@ replica's machine:
 Without `gateway.id`, the sinks name Loki itself. Loki's port then serves its
 whole API, without authentication, to every machine that runs the collector.
 
-IDR binds the dataset's `/p1/loki/data` to each replica's state directory,
-for its write-ahead log, active index and caches. Without `idr.dataDirs.default.path`, the
-default machine loses that state at boot, as
+IDR binds the dataset's `/p1/loki-<role-id>/data` to each replica's state
+directory, for its write-ahead log, active index and caches. Without
+`idr.dataDirs.default.path`, the default machine loses that state at boot, as
 [Service data directories](../systemd/README.md#data-directories-of-modular-services)
 explains. Loki refuses logs while the file system of its write-ahead log is
 90% full.
@@ -168,24 +171,29 @@ keep large chunks from evicting query results. This example uses
 [Loki's recommended item sizes](https://github.com/grafana/loki/blob/v3.7.10/docs/sources/operations/caching.md#steps).
 
 ```nix
-# In the cache role on cache-a
-system.services = let
-  cache = id: key: memoryMiB: itemSize: {
-    imports = [top.inputs.idr.modules.service.memcached];
-    idr.mesh.id = id;
-    idr.memcached = {
-      inherit memoryMiB;
-      extraArgs = ["-I" itemSize];
-      clients.${key} = {
-        meshId = "10c100000001";
-        psk = {sopsFile = ./loki-cache.enc.json; inherit key; generate.wireguard.psk = true;};
-      };
+# nix/role/cache/flake-module.nix
+idr.meta.roles.cache.lokiChunksId = "10c100000021";
+idr.meta.roles.cache.lokiResultsId = "10c100000022";
+```
+
+```nix
+# nix/role/cache/nixos-module.nix, in its let
+lokiCache = id: key: memoryMiB: itemSize: {
+  imports = [top.inputs.idr.modules.service.memcached];
+  idr.mesh.id = id;
+  idr.memcached = {
+    inherit memoryMiB;
+    extraArgs = ["-I" itemSize];
+    clients.${key} = {
+      meshId = top.self.idr.meta.roles.logs.lokiId;
+      psk = {sopsFile = ./loki-cache.enc.json; inherit key; generate.wireguard.psk = true;};
     };
   };
-in {
-  loki-chunks = cache "10c100000021" "chunks" 4096 "2m";
-  loki-results = cache "10c100000022" "results" 1024 "5m";
 };
+
+# In config = lib.mkIf cfg.enable { ... }, enabled on cache-a
+system.services."loki-chunks-${meta.id}" = lokiCache meta.lokiChunksId "chunks" 4096 "2m";
+system.services."loki-results-${meta.id}" = lokiCache meta.lokiResultsId "results" 1024 "5m";
 ```
 
 Add the client modules and settings to the logs role on every replica.
@@ -193,21 +201,18 @@ With `dns+`, Loki refreshes each cache's server list from mesh DNS.
 The TSDB index needs no Memcached service.
 
 ```nix
-# In the logs role
-system.services.loki = {config, ...}: let
+# In the loki service, written as {config, ...}: { ... }
+imports = let
   caches = top.self.nixosConfigurations.cache-a.config.system.services;
-  clients = config.idr.memcached-client;
-in {
-  imports = [
-    caches.loki-chunks.idr.memcached.clients.chunks.module
-    caches.loki-results.idr.memcached.clients.results.module
-  ];
-  idr.loki.settings = {
-    chunk_store_config.chunk_cache_config.memcached_client.addresses = "dns+${clients.chunks.address}";
-    query_range = {
-      cache_results = true;
-      results_cache.cache.memcached_client.addresses = "dns+${clients.results.address}";
-    };
+in [
+  caches."loki-chunks-${roles.cache.id}".idr.memcached.clients.chunks.module
+  caches."loki-results-${roles.cache.id}".idr.memcached.clients.results.module
+];
+idr.loki.settings = {
+  chunk_store_config.chunk_cache_config.memcached_client.addresses = "dns+${config.idr.memcached-client.chunks.address}";
+  query_range = {
+    cache_results = true;
+    results_cache.cache.memcached_client.addresses = "dns+${config.idr.memcached-client.results.address}";
   };
 };
 ```
@@ -219,12 +224,12 @@ and its trusted clients. Omit `idr.mesh.id`, or keep the ID and set
 `idr.mesh.enable = false`.
 
 ```nix
-# In the logs role on a machine with /persist
-idr.network.namespaces.logs = {};
-system.services.loki = {
+# In the logs role on a machine with /persist, in place of the loki service above
+idr.network.namespaces."logs-${meta.id}" = {};
+system.services."loki-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.loki];
-  idr.network.join = "logs";
-  idr.dataDirs.default = {path = "/persist/loki"; requiredMount = "/persist";};
+  idr.network.join = "logs-${meta.id}";
+  idr.dataDirs.default = {path = "/persist/loki-${meta.id}"; requiredMount = "/persist";};
   idr.loki.settings.schema_config.configs = [{
     from = "2026-12-01";
     store = "tsdb";
@@ -235,7 +240,7 @@ system.services.loki = {
 };
 ```
 
-Services with `idr.network.join = "logs"` can use the whole API at
+Services with `idr.network.join = "logs-<role-id>"` can use the whole API at
 `http://127.0.0.1:3100`, including every tenant's logs. Send the tenant
 in the `X-Scope-OrgID` header. Give
 [Alloy](../alloy/README.md#a-collector-outside-the-mesh) a link from
@@ -252,7 +257,7 @@ replace them:
 
 | Setting | Default |
 |---|---|
-| `common.path_prefix` | `<state>`, the state directory `/var/lib/loki-<service>` |
+| `common.path_prefix` | `<state>`, the state directory, `/var/lib/loki-loki-<role-id>` for the service above |
 | `storage_config.filesystem.directory` | `<state>/chunks` |
 | `common.instance_addr`, `common.replication_factor`, `common.ring.kvstore.store`, `server.grpc_listen_address`, `ingester.lifecycler.min_ready_duration` | `127.0.0.1`, `1`, `inmemory`, `127.0.0.1`, `0s` for a single instance |
 | `ruler.storage` | `local`, in the directory of `idr.loki.rules` that the deployment gives |
@@ -287,14 +292,11 @@ machines, these are the limits of the whole fleet. Loki reads per-tenant
 limits from a runtime file every 10 seconds, so a change needs no restart:
 
 ```nix
-# nix/role/logs/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.loki = {config, ...}: {
-  # ...
-  configData."runtime.json".text = builtins.toJSON {
-    overrides.security.retention_period = "8760h";
-  };
-  idr.loki.settings.runtime_config.file = config.configData."runtime.json".path;
+# nix/role/logs/nixos-module.nix, in the loki service, written as {config, ...}: { ... }
+configData."runtime.json".text = builtins.toJSON {
+  overrides.security.retention_period = "8760h";
 };
+idr.loki.settings.runtime_config.file = config.configData."runtime.json".path;
 ```
 
 Loki keeps the previous limits when it cannot read a changed file. It does not
@@ -311,23 +313,20 @@ tenant of each sink that takes the source's logs, as
 own.
 
 ```nix
-# nix/role/logs/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.loki = {
-  # ...
-  idr.loki.alertmanager = {
-    id = "a1e100000001";
-    psk = {sopsFile = ./alerting-psk.enc.json; key = "loki"; generate.wireguard.psk = true;};
-  };
-  idr.loki.rules.anonymous.operations.ssh.rules = [{
-    alert = "SshUnknownUsers";
-    expr = ''sum by (machine) (count_over_time({source="ssh"} |= "Invalid user" [10m])) > 50'';
-    labels.severity = "page";
-  }];
+# nix/role/logs/nixos-module.nix, in the loki service
+idr.loki.alertmanager = {
+  id = top.self.idr.meta.roles.alerting.alertmanagerId;
+  psk = {sopsFile = ./alerting-psk.enc.json; key = "loki"; generate.wireguard.psk = true;};
 };
+idr.loki.rules.anonymous.operations.ssh.rules = [{
+  alert = "SshUnknownUsers";
+  expr = ''sum by (machine) (count_over_time({source="ssh"} |= "Invalid user" [10m])) > 50'';
+  labels.severity = "page";
+}];
 ```
 
 The [Alertmanager](../alertmanager/README.md)'s service imports
-`top.self.nixosConfigurations.logs-1.config.system.services.loki.idr.loki.alertmanager.module`,
+`top.self.nixosConfigurations.logs-1.config.system.services."loki-${top.self.idr.meta.roles.logs.id}".idr.loki.alertmanager.module`,
 which lets Loki in. Loki finds every ready instance at the mesh name and sends
 alerts to each one with `dns+http://<id>.mesh:<port>`. IDR's Loki package
 enables DNS address discovery for these URLs.
@@ -350,24 +349,25 @@ been down since the machine started: run the command again once that
 replica is back. Install it on a machine of the service:
 
 ```nix
-# nix/role/logs/nixos-module.nix
+# nix/role/logs/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
+# The role module takes pkgs as an argument.
 environment.systemPackages = [top.inputs.idr.packages.${pkgs.stdenv.hostPlatform.system}.idr-loki];
 ```
 
 ```console
-# idr-loki loki delete '{source="ssh"} |= "token"' --tenant anonymous --start 2026-12-27T10:00:00Z --end 2026-12-27T11:00:00Z
-# idr-loki loki deletions --tenant anonymous
+# idr-loki loki-<role-id> delete '{source="ssh"} |= "token"' --tenant anonymous --start 2026-12-27T10:00:00Z --end 2026-12-27T11:00:00Z
+# idr-loki loki-<role-id> deletions --tenant anonymous
 ```
 
-Here `loki` is the service's name. Without tenants (`auth_enabled = false`),
-give `--tenant fake`. `delete` fails and names a replica that did not
-confirm the request, and prints the command to send it again: a replica that
-already has the request gets no second one. It prints the command that
-cancels the request, which each replica allows for 24 hours. `deletions`
-shows the request's state on each replica. `processed` on one of them means
-done, and the others stay `received`. Queries hide the lines within about 5
-minutes. Loki writes the selector to each replica's journal, so select by
-labels and time where you can, not by the secret.
+Here `loki-<role-id>` is the service's name. Without tenants
+(`auth_enabled = false`), give `--tenant fake`. `delete` fails and names a
+replica that did not confirm the request, and prints the command to send it
+again: a replica that already has the request gets no second one. It prints
+the command that cancels the request, which each replica allows for 24 hours.
+`deletions` shows the request's state on each replica. `processed` on one of
+them means done, and the others stay `received`. Queries hide the lines
+within about 5 minutes. Loki writes the selector to each replica's journal,
+so select by labels and time where you can, not by the secret.
 
 ### Secrets
 
@@ -395,7 +395,8 @@ restart.
 
 ### Monitoring
 
-`systemctl status loki.service` and its journal show the instance's state.
+`systemctl status loki-<role-id>.service` and its journal show the
+instance's state.
 The machine's collector reads Loki's metrics and profiles on the internal
 server, which serves neither pushes nor queries. Route them as those of any
 [source](../telemetry/README.md). The source has the service's name. The

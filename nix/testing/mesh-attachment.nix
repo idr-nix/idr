@@ -5,11 +5,13 @@
   top,
   pkgs,
   lib,
-}: {
+}: let
+  evaluate = import ../kubernetes-pod-mesh/evaluate.nix {inherit top lib;};
+in {
   # Of Pod mesh templates: `services`, whose gateway modules the gateways
   # import, and `policies` for the machine's idr.mesh.templates.
   declare = ipv6Prefix: templates: let
-    mesh = top.idr-lib.kubernetesPodMesh pkgs {
+    mesh = evaluate pkgs {
       inherit ipv6Prefix templates;
       installer = "bootstrap";
       controllerUser = "pod-mesh";

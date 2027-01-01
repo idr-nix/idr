@@ -33,10 +33,10 @@ top: {
   unit = config.systemd.unitName or (baseNameOf (dirOf config.configData."idr.json".path));
   # The dynamic user and state directory, of at most 31 characters, as user
   # names are.
-  instance =
-    if builtins.match "[A-Za-z0-9_-]{1,22}" unit != null
-    then "kumomta-${unit}"
-    else "kumomta-${builtins.substring 0 16 (builtins.hashString "sha256" unit)}";
+  instance = top.idr-lib.boundedName {
+    prefix = "kumomta-";
+    name = unit;
+  };
   # kumod's administration and metrics, on every address of the workload.
   adminPort = 8000;
   # The configuration that kumod runs with: a copy of the deployed one, made

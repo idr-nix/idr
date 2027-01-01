@@ -3,6 +3,8 @@
 {
   idr-lib,
   pkgs,
+  # Evaluates the same declaration with the packages of another system.
+  evaluateFor,
 }: {
   config,
   lib,
@@ -385,35 +387,46 @@
     then value
     else throw (lib.concatStringsSep "\n" failed);
 
-  worker = checked {
-    version = 1;
-    inherit (cfg) dns scheduleCapacity;
-    templates =
-      lib.mapAttrs (name: t: {
-        inherit (t) generation ipv6Prefix shared required readinessGate detailedMetrics restrictedEgress;
-        trust =
-          if t.trust.enable
-          then {
-            onChange = upper t.trust.onChange;
-            reload = t.trust.reload // {onFailure = upper t.trust.reload.onFailure;};
-          }
-          else null;
-        dns = t.dns;
-        capability = names.capability name;
-        mesh = t.client.policy;
-        credentials =
-          lib.mapAttrs (_: c: {
-            inherit (c) generation file secret;
-            inherit (c) source;
-            delivery = delivery c;
-            onChange = upper c.onChange;
-            reload = c.reload // {onFailure = upper c.reload.onFailure;};
-          })
-          t.credentials;
-      })
-      templates;
-  };
-  workerModuleFor = offered: {
+  # Modules in a template can build programs that derive a secret. The reader
+  # runs them, so a worker takes the secret sources from `local`, the
+  # declaration with its own packages.
+  workerWith = local:
+    checked {
+      version = 1;
+      inherit (cfg) dns scheduleCapacity;
+      templates =
+        lib.mapAttrs (name: t: {
+          inherit (t) generation ipv6Prefix shared required readinessGate detailedMetrics restrictedEgress;
+          trust =
+            if t.trust.enable
+            then {
+              onChange = upper t.trust.onChange;
+              reload = t.trust.reload // {onFailure = upper t.trust.reload.onFailure;};
+            }
+            else null;
+          dns = t.dns;
+          capability = names.capability name;
+          mesh = local.templates.${name}.client.policy;
+          credentials =
+            lib.mapAttrs (credential: c: {
+              inherit (c) generation file secret;
+              inherit (local.templates.${name}.credentials.${credential}) source;
+              delivery = delivery c;
+              onChange = upper c.onChange;
+              reload = c.reload // {onFailure = upper c.reload.onFailure;};
+            })
+            t.credentials;
+        })
+        templates;
+    };
+  workerModuleFor = offered: {systemdPackage, ...}: let
+    inherit (systemdPackage.stdenv.hostPlatform) system;
+    worker = workerWith (
+      if system == pkgs.stdenv.hostPlatform.system
+      then cfg
+      else evaluateFor system
+    );
+  in {
     idr = {
       kubernetes-node.podMesh = worker // {templates = lib.getAttrs offered worker.templates;};
       # Gateways of other projects read some of the same files.
@@ -442,9 +455,9 @@ in {
       description = "ServiceAccounts whose Pods join a template's service.";
     };
     id = output types.str "Identifier of this declaration.";
-    worker = output types.raw "Settings for the workers, with secret sources.";
-    workerModule = output types.raw "Module for a Kubernetes worker service that offers every template.";
-    workerModuleFor = output types.raw "Function from a list of template names to the module of a worker that offers only these, and reads only their secrets.";
+    worker = internal (output types.raw "Settings of a worker of the controller's system that offers every template.");
+    workerModule = output types.deferredModule "Module for a Kubernetes worker service that offers every template.";
+    workerModuleFor = output (types.functionTo types.deferredModule) "Function from a list of template names to the module of a worker that offers only these, and reads only their secrets.";
     expected = internal (output types.raw "What a deployment of the controller waits for.");
     infrastructure = output (types.listOf types.raw) "Waves for `idr.kubernetes-bootstrap.infrastructure`.";
     inventories = output (types.attrsOf types.raw) "Complete sets of objects for `idr.kubernetes-bootstrap.inventories`.";
@@ -454,7 +467,8 @@ in {
   };
   config = {
     id = declarationId;
-    inherit worker workerModuleFor;
+    worker = workerWith cfg;
+    inherit workerModuleFor;
     workerModule = workerModuleFor (lib.attrNames templates);
     expected = checked {
       id = declarationId;

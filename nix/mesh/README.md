@@ -7,7 +7,7 @@ IDR then runs the agent and a proxy for each cluster in private namespaces.
 ```nix
 top: {config, ...}: let
   host = top.self.nixosConfigurations.alpha.config;
-  member = host.system.services.etcd-main.idr.etcd;
+  member = host.system.services."store-${top.self.idr.meta.roles.store.id}".idr.etcd;
 in {
   imports = [top.inputs.idr.modules.nixos.mesh];
   idr.mesh = {
@@ -80,17 +80,28 @@ workload of an active singleton.
 Give each cluster its own `ipv6Prefix`: `fd` and ten random hexadecimal digits, as
 three groups. Use the same prefix on all machines in the cluster.
 
-Set `idr.mesh.id` on a modular service to give it a mesh workload. The
-machine's mesh module provides these options to nested services too.
+Set `idr.mesh.id` on a modular service to give it a mesh workload. Each
+role declares the IDs of its services in its
+[metadata](../../docs/mk-role.md#role-metadata), where their peers read
+them. The machine's mesh module provides these options to nested services too.
 Set `idr.mesh.enable = false` on a service to keep its ID configured
 while running it outside the mesh.
 Mesh workloads enable the [service preset](../systemd/README.md#modular-service-preset)
 by default. Set `idr.preset.enable = false` on the service to opt out.
 
 ```nix
-system.services."222222222222" = {
-  idr.mesh.id = "222222222222";
-  idr.mesh.peers."333333333333".psk = {
+# nix/role/shop/flake-module.nix
+idr.meta.roles.shop.shopId = "222222222222";
+
+# nix/role/orders/flake-module.nix
+idr.meta.roles.orders.ordersId = "333333333333";
+```
+
+```nix
+# nix/role/shop/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+system.services."shop-${meta.id}" = {
+  idr.mesh.id = meta.shopId;
+  idr.mesh.peers.${top.self.idr.meta.roles.orders.ordersId}.psk = {
     sopsFile = ./mesh-psk.enc.json;
     key = "psk";
     generate.wireguard.psk = true;
@@ -99,19 +110,20 @@ system.services."222222222222" = {
 ```
 
 The [generator](../secrets/README.md#generate-a-sops-value) creates one
-PSK for the pair of services. To share it, import the module that `222222222222` provides for
-`333333333333`. The PSK must have a [secret source](../secrets/README.md#secrets-in-module-options)
+PSK for the pair of services. To share it, import the module that the shop
+provides for orders. The PSK must have a [secret source](../secrets/README.md#secrets-in-module-options)
 that both machines can read.
 
 ```nix
-system.services."333333333333" = {
-  imports = [
-    config.system.services."222222222222".idr.mesh.peers."333333333333".module
-  ];
+# nix/role/orders/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+system.services."orders-${meta.id}" = let
+  shop = config.system.services."shop-${top.self.idr.meta.roles.shop.id}";
+in {
+  imports = [shop.idr.mesh.peers.${meta.ordersId}.module];
 };
 ```
 
-The module sets `idr.mesh.id` to `333333333333` by default. This enables
+The module sets `idr.mesh.id` to the ID of orders by default. This enables
 the mesh workload. Use the same ID in all peer declarations for this
 service and in any explicit `idr.mesh.id` setting.
 
@@ -122,7 +134,7 @@ read it in its `recipientMachines`.
 Replicas share the service ID and peer declarations. To declare peering
 between replicas, add the service's own ID to `peers`.
 
-Use `333333333333.mesh` to connect to the [ports the peer opens](#firewall)
+Use `<id>.mesh`, with the peer's ID, to connect to the [ports the peer opens](#firewall)
 to this service. Mesh DNS records have a 5-second TTL. A workload uses at most
 4096 instances of each peer service; set `idr.mesh.peers.<id>.maxInstances` to
 change that.
@@ -168,10 +180,10 @@ the cluster's existing endpoint and password settings.
 
 ```nix
 # nix/machine/alpha/config/etcd.nix
-top: {config, lib, ...}: {
+top: {lib, ...}: {
   idr.etcd.clusters.main.rbac = lib.mkMerge [
     {
-      rootPassword = config.idr.secrets.etcd-root-password;
+      # ... the cluster's root password
       mesh.authority = top.idr-lib.meshAuthority top.config.idr.secrets.main-signing;
     }
     (top.idr-lib.meshRbac "main" top.inputs.self.nixosConfigurations)
@@ -208,12 +220,8 @@ after its full systemd unit without `.service`. Join it to share its mesh
 identity, DNS and network access. Give the joining service its own credentials.
 
 ```nix
-{
-  system.services = {
-    orders.idr.mesh.id = "222222222222";
-    worker.idr.network.join = "orders";
-  };
-}
+# nix/role/orders/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+system.services."worker-${meta.id}".idr.network.join = "orders-${meta.id}";
 ```
 
 Without a program, `orders` provides the network for other services.
@@ -233,19 +241,19 @@ the mesh as an instance of a service. Declare the service and its peers once
 on the machine.
 
 ```nix
-{config, ...}: {
-  idr.mesh.templates.web = {
-    id = "222222222222";
-    peers."333333333333" = {
-      psk = config.idr.secrets.web-gateway;
-      inbound.http = {proto = "tcp"; port = 8080;};
-      names = ["gateway.example.com"];
-    };
+# nix/role/shop/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+idr.secrets."web-orders-${meta.id}" = {sopsFile = ./web-orders-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+idr.mesh.templates."web-${meta.id}" = {
+  id = meta.shopId;
+  peers.${top.self.idr.meta.roles.orders.ordersId} = {
+    psk = config.idr.secrets."web-orders-${meta.id}";
+    inbound.http = {proto = "tcp"; port = 8080;};
+    names = ["orders.example.com"];
   };
-}
+};
 ```
 
-The gateway declares `222222222222` as its peer. Ordinary replicas can share
+Orders declares the shop's ID as its peer. Ordinary replicas can share
 the service ID. If an instance name is in use, the new instance waits for its
 release.
 
@@ -255,7 +263,7 @@ its unique ID, and keep it until `detach` succeeds. The instance name, here
 `shop`, is optional.
 
 ```console
-idr-mesh ctl attach web "$key" /run/netns/shop shop
+idr-mesh ctl attach web-<role-id> "$key" /run/netns/shop-<role-id> shop
 idr-mesh ctl readiness "$key" ready
 idr-mesh ctl readiness "$key" draining
 idr-mesh ctl detach "$key"
@@ -287,7 +295,8 @@ If the application has to trust a [peer's authority](#trusted-certificates),
 for example behind an egress that inspects HTTPS, grant it in the template.
 
 ```nix
-idr.mesh.templates.web.peers."333333333333".trust = ["ca"];
+# In idr.mesh.templates."web-${meta.id}", in its peer for orders
+trust = ["ca"];
 ```
 
 The `state` in `/run/idr-mesh-attachments/trust/<key>.json` then names a
@@ -313,10 +322,8 @@ removes the file. Delete the copies then.
 Resolve domain names to a peer's instances in this workload:
 
 ```nix
-idr.mesh.peers."333333333333" = {
-  psk = {sopsFile = ./mesh-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-  names = ["vault.example.com" "*.example.com"];
-};
+# In the shop's service, in its peer for orders
+names = ["vault.example.com" "*.example.com"];
 ```
 
 A leading `*.` covers the names below a domain that no other name matches. A
@@ -330,12 +337,12 @@ To discover the ready named instances and their ports, declare SRV records
 in the workload that looks them up. This works for routed peers too.
 
 ```nix
-# In the client's service
-idr.mesh.srv."333333333333"."_orders._tcp.seed" = 8080;
+# In the shop's service
+idr.mesh.srv.${top.self.idr.meta.roles.orders.ordersId}."_orders._tcp.seed" = 8080;
 ```
 
-A lookup of `_orders._tcp.seed.333333333333.mesh` returns one target such as
-`orders-1.333333333333.mesh` per ready named instance, each at port 8080.
+A lookup of `_orders._tcp.seed.<id>.mesh`, with the ID of orders, returns one
+target such as `orders-1.<id>.mesh` per ready named instance, each at port 8080.
 The peer still declares inbound access separately.
 
 Configure [other DNS names and upstream resolvers](../network/README.md#resolve-names)
@@ -347,12 +354,12 @@ A service can keep JSON values in etcd for its instances, and for the peers that
 read them. Declare the names in the service that shares them:
 
 ```nix
-# svc-a, 333333333333
+# In the orders service
 idr.mesh.shared = ["greeting"];
 ```
 
 To set `greeting`, write the proposal as root in `/var/lib/idr-mesh/drafts` on
-any machine that runs svc-a. Set its group to `idr-mesh` and its mode to
+any machine that runs orders. Set its group to `idr-mesh` and its mode to
 `0640`. Use `mv -T` to move the file into
 `/var/lib/idr-mesh/shared/<unit>/<prefix>-<id>/proposals/`. This directory
 exists after the workload's first start. Use the workload's unit name, the
@@ -360,11 +367,12 @@ mesh's `ipv6Prefix` with dashes in place of colons, and the service ID.
 
 ```console
 # echo '{"replaces": null, "value": "hello"}' | install -m 0640 -g idr-mesh /dev/stdin /var/lib/idr-mesh/drafts/greeting.json
-# mv -T /var/lib/idr-mesh/drafts/greeting.json /var/lib/idr-mesh/shared/svc-a/fdb4-cb46-0ef1-333333333333/proposals/greeting.json
+# mv -T /var/lib/idr-mesh/drafts/greeting.json /var/lib/idr-mesh/shared/orders-<role-id>/fd5a-1c3e-9b27-333333333333/proposals/greeting.json
 ```
 
 The agent stores the value and removes the proposal. On every machine that runs
-svc-a, the workload then reads `/run/idr-mesh/shared/333333333333/greeting.json`:
+orders, the workload then reads `/run/idr-mesh/shared/<id>/greeting.json`, with
+its own ID:
 
 ```json
 {"version": 1, "revision": 1234, "value": "hello"}
@@ -382,8 +390,8 @@ string, its bytes decoded as UTF-8, so that a proposal can replace it.
 A peer in the same cluster reads the value as the same file once it declares:
 
 ```nix
-# svc-b, 222222222222
-idr.mesh.peers."333333333333".shared = ["greeting"];
+# In the shop's service, in its peer for orders
+shared = ["greeting"];
 ```
 
 The value stays until it is replaced, also while no instance runs. A change
@@ -396,22 +404,21 @@ object. Declare the field to clear and the [lease](#workload-details) the
 instance must hold.
 
 ```nix
-{
-  idr.mesh = {
-    shared = ["tasks"];
-    leases = ["apply"];
-    units = ["worker"];
-    acknowledgements.tasks = {
-      unit = "worker";
-      lease = "apply";
-      removeField = "pending";
-    };
+# In the orders service
+idr.mesh = {
+  shared = ["tasks"];
+  leases = ["apply"];
+  units = ["worker"];
+  acknowledgements.tasks = {
+    unit = "worker";
+    lease = "apply";
+    removeField = "pending";
   };
-  systemd.services.worker.serviceConfig = {
-    RuntimeDirectory = "orders-worker";
-    ExecStart = "/path/to/worker";
-  };
-}
+};
+systemd.services.worker.serviceConfig = {
+  RuntimeDirectory = "orders-${meta.id}-worker";
+  ExecStart = "/path/to/worker";
+};
 ```
 
 After processing revision `1234`, the worker creates the empty file
@@ -436,19 +443,18 @@ secrets that the unit applies with it. Run its `check` in the unit that
 applies it:
 
 ```nix
-# svc-a, 333333333333
-system.services.svc-a = {config, ...}: {
-  idr.mesh.declarations.users = {
-    file = pkgs.writeText "users.json" (builtins.toJSON {alice.roles = ["admin"];});
-    share = true;
-    secrets = [config.idr.secrets.alice-password];
-  };
-  idr.mesh.units = ["apply"];
-  systemd.services.apply.serviceConfig = {
-    Type = "oneshot";
-    ExecCondition = lib.escapeShellArgs config.idr.mesh.declarations.users.check;
-    ExecStart = "...";
-  };
+# In the orders service, written as {config, ...}: { ... }.
+# The role module takes pkgs as an argument.
+idr.mesh.declarations.users = {
+  file = pkgs.writeText "users.json" (builtins.toJSON {alice.roles = ["admin"];});
+  share = true;
+  secrets = [config.idr.secrets.alice-password];
+};
+idr.mesh.units = ["apply"];
+systemd.services.apply.serviceConfig = {
+  Type = "oneshot";
+  ExecCondition = lib.escapeShellArgs config.idr.mesh.declarations.users.check;
+  ExecStart = "...";
 };
 ```
 
@@ -509,14 +515,14 @@ in the value's `certificates` list, each as one PEM certificate:
 {"certificates": ["-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----"]}
 ```
 
-If svc-a shares such a value as `ca`, svc-b trusts its certificates with:
+If orders shares such a value as `ca`, the shop trusts its certificates with:
 
 ```nix
-# svc-b, 222222222222
-idr.mesh.peers."333333333333".trust = ["ca"];
+# In the shop's service, in its peer for orders
+trust = ["ca"];
 ```
 
-svc-b's workload then accepts TLS servers whose certificates `ca` signed, in
+The shop's workload then accepts TLS servers whose certificates `ca` signed, in
 addition to those the system trusts.
 
 Every mesh workload has a bundle of its own at
@@ -535,14 +541,14 @@ For each certificate, set `certificates.<name>.names` to the names or IP
 addresses peers use to reach the service.
 
 ```nix
-# svc-a, 333333333333
+# In the orders service
 idr.mesh.tls = {
   caSecret = {
-    sopsFile = ./svc-a-ca.enc.json;
+    sopsFile = ./orders-ca.enc.json;
     key = "passphrase";
     generate.password = {};
   };
-  certificates.server.names = ["svc-a.internal"];
+  certificates.server.names = ["orders.internal"];
 };
 ```
 
@@ -574,11 +580,9 @@ automatically. On another peer, set `names` and `trust = ["ca"]` for the
 service.
 
 ```nix
-# svc-b, 222222222222
-idr.mesh.peers."333333333333" = {
-  names = ["svc-a.internal"];
-  trust = ["ca"];
-};
+# In the shop's service, in its peer for orders
+names = ["orders.internal"];
+trust = ["ca"];
 ```
 
 The peer's trust bundle at `/etc/ssl/certs/ca-certificates.crt` includes the
@@ -637,25 +641,27 @@ on both services. Each then reaches only the other's instance on this machine,
 as a gateway does in front of its backend.
 
 ```nix
-# 222222222222, in main
-idr.mesh.peers."333333333333" = {
+# Here roles is top.self.idr.meta.roles.
+# In the shop's service, in main, in place of its peer for orders above
+idr.mesh.peers.${roles.orders.ordersId} = {
   etcd = "other";
-  routes = ["444444444444"];
+  routes = [roles.billing.billingId];
 };
-# 555555555555, in main, declares 222222222222 with link = true as well
-idr.mesh.peers."555555555555".link = true;
+# The cache, in main, declares the shop with link = true as well
+idr.mesh.peers.${roles.cache.cacheId}.link = true;
 
-# 333333333333, in other, with the peer 444444444444
-idr.mesh.peers."222222222222" = {
+# In the orders service, in other, with billing as a peer and with
+# idr.mesh.id = roles.orders.ordersId in place of the shop's module
+idr.mesh.peers.${roles.shop.shopId} = {
   etcd = "main";
-  routes = ["444444444444"];
+  routes = [roles.billing.billingId];
 };
 ```
 
-`333333333333.mesh` and the peer's `names` resolve to the peer's address on the
-link. Connections to `444444444444.mesh` go through the linked peer.
-`444444444444` sees them as coming from `333333333333` and opens ports
-to that peer to accept them. Adding or removing a link does not
+The mesh name of orders and the peer's `names` resolve to the peer's address
+on the link. Connections to billing's mesh name go through the linked peer.
+Billing sees them as coming from orders and opens ports to that peer to
+accept them. Adding or removing a link does not
 restart the workloads.
 
 For a local connection independent of mesh identity and peer permissions,
@@ -681,7 +687,8 @@ On the receiving workload, list the TCP or UDP destination ports the peer's
 instances may address, individually or as ranges.
 
 ```nix
-idr.mesh.peers."222222222222".inbound = {
+# In the orders service
+idr.mesh.peers.${top.self.idr.meta.roles.shop.shopId}.inbound = {
   postgresql = {proto = "tcp"; port = 5432;};
   media = {proto = "udp"; port = {from = 50000; to = 60000;};};
 };
@@ -690,7 +697,7 @@ idr.mesh.peers."222222222222".inbound = {
 By default the workload refuses connections to unlisted ports at once, so
 omitting `inbound` opens no ports to that peer. The workload may connect to
 any port its peer accepts. To withdraw only the media ports from an
-imported module, set `idr.mesh.peers."222222222222".inbound.media.enable = false;`.
+imported module, set the peer's `inbound.media.enable = false;`.
 
 Use the service's own ID for connections between replicas. The same setting
 applies to [linked peers](#links) in another cluster.
@@ -720,17 +727,20 @@ is ready. A workload that only supplies a network is ready when its setup
 completes. To test the application itself, add health checks in the role.
 
 ```nix
-# nix/role/orders/nixos-module.nix
+# nix/role/shop/nixos-module.nix
 top: {config, lib, pkgs, ...}: let
-  roleName = "orders-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
+  meta = top.self.idr.meta.roles.shop;
+  cfg = config.idr.roles.${meta.name};
 in {
   # ... generated role declarations
 
   config = lib.mkIf cfg.enable {
-    system.services.orders = {
-      # ... process, mesh ID and peers
-      idr.mesh.peers."333333333333".dependency = "any";
+    system.services."shop-${meta.id}" = {
+      # ... process and mesh ID
+      idr.mesh.peers.${top.self.idr.meta.roles.orders.ordersId} = {
+        # ... preshared key
+        dependency = "any";
+      };
       idr.mesh.startupCheck = [
         (lib.getExe pkgs.curl)
         "--silent" "--fail" "--globoff" "--noproxy" "*" "http://[::1]:8080/started"
@@ -794,7 +804,7 @@ the client is still failing to start.
 A module can list peer IDs in `idr.mesh.dependencies` to default their
 `dependency` to `"any"` where the role declares them. List other units
 that need the same peers in `idr.mesh.dependents`, for example `["apply"]`
-for `orders-apply.service`. Units of the service ordered after these or
+for `shop-<role-id>-apply.service`. Units of the service ordered after these or
 after its main unit follow automatically.
 
 With `idr.mesh.rolling.enable`, deployments and `systemctl restart` share
@@ -878,8 +888,8 @@ against the digest from that deployment's system profile.
 
 ```sh
 # $system is the store path of the deployed system.
-digest=$(jq -r .generation "$system/etc/idr-mesh/rolling/orders.json")
-idr-mesh status | jq -e --arg digest "$digest" '.workloads.orders.rollout | .desired == $digest and .current'
+digest=$(jq -r .generation "$system/etc/idr-mesh/rolling/shop-<role-id>.json")
+idr-mesh status | jq -e --arg digest "$digest" '.workloads["shop-<role-id>"].rollout | .desired == $digest and .current'
 ```
 
 The metrics `idr_mesh_rollout_current` and `idr_mesh_rollout_info`, with both
@@ -893,8 +903,8 @@ core:
 ```nix
 # nix/role/orders/nixos-module.nix
 top: {config, lib, ...}: let
-  roleName = "orders-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
+  meta = top.self.idr.meta.roles.orders;
+  cfg = config.idr.roles.${meta.name};
   orders = {
     # ... process, mesh ID, peers and health checks
     idr.mesh.rolling.enable = true;
@@ -902,7 +912,7 @@ top: {config, lib, ...}: let
 in {
   key = toString ./nixos-module.nix;
   # The generated enable option, with the number of instances beside it.
-  options.idr.roles.${roleName} = {
+  options.idr.roles.${meta.name} = {
     enable = lib.mkEnableOption "the orders role";
     instances = lib.mkOption {
       type = lib.types.ints.positive;
@@ -912,7 +922,7 @@ in {
   };
 
   config = lib.mkIf cfg.enable {
-    system.services = lib.genAttrs (map (i: "orders-${toString i}") (lib.range 1 cfg.instances)) (_: orders);
+    system.services = lib.genAttrs (map (i: "orders-${toString i}-${meta.id}") (lib.range 1 cfg.instances)) (_: orders);
   };
 }
 ```
@@ -937,10 +947,10 @@ take new work, and under `members` all of them, with their state and
 ```json
 {
   "version": 1,
-  "instances": [{"address": "fdb4:cb46:0ef1:3333:3333:3333:0000:0001", "weight": 4}],
+  "instances": [{"address": "fd5a:1c3e:9b27:3333:3333:3333:0000:0001", "weight": 4}],
   "members": [
-    {"address": "fdb4:cb46:0ef1:3333:3333:3333:0000:0001", "weight": 4, "state": "ready", "checks": {"ready": "pass"}},
-    {"address": "fdb4:cb46:0ef1:3333:3333:3333:0000:0002", "weight": 4, "state": "draining", "checks": {"ready": "pass"}}
+    {"address": "fd5a:1c3e:9b27:3333:3333:3333:0000:0001", "weight": 4, "state": "ready", "checks": {"ready": "pass"}},
+    {"address": "fd5a:1c3e:9b27:3333:3333:3333:0000:0002", "weight": 4, "state": "draining", "checks": {"ready": "pass"}}
   ]
 }
 ```
@@ -973,13 +983,10 @@ Set their [network capabilities](../network/README.md#filter-traffic-and-confine
 in the same service.
 
 ```nix
-{
-  system.services.orders = {
-    idr.mesh.units = ["worker"];
-    systemd.services.worker.serviceConfig.ExecStart = "/path/to/worker";
-    idr.network.keepCapabilities.services.worker = ["CAP_NET_RAW"];
-  };
-}
+# nix/role/orders/nixos-module.nix, in the orders service
+idr.mesh.units = ["worker"];
+systemd.services.worker.serviceConfig.ExecStart = "/path/to/worker";
+idr.network.keepCapabilities.services.worker = ["CAP_NET_RAW"];
 ```
 
 A lease is held by one instance of a service at a time:
@@ -1005,15 +1012,14 @@ Generate a name on each VM when the instances must find one another
 individually, as in [RabbitMQ](../rabbitmq/README.md#a-cluster).
 
 ```nix
-# In the role
-system.services.orders = {
-  idr.mesh = {
-    id = "333333333333";
-    instanceName.generate = true;
-    peers."333333333333".psk = {sopsFile = ./members.enc.json; key = "psk"; generate.wireguard.psk = true;};
+# In the orders service
+idr.mesh = {
+  id = meta.ordersId;
+  instanceName.generate = true;
+  peers.${meta.ordersId} = {
+    psk = {sopsFile = ./members.enc.json; key = "psk"; generate.wireguard.psk = true;};
     # ... inbound ports for the other instances
   };
-  # ... process and other settings
 };
 ```
 
@@ -1029,11 +1035,11 @@ Names are unique within a service. A new instance waits for a name in use.
 The workload reads its own name in `/run/idr-mesh/host/instance.json`
 as `{"version":1,"state":"orders-1"}`. Peers in the same mesh see
 `name` in the [instances file](#workload-details). They also get a hosts
-file at `/run/idr-mesh/peers/333333333333.hosts` with the named members'
+file at `/run/idr-mesh/peers/<id>.hosts` with the named members'
 current IPv6 addresses, including members still starting or draining.
 The local hosts file lists this instance at `::1`. In mesh DNS,
-`orders-1.333333333333.mesh` follows its current mesh IPv6 address,
-even during startup and draining. The service name `333333333333.mesh`
+`orders-1.<id>.mesh` follows its current mesh IPv6 address,
+even during startup and draining. The service name `<id>.mesh`
 still selects ready instances.
 
 A program that takes its peers as a numbered range needs labels of its
@@ -1048,7 +1054,7 @@ idr.mesh.aliases = "places";
 {"aliases": {"node-1": "i-3f0c6a1e-5b7d-4c1e-9a52-0d6f8e2b7c41", "node-2": "orders-1"}}
 ```
 
-The service's instances then resolve `node-1.333333333333.mesh` and read
+The service's instances then resolve `node-1.<id>.mesh` and read
 `node-1` in the hosts file, as they do the member's name. A changed value
 restarts nothing. Other services see the names only.
 
@@ -1057,7 +1063,8 @@ Some TCP clients resolve every member before starting. If the shared value
 those names resolvable in this workload while their owners are away.
 
 ```nix
-system.services.orders.idr.mesh.dnsFallback = {value = "members"; field = "voters";};
+# In the orders service
+idr.mesh.dnsFallback = {value = "members"; field = "voters";};
 ```
 
 TCP connections to a missing member fail immediately. Use this only
@@ -1123,9 +1130,9 @@ when the machine can serve.
 
 Run `idr-mesh status` as root to print the mesh state of each workload and
 [attached instance](#attach-an-existing-namespace) as JSON. Metrics cover
-attached instances as totals. Set
-`idr.mesh.templates.web.detailedMetrics = true` to include each one. Alerts
-warn at 80% of a peer's `maxInstances` and when the limit excludes an instance.
+attached instances as totals. Set `detailedMetrics = true;` in a template to
+include each one. Alerts warn at 80% of a peer's `maxInstances` and when the
+limit excludes an instance.
 For each mesh, metrics count full and incremental reads of etcd, records read
 and logins. Read times add up across concurrent requests. Alerts warn when
 reads keep failing, are slow or take too much time in total, or when the

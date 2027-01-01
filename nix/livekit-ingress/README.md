@@ -9,21 +9,27 @@ job each time.
 ### Workers
 
 Declare `ingest` as a client of LiveKit and of the same Redis service the
-server uses. Give both clients the mesh ID of this role. Here
+server uses. Give both clients the mesh ID of the `ingest` service, which
+its role declares in its [metadata](../../docs/mk-role.md#role-metadata). Here
 [Valkey](../valkey/README.md#replicas-and-failover) runs Sentinel.
+
+```nix
+# nix/role/ingest/flake-module.nix
+idr.meta.roles.ingest.ingestId = "dddddddddddd";
+```
 
 ```nix
 # nix/role/ingest/nixos-module.nix
 top: {config, lib, ...}: let
-  inherit (lib.importJSON ./meta.json) id;
-  role = "ingest-${id}";
-  media = top.self.nixosConfigurations.media-1.config.system.services.media;
-  database = top.self.nixosConfigurations.db1.config.system.services.database;
+  meta = top.self.idr.meta.roles.ingest;
+  cfg = config.idr.roles.${meta.name};
+  media = top.self.nixosConfigurations.media-1.config.system.services."media-${top.self.idr.meta.roles.media.id}";
+  database = top.self.nixosConfigurations.db1.config.system.services."database-${top.self.idr.meta.roles.database.id}";
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${role}.enable = lib.mkEnableOption "LiveKit Ingress";
-  config = lib.mkIf config.idr.roles.${role}.enable {
-    system.services.ingest = {config, ...}: let
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "LiveKit Ingress";
+  config = lib.mkIf cfg.enable {
+    system.services."ingest-${meta.id}" = {config, ...}: let
       lk = config.idr.livekit-client.ingest;
       db = config.idr.valkey-client.ingest;
     in {
@@ -33,7 +39,7 @@ in {
         media.idr.livekit.clients.ingest.module
         database.idr.valkey.clients.ingest.module
       ];
-      idr.mesh.id = id;
+      idr.mesh.id = meta.ingestId;
       idr.livekit-ingress = {
         replicas = {
           enable = true;
@@ -72,10 +78,10 @@ of LiveKit and Redis. Supply the API key that LiveKit accepts and leave
 default.
 
 ```nix
-# In the role with LiveKit and Redis in the media namespace
-system.services.ingest = {
+# In the media role, with LiveKit and Redis in its media namespace
+system.services."ingest-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.livekit-ingress];
-  idr.network.join = "media";
+  idr.network.join = "media-${meta.id}";
   idr.livekit-ingress.settings = {
     api_key = "ingest";
     api_secret = {sopsFile = ./media.enc.json; key = "ingest";};
@@ -93,109 +99,109 @@ encoder. Keep stream keys, signed URLs, authorization and WHIP `Location`
 headers out of logs and traces. WHIP paths can contain a stream key.
 
 ```nix
-# In the media role
-system.services.media.idr.livekit.settings.ingress = {
+# In the media service
+idr.livekit.settings.ingress = {
   rtmp_base_url = "rtmps://publish.example.com:1936/live";
   whip_base_url = "https://publish.example.com/whip";
 };
 ```
 
 Give an [Envoy gateway](../envoy/README.md#gateways) the following
-listeners and routes. The example uses its HTTPS route table, a
-[certificate](../idr/certs/README.md) named `publish` and a separate
-RTMPS listener. Import `ingest.idr.envoy.gateways.public.module` on the
-gateway and publish TCP port 1936 there alongside HTTPS.
+listeners and routes. The example uses its HTTPS route table, the ingest
+role's [certificate](../idr/certs/README.md) `publish-<role-id>` and a separate
+RTMPS listener. Import the ingest service's
+`idr.envoy.gateways.public.module` on the gateway and publish TCP port 1936
+there alongside HTTPS.
 
 ```nix
-# In the ingest role, alongside the worker settings
-system.services.ingest = {config, ...}: let
-  public = config.idr.envoy.gateways.public;
-  cfg = config.idr.livekit-ingress.settings;
-  peer = config.idr.mesh.id;
-  whip = {inherit peer; port = cfg.whip_port;};
-  check = path: {
-    timeout = "2s";
-    interval = "5s";
-    no_traffic_interval = "5s";
-    unhealthy_threshold = 1;
-    healthy_threshold = 1;
-    http_health_check = {inherit path;};
-  };
-  certificate = top.config.idr.secrets.publish.certificate;
-in {
-  idr.mesh.peers.${public.id}.inbound = {
-    rtmp = {proto = "tcp"; port = cfg.rtmp_port;};
-    whip = {proto = "tcp"; port = cfg.whip_port;};
-    availability = {proto = "tcp"; port = cfg.health_port;};
-  };
-  idr.envoy.gateways.public = {
-    id = "bbbbbbbbbbbb"; # Public gateway mesh ID.
-    psk = {sopsFile = ./public.enc.json; key = "psk"; generate.wireguard.psk = true;};
-    ingress.certificates = [certificate];
-    ingress.envoy = {
-      meshClusters = {whip-start = whip; whip-control = whip;};
-      resources = {
-        routes = [{
-          name = public.ingress.routes;
-          virtual_hosts = [{
-            name = "whip";
-            domains = ["publish.example.com"];
-            routes = [
-              {
-                match = {
-                  path_separated_prefix = "/whip";
-                  headers = [{name = ":method"; string_match.exact = "POST";}];
+# In the `let` of the ingest service
+public = config.idr.envoy.gateways.public;
+cfg = config.idr.livekit-ingress.settings;
+peer = meta.ingestId;
+whip = {inherit peer; port = cfg.whip_port;};
+check = path: {
+  timeout = "2s";
+  interval = "5s";
+  no_traffic_interval = "5s";
+  unhealthy_threshold = 1;
+  healthy_threshold = 1;
+  http_health_check = {inherit path;};
+};
+certificate = top.config.idr.secrets."publish-${meta.id}".certificate;
+
+# In the ingest service
+idr.mesh.peers.${public.id}.inbound = {
+  rtmp = {proto = "tcp"; port = cfg.rtmp_port;};
+  whip = {proto = "tcp"; port = cfg.whip_port;};
+  availability = {proto = "tcp"; port = cfg.health_port;};
+};
+idr.envoy.gateways.public = {
+  id = top.self.idr.meta.roles.ingress.ingressId; # Envoy's public gateway.
+  psk = {sopsFile = ./public.enc.json; key = "psk"; generate.wireguard.psk = true;};
+  ingress.certificates = [certificate];
+  ingress.envoy = {
+    meshClusters = {whip-start = whip; whip-control = whip;};
+    resources = {
+      routes = [{
+        name = public.ingress.routes;
+        virtual_hosts = [{
+          name = "whip";
+          domains = ["publish.example.com"];
+          routes = [
+            {
+              match = {
+                path_separated_prefix = "/whip";
+                headers = [{name = ":method"; string_match.exact = "POST";}];
+              };
+              route.cluster = "whip-start";
+            }
+            {match.path_separated_prefix = "/whip"; route.cluster = "whip-control";}
+          ];
+        }];
+      }];
+      clusters = [
+        {name = "whip-start"; health_checks = [(check "/availability")];}
+        {name = "whip-control"; health_checks = [(check "/health")];}
+        {
+          name = "rtmp";
+          type = "STRICT_DNS";
+          dns_lookup_family = "V6_ONLY";
+          common_lb_config.healthy_panic_threshold.value = 0;
+          health_checks = [(check "/availability")];
+          load_assignment = {
+            cluster_name = "rtmp";
+            endpoints = [{
+              lb_endpoints = [{
+                endpoint = {
+                  address.socket_address = {address = "${peer}.mesh"; port_value = cfg.rtmp_port;};
+                  health_check_config.port_value = cfg.health_port;
                 };
-                route.cluster = "whip-start";
-              }
-              {match.path_separated_prefix = "/whip"; route.cluster = "whip-control";}
-            ];
-          }];
-        }];
-        clusters = [
-          {name = "whip-start"; health_checks = [(check "/availability")];}
-          {name = "whip-control"; health_checks = [(check "/health")];}
-          {
-            name = "rtmp";
-            type = "STRICT_DNS";
-            dns_lookup_family = "V6_ONLY";
-            common_lb_config.healthy_panic_threshold.value = 0;
-            health_checks = [(check "/availability")];
-            load_assignment = {
-              cluster_name = "rtmp";
-              endpoints = [{
-                lb_endpoints = [{
-                  endpoint = {
-                    address.socket_address = {address = "${peer}.mesh"; port_value = cfg.rtmp_port;};
-                    health_check_config.port_value = cfg.health_port;
-                  };
-                }];
               }];
-            };
-          }
-        ];
-        listeners = [{
-          name = "rtmps";
-          address.socket_address = {address = "::"; ipv4_compat = true; port_value = 1936;};
-          filter_chains = [{
-            transport_socket = {
-              name = "envoy.transport_sockets.tls";
-              typed_config = {
-                "@type" = "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext";
-                common_tls_context.tls_certificate_sds_secret_configs = [{inherit (certificate) name;}];
-              };
-            };
-            filters = [{
-              name = "envoy.filters.network.tcp_proxy";
-              typed_config = {
-                "@type" = "type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy";
-                stat_prefix = "rtmp";
-                cluster = "rtmp";
-              };
             }];
+          };
+        }
+      ];
+      listeners = [{
+        name = "rtmps";
+        address.socket_address = {address = "::"; ipv4_compat = true; port_value = 1936;};
+        filter_chains = [{
+          transport_socket = {
+            name = "envoy.transport_sockets.tls";
+            typed_config = {
+              "@type" = "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext";
+              common_tls_context.tls_certificate_sds_secret_configs = [{inherit (certificate) name;}];
+            };
+          };
+          filters = [{
+            name = "envoy.filters.network.tcp_proxy";
+            typed_config = {
+              "@type" = "type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy";
+              stat_prefix = "rtmp";
+              cluster = "rtmp";
+            };
           }];
         }];
-      };
+      }];
     };
   };
 };
@@ -241,24 +247,22 @@ and segments. The proxy authenticates by mesh address, since Ingress
 requires a proxy URL without credentials.
 
 ```nix
-# In the ingest role
-system.services.ingest = {config, ...}: {
-  idr.envoy.gateways.sources = {
-    id = "cccccccccccc"; # Source gateway mesh ID.
-    psk = {sopsFile = ./sources.enc.json; key = "psk"; generate.wireguard.psk = true;};
-    egress.listeners = [];
-    egress.forwardProxy = {
-      hostnames = ["media.example.com" "cdn.example.com"];
-      tls = false;
-    };
+# In the ingest service
+idr.envoy.gateways.sources = {
+  id = top.self.idr.meta.roles.egress.egressId; # Envoy's source gateway.
+  psk = {sopsFile = ./sources.enc.json; key = "psk"; generate.wireguard.psk = true;};
+  egress.listeners = [];
+  egress.forwardProxy = {
+    hostnames = ["media.example.com" "cdn.example.com"];
+    tls = false;
   };
-  idr.livekit-ingress.settings.url_pull_proxy =
-    config.idr.envoy.gateways.sources.egress.forwardProxy.url;
 };
+idr.livekit-ingress.settings.url_pull_proxy =
+  config.idr.envoy.gateways.sources.egress.forwardProxy.url;
 ```
 
-Enable `idr.forwardProxy` on the gateway and import
-`ingest.idr.envoy.gateways.sources.module` there. Here the worker verifies
+Enable `idr.forwardProxy` on the gateway and import the ingest service's
+`idr.envoy.gateways.sources.module` there. Here the worker verifies
 TLS directly with the origin. Add `allowHttp = true;` to the grant for
 plain HTTP on port 80.
 

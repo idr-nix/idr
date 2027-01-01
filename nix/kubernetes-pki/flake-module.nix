@@ -1,4 +1,6 @@
 top: {lib, ...}: {
+  imports = top.idr-lib.importModules ./checks top;
+
   flake.modules.service.kubelet-serving-approver = lib.modules.importApply ./service-module.nix top;
 
   perSystem = {pkgs, ...}: {

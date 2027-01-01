@@ -1,4 +1,6 @@
 top: {lib, ...}: {
+  imports = top.idr-lib.importModules ./checks top;
+
   flake.modules.service.glitchtip = lib.modules.importApply ./service-module.nix top;
   idr.reminders.glitchtip-login = {
     description = "Check for upstream OIDC auto-redirect and passwordless login settings. When available use them and remove oidc.nix and the glitchtip-oidc package.";

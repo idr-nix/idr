@@ -18,60 +18,75 @@ Pod. Give all candidates the same mesh ID. It gets a
 access, so run bootstrap only on machines of the cluster's administrators. On the
 API's mesh service, allow this mesh ID to reach the API port.
 
-In this example the machine `control` runs the API server `api`, the registrar
-`reg` and the approver `approve` of the
+In this example the machine `control` runs the role `control` with the API
+server `api`. It also runs the role `administration` with the registrar `reg`
+and the approver `approve` of the
 [enrollment guide](../kubernetes-enrollment/README.md#configure-the-cluster), the
 [drain controller](../kubernetes-drain/README.md) `maintenance` and the
 [publisher](../kubernetes-state/README.md#apply-from-a-machine) `publish` of the
-state declaration.
+state declaration. Bootstrap is the service `initialize` of the same role. The
+roles declare the mesh IDs in their [metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-# In the role of every candidate
-top: {pkgs, ...}: let
-  inherit (top) idr-lib;
-  psk = key: {sopsFile = ./bootstrap.enc.json; inherit key; generate.wireguard.psk = true;};
-  root = top.config.idr.secrets."kube-<id>".certificate.caBundle;
-  # The same arguments as on the workers
-  addons = idr-lib.kubernetesAddons pkgs {};
+# nix/role/administration/flake-module.nix
+idr.meta.roles.administration.initializeId = "666666666666";
+
+# nix/role/control/flake-module.nix
+idr.meta.roles.control.apiId = "aaaaaaaaaaaa";
+idr.meta.roles.control.caId = "777777777777";
+```
+
+```nix
+# In the administration role, which every candidate enables
+top: {config, lib, ...}: let
+  roles = top.self.idr.meta.roles;
+  meta = roles.administration;
+  cfg = config.idr.roles.${meta.name};
+  bootstrapPsk = key: {sopsFile = ./bootstrap.enc.json; inherit key; generate.wireguard.psk = true;};
+  root = top.config.idr.secrets."kube-${roles.kube-ca.id}".certificate.caBundle;
   control = top.self.nixosConfigurations.control.config.system.services;
-  registrar = control.reg.idr.kubernetes-registrar;
-  maintenance = control.maintenance.idr;
+  registrar = control."reg-${meta.id}".idr.kubernetes-registrar;
+  maintenance = control."maintenance-${meta.id}".idr;
   drain = maintenance.kubernetes-drain-controller;
 in {
+  # ... generated role declarations
   imports = [top.inputs.idr.modules.nixos.certificates];
-  system.services.initialize = {config, ...}: {
-    imports = with top.inputs.idr.modules.service; [kubernetes-bootstrap certificates];
-    idr.certificates.cluster = {
-      id = "777777777777";
-      psk = psk "ca-psk";
-      rootCertificate = root;
-      issue.bootstrap.client = {
-        commonName = "blue:bootstrap";
-        organizations = ["system:masters"];
+
+  config = lib.mkIf cfg.enable {
+    system.services."initialize-${meta.id}" = {config, ...}: {
+      imports = with top.inputs.idr.modules.service; [kubernetes-bootstrap kubernetes-addons certificates];
+      idr.certificates.cluster = {
+        id = roles.control.caId;
+        psk = bootstrapPsk "ca-psk";
+        rootCertificate = root;
+        issue.bootstrap.client = {
+          commonName = "blue:bootstrap";
+          organizations = ["system:masters"];
+        };
       };
-    };
-    idr.mesh = {
-      id = "666666666666";
-      peers."aaaaaaaaaaaa".psk = psk "api-psk";
-    };
-    idr.kubernetes-bootstrap = {
-      cluster = "blue";
-      api = {
-        server = "https://aaaaaaaaaaaa.mesh:6443";
-        caFile = root;
-        client = config.idr.certificates.cluster.issue.bootstrap;
+      idr.mesh = {
+        id = meta.initializeId;
+        peers.${roles.control.apiId}.psk = bootstrapPsk "api-psk";
       };
-      # By the declaration's name
-      states.blue.bundle = control.publish.idr.kubernetes-state.bootstrap;
-      enrollment = registrar.bootstrap;
-      apiServers = [control.api.idr.kube-apiserver];
-      infrastructure = addons.infrastructure ++ drain.infrastructure;
-      grants =
-        drain.resources
-        ++ maintenance.kubernetes-enrollment-reader.resources
-        ++ control.approve.idr.kubelet-serving-approver.resources;
-      isolation = drain.isolation;
-      timeout = 600;
+      idr.kubernetes-bootstrap = {
+        cluster = "blue";
+        api = {
+          server = "https://${roles.control.apiId}.mesh:6443";
+          caFile = root;
+          client = config.idr.certificates.cluster.issue.bootstrap;
+        };
+        # By the declaration's name
+        states.blue.bundle = control."publish-${meta.id}".idr.kubernetes-state.bootstrap;
+        enrollment = registrar.bootstrap;
+        apiServers = [control."api-${roles.control.id}".idr.kube-apiserver];
+        infrastructure = drain.infrastructure;
+        grants =
+          drain.resources
+          ++ maintenance.kubernetes-enrollment-reader.resources
+          ++ control."approve-${meta.id}".idr.kubelet-serving-approver.resources;
+        isolation = drain.isolation;
+        timeout = 600;
+      };
     };
   };
 }
@@ -93,13 +108,13 @@ start the publisher after bootstrap, so that it applies such a change within the
 deployment.
 
 ```nix
-# In the role of a candidate with the publisher
-system.services.publish.systemd = {
+# In the publish service of the administration role
+systemd = {
   service = {
-    requires = ["initialize-apply.service"];
-    after = ["initialize-apply.service"];
+    requires = ["initialize-${meta.id}-apply.service"];
+    after = ["initialize-${meta.id}-apply.service"];
   };
-  services.switch.after = ["initialize-apply.service" "initialize-switch.service"];
+  services.switch.after = ["initialize-${meta.id}-apply.service" "initialize-${meta.id}-switch.service"];
 };
 ```
 
@@ -125,13 +140,13 @@ declaration to continue. What the failed one added and the new one leaves out
 is [withdrawn](#infrastructure) like anything else that you remove. If the API
 stays away past `timeout`, the run repeats in the background, even after a failed
 deployment. It retries after 30 seconds and waits longer during a switch.
-`systemctl restart initialize-apply.service` does it at once.
+`systemctl restart initialize-<role-id>-apply.service` does it at once.
 
 With [telemetry](../telemetry/README.md), each candidate counts runs and CPU
-time since boot. See `/run/initialize/metrics.prom` for the last run and
-`/run/initialize/install.prom` for the last installation or repair. They show
-phase and retry times, CPU time including child processes, direct API reads
-(including discovery), `kubectl` calls, writes and deletions. When the mesh
+time since boot. See `/run/initialize-<role-id>/metrics.prom` for the last run
+and `/run/initialize-<role-id>/install.prom` for the last installation or repair.
+They show phase and retry times, CPU time including child processes, direct API
+reads (including discovery), `kubectl` calls, writes and deletions. When the mesh
 declaration and the live objects match the record, bootstrap only reads.
 An alert reports a failure after 15 minutes without success, a
 successful run that took over half of `timeout`, or CPU time over a quarter of
@@ -139,27 +154,32 @@ successful run that took over half of `timeout`, or CPU time over a quarter of
 
 ### Infrastructure
 
-`infrastructure` is a list of waves, installed in order. IDR's components
-bring theirs. Append your own to the list.
+`infrastructure` is a list of waves, installed in order. The modules of the
+[add-ons](../kubernetes-addons/README.md) and of
+[KubeVirt](../kubevirt/README.md) put their waves ahead of the list, and that
+of [Ceph CSI](../kubernetes-ceph-csi/README.md) puts its own behind it.
+Append your own. What belongs in a namespace of Ceph CSI goes behind its
+waves, with `lib.mkAfter`.
 
 ```nix
-# In the administration role, in place of its infrastructure
-system.services.initialize.idr.kubernetes-bootstrap.approvedReplacements = [];
-system.services.initialize.idr.kubernetes-bootstrap.infrastructure =
-  addons.infrastructure
-  ++ drain.infrastructure
-  ++ [
-    {files = [./operator/namespace.yaml ./operator/crds.yaml];}
-    {
-      files = [./operator/workloads];
-      resources = [{
-        apiVersion = "example.org/v1";
-        kind = "Pool";
-        metadata = {name = "main"; namespace = "operator";};
-        spec.size = 3;
-      }];
-    }
-  ];
+# In the initialize service, in place of its infrastructure
+idr.kubernetes-bootstrap = {
+  approvedReplacements = [];
+  infrastructure =
+    drain.infrastructure
+    ++ [
+      {files = [./operator/namespace.yaml ./operator/crds.yaml];}
+      {
+        files = [./operator/workloads];
+        resources = [{
+          apiVersion = "example.org/v1";
+          kind = "Pool";
+          metadata = {name = "main"; namespace = "operator";};
+          spec.size = 3;
+        }];
+      }
+    ];
+};
 ```
 
 `files` takes JSON and YAML manifests and directories of them. Put Namespaces
@@ -200,8 +220,8 @@ have bootstrap delete objects of such a kind when they come and go, declare an
 inventory.
 
 ```nix
-# In the administration role
-system.services.initialize.idr.kubernetes-bootstrap.inventories.grants = {
+# In the initialize service
+idr.kubernetes-bootstrap.inventories.grants = {
   apiVersion = "example.org/v1";
   kind = "Grant";
   resources = [{
@@ -236,8 +256,8 @@ of the machine. IDR's components declare the exceptions that they need in
 `infrastructure`. List other accounts in `hostUsers`.
 
 ```nix
-# In the administration role, in place of its isolation
-system.services.initialize.idr.kubernetes-bootstrap.isolation = drain.isolation // {
+# In the initialize service, in place of its isolation
+idr.kubernetes-bootstrap.isolation = drain.isolation // {
   hostUsers = [{namespace = "backup"; serviceAccount = "node-agent";}];
   # Operators that safely recreate any evicted Pod
   customOwners = [{
@@ -347,10 +367,10 @@ against deletion. To change the ClusterRole of the Cilium agent, follow
 
 If somebody changed or deleted what bootstrap installed, the next deployment of
 a candidate puts it back in the background. To do it now and see the result, run
-`systemctl restart initialize-apply.service`. This does not bring back data, such
-as the custom resources that were deleted with their definition. If the service
-names an object that it cannot change or did not install, delete that object and
-repeat the command. **Do not delete one that holds data**, such as a
+`systemctl restart initialize-<role-id>-apply.service`. This does not bring back
+data, such as the custom resources that were deleted with their definition. If the
+service names an object that it cannot change or did not install, delete that
+object and repeat the command. **Do not delete one that holds data**, such as a
 PersistentVolumeClaim, a Namespace or a CRD, which take everything in them along.
 Leave it out of the declaration instead. An existing namespace can be
 [taken over without bootstrap](../kubernetes-state/README.md#without-the-bootstrap-service).

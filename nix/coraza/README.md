@@ -32,10 +32,9 @@ applicable policy so Coraza can inspect the headers and URL without buffering
 bodies. The gateway still waits for those verdicts. Keep `responseBody = false`
 on streaming routes so Coraza can release the response after the header check.
 
-The examples use role modules. In a generated role, put the `system.services`
-definitions inside its `config = lib.mkIf cfg.enable { ... };` block.
-Comments starting with `# ...` mark existing settings omitted from the
-examples. [Create a role](../../docs/mk-role.md).
+The examples are excerpts of role modules. Comments starting with `# ...`
+mark existing settings omitted from the examples.
+[Create a role](../../docs/mk-role.md).
 
 ### Inspect Envoy ingress and egress
 
@@ -43,56 +42,65 @@ Set the policies alongside the application's gateway IDs and keys. The ingress
 logs CRS matches by default. Its named `events` route inspects headers and URLs
 without buffering bodies, and `health` skips the application policy. The egress
 rejects requests carrying `X-Development-Only` before Envoy adds upstream
-credentials, with a bypass on its named `internal-status` route.
+credentials, with a bypass on its named `internal-status` route. The
+application's role declares its mesh ID in its
+[metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-# nix/role/api-worker/nixos-module.nix
-top: {config, ...}: {
-  config.system.services = {
-    api-worker = {
-      imports = [top.inputs.idr.modules.service.envoy-gateways];
-      idr.mesh.id = "aaaaaaaaaaaa";
-      # ... application process
-      idr.envoy.gateways.public = {
-        id = "bbbbbbbbbbbb";
-        psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-        # ... certificates and Envoy routes named "events" and "health"
-        ingress.coraza = {};
-        ingress.corazaRoutes = {
-          events = {
-            requestBody = false;
-            responseBody = false;
-          };
-          health = null;
-        };
+# nix/role/api-worker/flake-module.nix
+idr.meta.roles.api-worker.apiWorkerId = "aaaaaaaaaaaa";
+
+# nix/role/api-worker/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+system.services."api-worker-${meta.id}" = {
+  imports = [top.inputs.idr.modules.service.envoy-gateways];
+  idr.mesh.id = meta.apiWorkerId;
+  # ... application process
+  idr.envoy.gateways.public = {
+    id = top.self.idr.meta.roles.ingress.ingressId;
+    psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+    # ... certificates and Envoy routes named "events" and "health"
+    ingress.coraza = {};
+    ingress.corazaRoutes = {
+      events = {
+        requestBody = false;
+        responseBody = false;
       };
-      idr.envoy.gateways.outbound = {
-        id = "cccccccccccc";
-        psk = {sopsFile = ./egress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-        # ... domains and envoy listener and route configuration
-        egress.coraza = {
-          mode = "block";
-          crs = false;
-          requestBody = false;
-          afterCRS = [
-            ''SecRule &REQUEST_HEADERS:X-Development-Only "@gt 0" "id:10001,phase:1,deny,status:403,log"''
-          ];
-        };
-        egress.corazaRoutes.internal-status = null;
-      };
-    };
-    public-ingress = {
-      imports = [config.system.services.api-worker.idr.envoy.gateways.public.module];
-      idr.mesh.id = "bbbbbbbbbbbb";
-      # ... public listeners
-    };
-    api-egress = {
-      imports = [config.system.services.api-worker.idr.envoy.gateways.outbound.module];
-      idr.mesh.id = "cccccccccccc";
-      # ... egress listeners, route named "internal-status", and upstream cluster
+      health = null;
     };
   };
-}
+  idr.envoy.gateways.outbound = {
+    id = top.self.idr.meta.roles.egress.egressId;
+    psk = {sopsFile = ./egress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+    # ... domains and envoy listener and route configuration
+    egress.coraza = {
+      mode = "block";
+      crs = false;
+      requestBody = false;
+      afterCRS = [
+        ''SecRule &REQUEST_HEADERS:X-Development-Only "@gt 0" "id:10001,phase:1,deny,status:403,log"''
+      ];
+    };
+    egress.corazaRoutes.internal-status = null;
+  };
+};
+```
+
+```nix
+# nix/role/ingress/nixos-module.nix, in the let of the role
+apiWorker = config.system.services."api-worker-${top.self.idr.meta.roles.api-worker.id}";
+
+# In the ingress service
+imports = [apiWorker.idr.envoy.gateways.public.module];
+# ... public listeners
+```
+
+```nix
+# nix/role/egress/nixos-module.nix, in the let of the role
+apiWorker = config.system.services."api-worker-${top.self.idr.meta.roles.api-worker.id}";
+
+# In the egress service
+imports = [apiWorker.idr.envoy.gateways.outbound.module];
+# ... egress listeners, route named "internal-status", and upstream cluster
 ```
 
 The gateway imports above refer to an application on the same machine.
@@ -124,38 +132,32 @@ ambiguous, name the shared route and use this option. Leave
 use `corazaRoutes` for the routes they own.
 
 ```nix
-# nix/role/ingress/nixos-module.nix
-top: {...}: {
-  config.system.services.public-ingress = {
-    imports = [top.inputs.idr.modules.service.envoy];
-    idr.mesh.id = "bbbbbbbbbbbb";
-    idr.envoy = {
-      resources = {
-        # ... HTTPS listener that uses the "https" route table
-        # ... upstream cluster named "orders"
+# nix/role/ingress/nixos-module.nix, in the ingress service
+idr.envoy = {
+  resources = {
+    # ... HTTPS listener that uses the "https" route table
+    # ... upstream cluster named "orders"
+    routes = [{
+      name = "https";
+      virtual_hosts = [{
+        name = "api";
+        domains = ["api.example.test"];
         routes = [{
-          name = "https";
-          virtual_hosts = [{
-            name = "api";
-            domains = ["api.example.test"];
-            routes = [{
-              name = "orders";
-              match.prefix = "/orders";
-              route.cluster = "orders";
-            }];
-          }];
+          name = "orders";
+          match.prefix = "/orders";
+          route.cluster = "orders";
         }];
-      };
-      coraza.ingressBefore = ["envoy.filters.http.local_ratelimit"];
-      coraza.routes.https.api.orders = {
-        mode = "block";
-        files."waf/orders.conf" = ./waf/orders.conf;
-        files."waf/words.txt" = ./waf/words.txt;
-        afterCRS = ["Include waf/orders.conf"];
-      };
-    };
+      }];
+    }];
   };
-}
+  coraza.ingressBefore = ["envoy.filters.http.local_ratelimit"];
+  coraza.routes.https.api.orders = {
+    mode = "block";
+    files."waf/orders.conf" = ./waf/orders.conf;
+    files."waf/words.txt" = ./waf/words.txt;
+    afterCRS = ["Include waf/orders.conf"];
+  };
+};
 ```
 
 ### Inspect calls to agentgateway
@@ -166,47 +168,50 @@ header-only policy and skip the named `health` route. The gateway imports both
 applications' modules on the same machine.
 
 ```nix
-# nix/role/llm/nixos-module.nix
-top: {config, ...}: {
-  config.system.services = {
-    chat = {
-      imports = [top.inputs.idr.modules.service.agentgateway];
-      idr.mesh.id = "dddddddddddd";
-      # ... application process
-      idr.agentgateway = {
-        id = "eeeeeeeeeeee";
-        psk = {sopsFile = ./chat-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-        # ... names and other client settings
-        coraza = {mode = "block";};
-        corazaRoutes.health = null;
-        corazaEndpoints.llm = {
-          mode = "block";
-          requestBody = false;
-          responseBody = false;
-        };
+# nix/role/llm/flake-module.nix
+idr.meta.roles.llm.chatId = "dddddddddddd";
+idr.meta.roles.llm.reportingId = "ffffffffffff";
+idr.meta.roles.llm.llmGatewayId = "eeeeeeeeeeee";
+
+# nix/role/llm/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+system.services = {
+  "chat-${meta.id}" = {
+    imports = [top.inputs.idr.modules.service.agentgateway];
+    idr.mesh.id = meta.chatId;
+    # ... application process
+    idr.agentgateway = {
+      id = meta.llmGatewayId;
+      psk = {sopsFile = ./chat-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+      # ... names and other client settings
+      coraza = {mode = "block";};
+      corazaRoutes.health = null;
+      corazaEndpoints.llm = {
+        mode = "block";
+        requestBody = false;
+        responseBody = false;
       };
-    };
-    reporting = {
-      imports = [top.inputs.idr.modules.service.agentgateway];
-      idr.mesh.id = "ffffffffffff";
-      # ... application process
-      idr.agentgateway = {
-        id = "eeeeeeeeeeee";
-        psk = {sopsFile = ./reporting-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-        # ... names and other client settings
-      };
-    };
-    llm-gateway = {
-      imports = [
-        top.inputs.idr.modules.service.agentgateway-server
-        config.system.services.chat.idr.agentgateway.module
-        config.system.services.reporting.idr.agentgateway.module
-      ];
-      idr.mesh.id = "eeeeeeeeeeee";
-      # ... idr.agentgateway-server gateways, LLM models, and HTTP route named "health"
     };
   };
-}
+  "reporting-${meta.id}" = {
+    imports = [top.inputs.idr.modules.service.agentgateway];
+    idr.mesh.id = meta.reportingId;
+    # ... application process
+    idr.agentgateway = {
+      id = meta.llmGatewayId;
+      psk = {sopsFile = ./reporting-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+      # ... names and other client settings
+    };
+  };
+  "llm-gateway-${meta.id}" = {
+    imports = [
+      top.inputs.idr.modules.service.agentgateway-server
+      config.system.services."chat-${meta.id}".idr.agentgateway.module
+      config.system.services."reporting-${meta.id}".idr.agentgateway.module
+    ];
+    idr.mesh.id = meta.llmGatewayId;
+    # ... idr.agentgateway-server gateways, LLM models, and HTTP route named "health"
+  };
+};
 ```
 
 Coraza sees the request from `chat` before agentgateway rewrites it or adds
@@ -310,5 +315,5 @@ processor change, systemd's `Found left-over process` warnings are expected.
 For the `llm-gateway` service, run
 
 ```sh
-journalctl -u llm-gateway-coraza.service
+journalctl -u llm-gateway-<role-id>-coraza.service
 ```

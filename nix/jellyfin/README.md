@@ -10,17 +10,25 @@ active one mounts the image holding accounts, watch history and metadata.
 
 Give Jellyfin a dedicated [Ceph RBD image](../ceph/README.md#clients)
 with exclusive locking. Use a separate mesh ID for the storage client.
+The cinema role declares both IDs in its
+[metadata](../../docs/mk-role.md#role-metadata).
 Each database commit waits for the image, so allow for storage latency
 when importing a large library or migrating the database.
 Here `cephxKey` is the [storage role's generator](../ceph/README.md#configure-the-cluster).
 
 ```nix
-# In the storage role
-system.services.ceph.idr.ceph = {
+# nix/role/cinema/flake-module.nix
+idr.meta.roles.cinema.cinemaId = "aaaaaaaaaaaa";
+idr.meta.roles.cinema.storageId = "bbbbbbbbbbbb";
+```
+
+```nix
+# In the storage role's ceph service
+idr.ceph = {
   cluster.pools.cinema.application.rbd = {};
   cluster.rbd.cinema.images.server.size = "50G";
   clients.cinema = {
-    meshId = storageId;
+    meshId = top.self.idr.meta.roles.cinema.storageId;
     psk = {sopsFile = ./cinema.enc.json; key = "psk"; generate.wireguard.psk = true;};
     key = cephxKey ./cinema-cephx.enc.json;
     caps = {
@@ -34,32 +42,31 @@ system.services.ceph.idr.ceph = {
 ### Server and ingress
 
 Mount the films at `/srv/films` on each candidate before starting Jellyfin.
-Give the `cinema` account read access. Reserve the same UID and GID on
-each machine. Use the cinema role's mesh ID for `cinemaId` and the Ceph
-client's ID for `storageId`. The [Envoy ingress](../envoy/README.md#gateways)
-with mesh ID `edgeId` serves `media.example.com` over HTTPS.
+Give the `cinema-<role-id>` account read access. Reserve the same UID and
+GID on each machine. The [Envoy ingress](../envoy/README.md#gateways) serves
+`media.example.com` over HTTPS.
 
 ```nix
 # In the cinema role
-users.groups.cinema.gid = 15105;
-users.users.cinema = {isSystemUser = true; uid = 15105; group = "cinema";};
-system.services.cinema = let
-  ceph = top.self.nixosConfigurations.storage1.config.system.services.ceph;
+users.groups."cinema-${meta.id}".gid = 15105;
+users.users."cinema-${meta.id}" = {isSystemUser = true; uid = 15105; group = "cinema-${meta.id}";};
+system.services."cinema-${meta.id}" = let
+  ceph = top.self.nixosConfigurations.storage1.config.system.services."ceph-${top.self.idr.meta.roles.storage.id}";
   films = "/srv/films";
 in {
   imports = [top.inputs.idr.modules.service.jellyfin];
-  idr.mesh.id = cinemaId;
+  idr.mesh.id = meta.cinemaId;
   services.storage = {
     imports = [ceph.idr.ceph.clients.cinema.module];
-    idr.mesh.id = storageId;
+    idr.mesh.id = meta.storageId;
   };
   idr.envoy.gateways.public = {
-    id = edgeId;
+    id = top.self.idr.meta.roles.ingress.ingressId;
     psk = {sopsFile = ./edge.enc.json; key = "psk"; generate.wireguard.psk = true;};
     ingress.tlsListeners = ["https"];
   };
   idr.jellyfin = {
-    ha = {client = "cinema"; image = "cinema/server"; user = "cinema";};
+    ha = {client = "cinema"; image = "cinema/server"; user = "cinema-${meta.id}";};
     admin = {
       name = "librarian";
       password = {
@@ -79,9 +86,9 @@ in {
 ```
 
 ```nix
-# In the ingress role
-system.services.ingress.imports = [
-  top.self.nixosConfigurations.cinema1.config.system.services.cinema.idr.envoy.gateways.public.module
+# In the ingress service
+imports = [
+  top.self.nixosConfigurations.cinema1.config.system.services."cinema-${top.self.idr.meta.roles.cinema.id}".idr.envoy.gateways.public.module
 ];
 ```
 
@@ -155,12 +162,12 @@ Use a [private namespace](../network/README.md#place-a-service) shared
 with a trusted local client or proxy. Here `/persist` is a mounted filesystem.
 
 ```nix
-# In a standalone role
-idr.network.namespaces.cinema = {};
-system.services.cinema = {
+# In the cinema role, in place of the service above
+idr.network.namespaces."cinema-${meta.id}" = {};
+system.services."cinema-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.jellyfin];
-  idr.network.join = "cinema";
-  idr.dataDirs.default = {path = "/persist/cinema"; requiredMount = "/persist";};
+  idr.network.join = "cinema-${meta.id}";
+  idr.dataDirs.default = {path = "/persist/cinema-${meta.id}"; requiredMount = "/persist";};
   idr.jellyfin = {
     admin = {
       name = "librarian";
@@ -194,22 +201,22 @@ interrupts playback.
 
 Add or replace a candidate by enabling the same role with access to the
 existing image and media. To retire one, run
-`systemctl stop idr-mesh-netns@cinema.service` there and confirm
-`systemctl is-active idr-mesh-active@cinema.target` on its replacement
-before disabling the role. Playback can stop during takeover. Reconnect
-at the same address.
+`systemctl stop idr-mesh-netns@cinema-<role-id>.service` there and confirm
+`systemctl is-active idr-mesh-active@cinema-<role-id>.target` on its
+replacement before disabling the role. Playback can stop during takeover.
+Reconnect at the same address.
 
 To move the local server above to the shared image, stop Jellyfin and copy
-the entire contents of `/persist/cinema/data/` into `data/` on the image.
-Include `config/`, `data/`, `metadata/` and `plugins/`. Verify that
-`data/config/system.xml` is present on the image and give the `cinema`
-account ownership of the copied tree. Unmount the image before starting
-either candidate.
+the entire contents of `/persist/cinema-<role-id>/data/` into `data/` on the
+image. Include `config/`, `data/`, `metadata/` and `plugins/`. Verify that
+`data/config/system.xml` is present on the image and give the
+`cinema-<role-id>` account ownership of the copied tree. Unmount the image
+before starting either candidate.
 
 Before an upgrade, stop all candidates and
 [back up Jellyfin](https://jellyfin.org/docs/general/administration/backup-and-restore/).
-Preserve `data/` on the image or `/persist/cinema/data` on the single
-server. Back up the media separately.
+Preserve `data/` on the image or `/persist/cinema-<role-id>/data` on the
+single server. Back up the media separately.
 For long migrations increase `idr.mesh.singleton.healthTimeoutSeconds`
 and `systemd.service.serviceConfig.TimeoutStartSec` to allow for mounting,
 startup and migration. Start one upgraded server, verify login and

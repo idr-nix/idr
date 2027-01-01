@@ -2,25 +2,34 @@
 
 Run the same role on three machines. Each needs an independent durable
 dataset. MongoDB Community Edition uses the SSPL. The default package
-allows that package specifically.
+allows that package specifically. The roles declare their services' mesh IDs
+in their [metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-# In the database role
+# nix/role/history/flake-module.nix
+idr.meta.roles.history.historyId = "aaaaaaaaaaaa";
+
+# nix/role/messages/flake-module.nix
+idr.meta.roles.messages.messagesId = "bbbbbbbbbbbb";
+```
+
+```nix
+# In the history role, whose module takes pkgs as an argument
 config = lib.mkIf cfg.enable {
-  disko.devices.zpool.p1.datasets.history.type = "zfs_fs";
+  disko.devices.zpool.p1.datasets."history-${meta.id}".type = "zfs_fs";
   environment.systemPackages = [top.inputs.idr.packages.${pkgs.stdenv.hostPlatform.system}.idr-mongodb];
-  system.services.history = {
+  system.services."history-${meta.id}" = {
     imports = [top.inputs.idr.modules.service.mongodb];
-    idr.mesh.id = id;
-    idr.mesh.peers.${id}.psk = {sopsFile = ./members.enc.json; key = "psk"; generate.wireguard.psk = true;};
-    idr.dataDirs.default = {path = "/p1/history"; requiredMount = true;};
+    idr.mesh.id = meta.historyId;
+    idr.mesh.peers.${meta.historyId}.psk = {sopsFile = ./members.enc.json; key = "psk"; generate.wireguard.psk = true;};
+    idr.dataDirs.default = {path = "/p1/history-${meta.id}"; requiredMount = true;};
     idr.mongodb = {
       settings.replication.replSetName = "history";
       initialMembers = 3;
       memberKeys = [{sopsFile = ./members.enc.json; key = "key"; generate.random = {bytes = 48; encoding = "base64";};}];
       adminPassword = {sopsFile = ./members.enc.json; key = "admin"; generate.password = {}; rotate = null;};
       clients.messages = {
-        meshId = top.self.nixosConfigurations.messages-1.config.system.services.messages.idr.mesh.id;
+        meshId = top.self.idr.meta.roles.messages.messagesId;
         psk = {sopsFile = ./messages.enc.json; key = "psk"; generate.wireguard.psk = true;};
         password = {sopsFile = ./messages.enc.json; key = "password"; generate.password = {};};
         rotation = {
@@ -43,15 +52,15 @@ secrets from member secrets.
 ### Applications
 
 ```nix
-# In the application role
-system.services.messages = {config, ...}: let
-  database = top.self.nixosConfigurations.db1.config.system.services.history;
+# In the messages role
+system.services."messages-${meta.id}" = {config, ...}: let
+  database = top.self.nixosConfigurations.db1.config.system.services."history-${top.self.idr.meta.roles.history.id}";
   client = config.idr.mongodb-client.messages;
 in {
   imports = [
     database.idr.mongodb.clients.messages.module
   ];
-  idr.mesh.id = id;
+  idr.mesh.id = meta.messagesId;
   idr.mongodb-client.messages.options.maxPoolSize = 30;
   systemd.service.environment = {
     MONGODB_URI = client.url;
@@ -81,7 +90,7 @@ For an application that reloads both fields together, give it the JSON
 file containing `user` and `password` and configure its reload command.
 
 ```nix
-# In the application service, with the same client module imported
+# In the messages service
 idr.mongodb-client.messages.onChange = "reload";
 systemd.service.environment.MONGODB_CREDENTIALS_FILE = client.credentials.path;
 ```
@@ -127,12 +136,13 @@ and member keys. The client module supplies a loopback URL and the same
 login options as above.
 
 ```nix
-# In a role on one machine
-idr.network.namespaces.archive = {};
-system.services.history = {
+# In the messages role, on one machine, in place of the service above
+idr.network.namespaces."archive-${meta.id}" = {};
+disko.devices.zpool.p1.datasets."history-${meta.id}".type = "zfs_fs";
+system.services."history-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.mongodb];
-  idr.network.join = "archive";
-  idr.dataDirs.default = {path = "/p1/history"; requiredMount = true;};
+  idr.network.join = "archive-${meta.id}";
+  idr.dataDirs.default = {path = "/p1/history-${meta.id}"; requiredMount = true;};
   idr.mongodb = {
     adminPassword = {sopsFile = ./members.enc.json; key = "admin";};
     clients.messages = {
@@ -142,9 +152,9 @@ system.services.history = {
     };
   };
 };
-system.services.messages = {
-  imports = [config.system.services.history.idr.mongodb.clients.messages.module];
-  idr.network.join = "archive";
+system.services."messages-${meta.id}" = {
+  imports = [config.system.services."history-${meta.id}".idr.mongodb.clients.messages.module];
+  idr.network.join = "archive-${meta.id}";
   # Application settings as above
 };
 ```
@@ -197,10 +207,13 @@ the config servers' `adminPassword` and `previousAdminPassword`. Declare
 clients on the routers.
 
 ```nix
-# In the router service, with the component peers declared
+# nix/role/history/flake-module.nix, for the service of the shard eu
+idr.meta.roles.history.euId = "123456abcdef";
+
+# In the router service of the same role, with the component peers declared
 idr.mongodb.sharding = {
   shards.eu = {
-    connection = "eu/first.123456abcdef.mesh:27017,second.123456abcdef.mesh:27017,third.123456abcdef.mesh:27017";
+    connection = "eu/first.${meta.euId}.mesh:27017,second.${meta.euId}.mesh:27017,third.${meta.euId}.mesh:27017";
     zones = ["EU"];
   };
   databases.history = {
@@ -226,7 +239,8 @@ server members. Reserve the backup identity for PBM, which has unrestricted
 privileges. Connect external storage through an [egress gateway](../envoy/README.md#gateways).
 
 ```nix
-system.services.history.idr.mongodb = {
+# In the history service
+idr.mongodb = {
   exporter.password = {sopsFile = ./members.enc.json; key = "metrics"; generate.password = {}; rotate = null;};
   backup = {
     password = {sopsFile = ./members.enc.json; key = "backup"; generate.password = {}; rotate = null;};
@@ -251,8 +265,8 @@ system.services.history.idr.mongodb = {
 ```
 
 Check the local collector for `mongodb_up` and the journal of
-`history-backup` for failed snapshots. The exporter reports each member's
-state, health and replication progress in `mongodb_members_state`,
+`history-<role-id>-backup` for failed snapshots. The exporter reports each
+member's state, health and replication progress in `mongodb_members_state`,
 `mongodb_members_health` and `mongodb_members_optimeDate`. Add
 `diagnosticdata` to `exporter.collectors` for the server's own metrics:
 about 7000 series per member instead of 100. Add `pbm` for the state of the
@@ -263,8 +277,8 @@ oplog ranges before relying on them. The administration wrapper enters
 the member's network and supplies PBM's credentials.
 
 ```console
-# idr-mongodb history pbm status
-# idr-mongodb history pbm list
+# idr-mongodb history-<role-id> pbm status
+# idr-mongodb history-<role-id> pbm list
 ```
 
 Stop applications before restoring. Select a snapshot from the list
@@ -272,7 +286,7 @@ or a timestamp within a continuous PITR range. For example, restore
 the messages collection to the named snapshot with
 
 ```console
-# idr-mongodb history pbm restore 2026-12-14T20:45:51Z --ns=history.messages --wait
+# idr-mongodb history-<role-id> pbm restore 2026-12-14T20:45:51Z --ns=history.messages --wait
 ```
 
 For a cluster restore to a point in time, use `pbm restore --time
@@ -286,9 +300,10 @@ Check the [upstream upgrade instructions](https://www.mongodb.com/docs/manual/re
 for the target series and take a backup first. For a major upgrade of a
 sharded cluster, deploy the config-server replica set, the shard replica
 sets and the routers in that order. Wait for all members of a replica set
-to return to health before changing another. Use `idr-mongodb history`
-to open the shell. Set the feature compatibility version explicitly
-after validating the new binaries and their clients.
+to return to health before changing another. Use
+`idr-mongodb history-<role-id>` to open the shell. Set the feature
+compatibility version explicitly after validating the new binaries and
+their clients.
 
 ### Team access
 
@@ -297,26 +312,25 @@ Use an Envoy ingress with a TLS listener named `mongodb` and a
 authenticates with a database login.
 
 ```nix
-system.services.history = {
-  idr.mongodb = {
-    users.alice = {
-      password = {sopsFile = ./alice.enc.json; key = "password"; generate.password = {}; rotate = null;};
-      roles = [{role = "read"; db = "history";}];
-    };
-    gateways.public = {
-      ca = ./ca-root.crt;
-      groups = ["analysts"];
-    };
+# In the history service
+idr.mongodb = {
+  users.alice = {
+    password = {sopsFile = ./alice.enc.json; key = "password"; generate.password = {}; rotate = null;};
+    roles = [{role = "read"; db = "history";}];
   };
-  idr.envoy.gateways.public = {
-    id = "b2b2b2b2b2b2";
-    psk = {sopsFile = ./ingress.enc.json; key = "psk";};
-    ingress.certificates = [top.config.idr.secrets.history.certificate];
+  gateways.public = {
+    ca = ./ca-root.crt;
+    groups = ["analysts"];
   };
+};
+idr.envoy.gateways.public = {
+  id = top.self.idr.meta.roles.ingress.ingressId;
+  psk = {sopsFile = ./ingress.enc.json; key = "psk";};
+  ingress.certificates = [top.config.idr.secrets."history-${meta.id}".certificate];
 };
 ```
 
-Import `history.idr.mongodb.gateways.public.module` in the ingress
-service. Use `directConnection=true` for a replica set through this
+Import the `history` service's `idr.mongodb.gateways.public.module` in the
+ingress service. Use `directConnection=true` for a replica set through this
 listener. The ingress selects the writable primary for new connections.
 Use the router service's gateway for a sharded deployment.

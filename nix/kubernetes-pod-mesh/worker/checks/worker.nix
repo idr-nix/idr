@@ -69,8 +69,9 @@ top: {lib, ...}: {
       tag = "v1";
       config.Entrypoint = ["${pkgs.coredns}/bin/coredns" "-conf" "${cluster}"];
     };
+    evaluate = import ../../evaluate.nix {inherit top lib;} pkgs;
     declared = value:
-      top.idr-lib.kubernetesPodMesh pkgs {
+      evaluate {
         ipv6Prefix = "fdb4:cb46:0ef1";
         installer = "bootstrap";
         controllerUser = "pod-mesh";
@@ -164,7 +165,7 @@ top: {lib, ...}: {
           };
         };
       };
-    pool = value: (declared value).workerModuleFor ["voice" "shop"];
+    offered = ["voice" "shop"];
     generations = lib.mapAttrs (_: t: t.generation) (declared "first").worker.templates;
   in
     lib.optionalAttrs (system == "x86_64-linux") {
@@ -199,7 +200,7 @@ top: {lib, ...}: {
             '';
           };
           system.services.worker = {
-            imports = [self.modules.service.kubernetes-node (pool "first")];
+            imports = [self.modules.service.kubernetes-node ((declared "first").workerModuleFor offered)];
             idr.mesh = {
               id = "bbbbbbbbbbbb";
               instanceName = "east";
@@ -238,7 +239,10 @@ top: {lib, ...}: {
             };
           };
           specialisation = lib.genAttrs ["second" "refused"] (value: {
-            configuration.system.services.worker.idr.kubernetes-node.podMesh = lib.mkForce (pool value).idr.kubernetes-node.podMesh;
+            configuration.system.services.worker.idr.kubernetes-node.podMesh = let
+              inherit (declared value) worker;
+            in
+              lib.mkForce (worker // {templates = lib.getAttrs offered worker.templates;});
           });
         };
         nodes.alpha = {

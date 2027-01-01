@@ -12,11 +12,11 @@ ID in its name.
 ```nix
 # nix/role/web/flake-module.nix
 top: {lib, ...}: let
-  inherit (lib.importJSON ./meta.json) id;
+  meta = top.self.idr.meta.roles.web;
 in {
-  flake.modules.nixos.role-web = lib.modules.importApply ./nixos-module.nix top;
+  # ... generated metadata and module
 
-  idr.secrets."tls-${id}" = {
+  idr.secrets."tls-${meta.id}" = {
     sopsFile = ./certs.enc.json;
     generate.acme = {
       domains = ["example.com" "*.example.com"];
@@ -34,7 +34,8 @@ provider's variable names to variables in the calling environment.
 Supply `CLOUDFLARE_PROJECT_TOKEN` to the updater in this example.
 To grant updates for a single challenge name, delegate its CNAME to
 [acme-dns](../../acme-dns/README.md#register-a-name-and-issue-a-certificate).
-For HTTP-01, set `legoFlags = ["--http" "--http.webroot" "/srv/acme"];`.
+For HTTP-01, set
+`legoFlags = ["--http" "--http.webroot" "/srv/acme-${meta.id}"];`.
 Give the updater write access to the webroot and let the HTTP server
 traverse it.
 
@@ -46,8 +47,8 @@ the same name, include the project-relative SOPS path.
 
 ```sh
 idr-update-certs
-idr-update-certs "tls-<id>"
-idr-update-certs 'nix/role/web/certs.enc.json#tls-<id>'
+idr-update-certs "tls-<role-id>"
+idr-update-certs 'nix/role/web/certs.enc.json#tls-<role-id>'
 ```
 
 For ACME, the updater renews after `generate.acme.renewAfter` days, or
@@ -71,9 +72,13 @@ Configure the provisioner to issue certificates that cover the renewal
 and deployment intervals.
 
 ```nix
-# In the database role's flake-module.nix
-top: {lib, ...}: {
-  idr.secrets."db-${(lib.importJSON ./meta.json).id}" = {
+# nix/role/database/flake-module.nix
+top: {lib, ...}: let
+  meta = top.self.idr.meta.roles.database;
+in {
+  # ... generated metadata and module
+
+  idr.secrets."db-${meta.id}" = {
     sopsFile = ./certs.enc.json;
     generate.acme = {
       domains = ["db.internal.example.com"];
@@ -104,19 +109,21 @@ Give the issuing job SOPS access to the CA files and all files under the
 same root, even for a targeted update.
 
 ```nix
-# In the issuing role's flake-module.nix
+# nix/role/pki/flake-module.nix
 top: {
   config,
   lib,
   ...
 }: let
-  inherit (lib.importJSON ./meta.json) id;
+  meta = top.self.idr.meta.roles.pki;
   s = config.idr.secrets;
-  root = s."root-${id}";
-  signer = s."signer-${id}";
+  root = s."root-${meta.id}";
+  signer = s."signer-${meta.id}";
 in {
+  # ... generated metadata and module
+
   idr.secrets = {
-    "root-${id}" = {
+    "root-${meta.id}" = {
       sopsFile = ./root.enc.json;
       generate.ca = {
         commonName = "Example Root";
@@ -125,14 +132,14 @@ in {
         retainFor = "10day";
       };
     };
-    "signer-${id}" = {
+    "signer-${meta.id}" = {
       sopsFile = ./signer.enc.json;
       generate.ca = {
         issuer = root;
         commonName = "Example Services";
       };
     };
-    "server-${id}" = {
+    "server-${meta.id}" = {
       sopsFile = ./server.enc.json;
       generate.certificate = {
         issuer = signer;
@@ -141,7 +148,7 @@ in {
         subjectAltNames.ips = ["192.0.2.1"];
       };
     };
-    "client-${id}" = {
+    "client-${meta.id}" = {
       sopsFile = ./client.enc.json;
       generate.certificate = {
         issuer = signer;
@@ -154,25 +161,25 @@ in {
         renewAfter = 3;
       };
     };
-    "root-cert-${id}".certificateOf = root;
-    "next-root-cert-${id}".nextOf = s."root-cert-${id}";
-    "roots-${id}".trustBundleOf = root;
-    "server-cert-${id}".certificateOf = s."server-${id}";
-    "server-chain-${id}".chainOf = s."server-${id}";
-    "client-chain-${id}".chainOf = s."client-${id}";
+    "root-cert-${meta.id}".certificateOf = root;
+    "next-root-cert-${meta.id}".nextOf = s."root-cert-${meta.id}";
+    "roots-${meta.id}".trustBundleOf = root;
+    "server-cert-${meta.id}".certificateOf = s."server-${meta.id}";
+    "server-chain-${meta.id}".chainOf = s."server-${meta.id}";
+    "client-chain-${meta.id}".chainOf = s."client-${meta.id}";
   };
 }
 ```
 
 Configure each peer to present its own chain with its private key and
-verify the other peer with `roots-<id>`. Use `certificateOf` for a single
+verify the other peer with `roots-<role-id>`. Use `certificateOf` for a single
 certificate, `chainOf` for the certificate followed by its issuers and
 `trustBundleOf` for the authorities a verifier trusts. For a certificate
 used in both directions set `usages = ["server" "client"];`.
 
 A peer that trusts the intermediate directly can use a shorter path.
 Give it `trustBundleOf = signer;` and let the server present
-`issuerChainOf = s."server-${id}";`. This chain carries that intermediate's
+`issuerChainOf = s."server-${meta.id}";`. This chain carries that intermediate's
 cross-certificates. The verifier must support an intermediate trust
 anchor.
 
@@ -214,7 +221,7 @@ deployment, reload delays and clock margin. For
 [host etcd](../../etcd/README.md#certificates-from-the-clusters-own-authority),
 the members manage their own cross-certificates.
 
-For emergency replacement, run `idr-update-certs --force "root-<id>"`
+For emergency replacement, run `idr-update-certs --force "root-<role-id>"`
 and deploy every affected machine. This drops earlier trust and
 cross-signatures, replaces the current and prepared authorities and
 reissues descendants.
@@ -265,7 +272,13 @@ reads that same public certificate.
 A machine or modular service can select individual outputs in its own
 `idr.secrets`. Use `combinedPemOf` when a program needs both parts in
 one file. Here Envoy uses separate files for the listener's `portal`
-secret.
+secret. The role declares Envoy's mesh ID in its
+[metadata](../../../docs/mk-role.md#role-metadata).
+
+```nix
+# nix/role/web/flake-module.nix
+idr.meta.roles.web.ingressId = "aaaaaaaaaaaa";
+```
 
 ```nix
 # nix/role/web/nixos-module.nix
@@ -274,18 +287,18 @@ top: {
   lib,
   ...
 }: let
-  inherit (lib.importJSON ./meta.json) id;
-  cfg = config.idr.roles."web-${id}";
+  meta = top.self.idr.meta.roles.web;
+  cfg = config.idr.roles.${meta.name};
 in {
   # ... role options
   config = lib.mkIf cfg.enable {
-    system.services.ingress = {config, ...}: let
+    system.services."ingress-${meta.id}" = {config, ...}: let
       s = config.idr.secrets;
     in {
       imports = [top.inputs.idr.modules.service.envoy];
-      idr.mesh.id = id;
+      idr.mesh.id = meta.ingressId;
       idr.secrets = {
-        portalKey = top.config.idr.secrets."tls-${id}";
+        portalKey = top.config.idr.secrets."tls-${meta.id}";
         portalChain.chainOf = s.portalKey;
       };
       idr.envoy.resources.secrets = [

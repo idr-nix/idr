@@ -11,40 +11,49 @@ below also run in the module's checks.
 
 Enable the same `rabbitmq` role on three VMs so one can stop while the
 others serve the `orders` application. Give each VM its own network address
-and disk with a `p1/rabbitmq` dataset. IDR [generates](../secrets/README.md#generate-a-sops-value)
+and disk with a `p1/rabbitmq-<role-id>` dataset. IDR [generates](../secrets/README.md#generate-a-sops-value)
 the shared Erlang cookie and the members' PSK in separate SOPS files.
 Only the client's file, containing its PSK and password, goes to the
-application machines.
+application machines. The roles declare their services' mesh IDs in their
+[metadata](../../docs/mk-role.md#role-metadata).
+
+```nix
+# nix/role/rabbitmq/flake-module.nix
+idr.meta.roles.rabbitmq.rabbitmqId = "aaaaaaaaaaaa";
+
+# nix/role/orders/flake-module.nix
+idr.meta.roles.orders.ordersId = "bbbbbbbbbbbb";
+```
 
 ```nix
 # nix/role/rabbitmq/nixos-module.nix
 top: {config, lib, pkgs, ...}: let
-  inherit (lib.importJSON ./meta.json) id;
-  meshId = id;
-  roleName = "rabbitmq-${id}";
-  cfg = config.idr.roles.${roleName};
-  ordersId = "bbbbbbbbbbbb"; # Mesh ID of the orders role.
+  meta = top.self.idr.meta.roles.rabbitmq;
+  cfg = config.idr.roles.${meta.name};
+  meshId = meta.rabbitmqId;
+  inherit (top.self.idr.meta.roles.orders) ordersId;
   secret = key: {
     sopsFile =
       if key == "cookie" then ./cookie.enc.json
       else if key == "members-psk" then ./members.enc.json
+      else if key == "ca" then ./ca.enc.json
       else ./orders.enc.json;
     inherit key;
   } // (if lib.hasSuffix "-psk" key then {generate.wireguard.psk = true;}
-        else {generate.random = {}; rotate = if key == "cookie" then {} else null;});
+        else {generate.random = {}; rotate = if lib.elem key ["cookie" "ca"] then {} else null;});
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the RabbitMQ broker";
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the RabbitMQ broker";
 
   config = lib.mkIf cfg.enable {
-    disko.devices.zpool.p1.datasets.rabbitmq.type = "zfs_fs";
+    disko.devices.zpool.p1.datasets."rabbitmq-${meta.id}".type = "zfs_fs";
     environment.systemPackages = [top.inputs.idr.packages.${pkgs.stdenv.hostPlatform.system}.idr-rabbitmq];
 
-    system.services.rabbitmq = {
+    system.services."rabbitmq-${meta.id}" = {
       imports = [top.inputs.idr.modules.service.rabbitmq];
-      idr.mesh.id = id;
+      idr.mesh.id = meshId;
       idr.dataDirs.default = {
-        path = "/p1/rabbitmq";
+        path = "/p1/rabbitmq-${meta.id}";
         requiredMount = true;
       };
 
@@ -57,14 +66,14 @@ in {
 
 ```nix
 # nix/machine/rabbitmq-1/configuration.nix
-idr.roles."rabbitmq-<id>".enable = true;
+idr.roles.${top.self.idr.meta.roles.rabbitmq.name}.enable = true;
 ```
 
-Use the ID from the role's `meta.json`. Each VM generates its own
+Each VM generates its own
 [instance name](../mesh/README.md#named-instances) on first start.
 The node is `rabbit@<instanceName>`. Its name and RabbitMQ data live in
-`idr.dataDirs.default.path`, here `/p1/rabbitmq/instance-name.json` and
-`/p1/rabbitmq/data`. Keep them together when moving or restoring a disk.
+`idr.dataDirs.default.path`, here `/p1/rabbitmq-<role-id>/instance-name.json` and
+`/p1/rabbitmq-<role-id>/data`. Keep them together when moving or restoring a disk.
 Without a persistent data directory a machine that resets its root at
 boot loses its data.
 [Service data directories](../systemd/README.md#data-directories-of-modular-services)
@@ -89,22 +98,21 @@ broker's `host` and `port`, `tlsPort` with TLS, the `user` and the
 ```nix
 # nix/role/orders/nixos-module.nix
 top: {config, lib, pkgs, ...}: let
-  inherit (lib.importJSON ./meta.json) id;
-  roleName = "orders-${id}";
-  cfg = config.idr.roles.${roleName};
-  broker = top.self.nixosConfigurations.rabbitmq-1.config.system.services.rabbitmq;
+  meta = top.self.idr.meta.roles.orders;
+  cfg = config.idr.roles.${meta.name};
+  broker = top.self.nixosConfigurations.rabbitmq-1.config.system.services."rabbitmq-${top.self.idr.meta.roles.rabbitmq.id}";
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the orders application";
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the orders application";
 
   config = lib.mkIf cfg.enable {
-    system.services.orders = {config, ...}: let
+    system.services."orders-${meta.id}" = {config, ...}: let
       amqp = config.idr.rabbitmq-client.orders;
     in {
       imports = [
         broker.idr.rabbitmq.clients.orders.module
       ];
-      idr.mesh.id = id;
+      idr.mesh.id = meta.ordersId;
 
       process.argv = [(lib.getExe pkgs.orders)];
   {{#include checks/examples.nix:application}}
@@ -130,13 +138,13 @@ Omit the mesh ID or keep it with `idr.mesh.enable = false`. Omit
 `localhost` and its password.
 
 ```nix
-# In the role on a machine with /persist
+# In the rabbitmq role on a machine with /persist, in place of its config above
 config = lib.mkIf cfg.enable {
-  idr.network.namespaces.local-queue = {};
-  system.services.rabbitmq = {
+  idr.network.namespaces."local-queue-${meta.id}" = {};
+  system.services."rabbitmq-${meta.id}" = {
     imports = [top.inputs.idr.modules.service.rabbitmq];
-    idr.network.join = "local-queue";
-    idr.dataDirs.default = {path = "/persist/rabbitmq"; requiredMount = "/persist";};
+    idr.network.join = "local-queue-${meta.id}";
+    idr.dataDirs.default = {path = "/persist/rabbitmq-${meta.id}"; requiredMount = "/persist";};
     idr.rabbitmq = {
       cookie = {sopsFile = ./cookie.enc.json; key = "cookie"; generate.random = {};};
       clients.orders = {
@@ -145,9 +153,11 @@ config = lib.mkIf cfg.enable {
       };
     };
   };
-  system.services.orders = {
-    imports = [config.system.services.rabbitmq.idr.rabbitmq.clients.orders.module];
-    idr.network.join = "local-queue";
+  system.services."orders-${meta.id}" = let
+    broker = config.system.services."rabbitmq-${meta.id}";
+  in {config, ...}: {
+    imports = [broker.idr.rabbitmq.clients.orders.module];
+    idr.network.join = "local-queue-${meta.id}";
     # The application process and AMQP credentials as above.
   };
 };
@@ -174,7 +184,7 @@ for its peers. Its units are active, and it receives clients once it can
 serve. See
 [rolling deployments](../mesh/README.md#health-checks-and-rolling-restarts)
 for the readiness requirements. Check `idr-mesh status` and
-`systemctl status rabbitmq-definitions` once the others run.
+`systemctl status rabbitmq-<role-id>-definitions` once the others run.
 
 To grow the cluster, start another VM with an empty disk. Existing members
 keep running. Quorum queues grow back to three replicas. By default a
@@ -187,8 +197,8 @@ in the broker role before adding members. To add replicas by hand, list
 the node names on any member and use the new node's name.
 
 ```console
-# idr-rabbitmq rabbitmq rabbitmqctl cluster_status
-# idr-rabbitmq rabbitmq rabbitmq-streams grow rabbit@<new-instance-name> all
+# idr-rabbitmq rabbitmq-<role-id> rabbitmqctl cluster_status
+# idr-rabbitmq rabbitmq-<role-id> rabbitmq-streams grow rabbit@<new-instance-name> all
 ```
 
 Stopping a VM leaves it in the cluster. To retire it, stop the VM permanently
@@ -196,7 +206,7 @@ and run the following on a remaining member while the cluster has quorum.
 Use the retired node's name from `cluster_status`.
 
 ```console
-# idr-rabbitmq rabbitmq rabbitmqctl forget_cluster_node rabbit@<retired-instance-name>
+# idr-rabbitmq rabbitmq-<role-id> rabbitmqctl forget_cluster_node rabbit@<retired-instance-name>
 ```
 
 To replace a lost VM, retire the lost node and start a fresh VM.
@@ -210,14 +220,20 @@ writes it, by kind: `queues`, `exchanges`, `bindings`, `policies`,
 `vhosts` and `permissions`.
 
 ```nix
-# nix/role/rabbitmq/nixos-module.nix
-system.services.rabbitmq = {config, ...}: let
-  archiveId = top.self.nixosConfigurations.archive-1.config.system.services.archive.idr.mesh.id;
-  secret = key: {sopsFile = ./archive.enc.json; inherit key;}
-    // lib.optionalAttrs (key == "archive-psk") {generate.wireguard.psk = true;};
-in {
+# nix/role/archive/flake-module.nix
+idr.meta.roles.archive.archiveId = "cccccccccccc";
+
+# nix/role/rabbitmq/nixos-module.nix, in the rabbitmq service
+imports = [
+  top.inputs.idr.modules.service.rabbitmq
+  ({config, ...}: let
+    inherit (top.self.idr.meta.roles.archive) archiveId;
+    secret = key: {sopsFile = ./archive.enc.json; inherit key;}
+      // lib.optionalAttrs (key == "archive-psk") {generate.wireguard.psk = true;};
+  in {
 {{#include checks/examples.nix:declarations}}
-};
+  })
+];
 ```
 
 The shovel moves the messages of `orders.audit` to the broker of the
@@ -254,8 +270,8 @@ its login, reserve three names. For an existing client, put its current
 login first and keep its SOPS file and field.
 
 ```nix
-# In the broker role, in place of the orders password above
-system.services.rabbitmq.idr.rabbitmq.clients.orders = {
+# In the rabbitmq service, in place of the orders password above
+idr.rabbitmq.clients.orders = {
   password = {
     sopsFile = ./orders.enc.json;
     key = "orders-password";
@@ -331,7 +347,7 @@ Members keep using the previous cookie, even across restarts, until all
 are online with the new one. After they switch, remove `previousCookie`
 in a later deployment, before you add or replace a member: a fresh member
 cannot join while it is declared. One that already waits to join also needs
-`systemctl restart rabbitmq.service` after that deployment.
+`systemctl restart rabbitmq-<role-id>.service` after that deployment.
 
 ### Settings and plugins
 
@@ -339,7 +355,7 @@ cannot join while it is declared. One that already waits to join also needs
 `advanced.config`, in Erlang terms, for what `rabbitmq.conf` cannot express.
 
 ```nix
-# nix/role/rabbitmq/nixos-module.nix, in system.services.rabbitmq
+# nix/role/rabbitmq/nixos-module.nix, in the rabbitmq service
 idr.rabbitmq = {
   plugins = ["rabbitmq_prometheus"];
   settings = {
@@ -370,13 +386,8 @@ come from `pluginDirs`. The management UI is the plugin
 The mesh issues the broker's certificate, which the clients' modules trust.
 
 ```nix
-# In the broker role
-system.services.rabbitmq = let
-  meshId = id;
-  secret = key: {sopsFile = ./ca.enc.json; inherit key; generate.random = {};};
-in {
+# In the rabbitmq service
 {{#include checks/examples.nix:tls}}
-};
 ```
 
 An application connects to `amqps://...@${amqp.host}:${toString amqp.tlsPort}/orders`
@@ -394,7 +405,7 @@ whose groups RabbitMQ maps to permissions; applications keep their users
 and passwords, which RabbitMQ checks first.
 
 ```nix
-# nix/role/rabbitmq/nixos-module.nix, in system.services.rabbitmq
+# nix/role/rabbitmq/nixos-module.nix, in the rabbitmq service, with any other plugins in the same list
 idr.rabbitmq = {
   plugins = ["rabbitmq_management" "rabbitmq_auth_backend_oauth2"];
   settings = {
@@ -415,16 +426,24 @@ idr.rabbitmq = {
   gateways.public.management = ["mq.example.com"];
 };
 idr.envoy.gateways.public = {
-  id = "b2b2b2b2b2b2";
+  id = top.self.idr.meta.roles.ingress.ingressId;
   psk = {sopsFile = ./ingress-psk.enc.json; key = "psk";};
   # The role declares mq.example.com's certificate in its flake-module.nix.
-  ingress.certificates = [top.config.idr.secrets."mq-${(lib.importJSON ./meta.json).id}".certificate];
+  ingress.certificates = [top.config.idr.secrets."mq-${meta.id}".certificate];
 };
 # The provider's keys, behind the same ingress.
-idr.mesh.peers."b2b2b2b2b2b2".names = ["auth.example.com"];
+idr.mesh.peers.${top.self.idr.meta.roles.ingress.ingressId}.names = ["auth.example.com"];
 ```
 
-Enable either route independently. For AMQP, the ingress publishes port
+Enable either route independently. The ingress also lets the broker reach
+its HTTPS port, for the provider's keys:
+
+```nix
+# nix/role/ingress/nixos-module.nix, in the ingress service
+idr.mesh.peers.${top.self.idr.meta.roles.rabbitmq.rabbitmqId}.inbound.https = {proto = "tcp"; port = 443;};
+```
+
+For AMQP, the ingress publishes port
 5671 and has a listener `amqps` with the TLS inspector and a server-name
 matcher, as its `https` listener in
 [Envoy's example](../envoy/README.md#example-an-ingress-for-a-public-status-page).
@@ -454,8 +473,8 @@ connection's operations fail until the client sends a new one with
 on the machine:
 
 ```console
-# idr-rabbitmq rabbitmq rabbitmqctl cluster_status
-# idr-rabbitmq rabbitmq rabbitmq-queues quorum_status orders.jobs --vhost orders
+# idr-rabbitmq rabbitmq-<role-id> rabbitmqctl cluster_status
+# idr-rabbitmq rabbitmq-<role-id> rabbitmq-queues quorum_status orders.jobs --vhost orders
 ```
 
 | Change | Effect |

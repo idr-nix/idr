@@ -1,4 +1,6 @@
 top: {lib, ...}: {
+  imports = top.idr-lib.importApplyAll top [./checks/bridge.nix];
+
   flake.modules.service.mautrix-telegram = lib.modules.importApply ./service-module.nix top;
 
   idr.reminders.mautrix-telegram-bot-token = {

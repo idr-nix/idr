@@ -29,36 +29,44 @@ members of its group can then decrypt the key. `kube` signs each new
 
 ```nix
 # nix/role/kube-ca/flake-module.nix
-top: {...}: {
-  idr.secrets."kube-<id>" = {
+top: {config, lib, ...}: let
+  meta = top.self.idr.meta.roles.kube-ca;
+in {
+  # ... generated metadata and module
+  idr.secrets."kube-${meta.id}" = {
     sopsFile = ./kube.enc.json;
     generate.ca = {commonName = "blue"; crossCertificates = 4;};
   };
 }
+```
 
+```nix
 # nix/role/control/flake-module.nix
-top: {config, ...}: let
+top: {config, lib, ...}: let
+  meta = top.self.idr.meta.roles.control;
   s = config.idr.secrets;
+  kube = s."kube-${top.self.idr.meta.roles.kube-ca.id}";
 in {
+  # ... generated metadata and module
   idr.secrets = {
-    "kube-issuing-<id>" = {
+    "kube-issuing-${meta.id}" = {
       sopsFile = ./authorities.enc.json;
-      generate.ca = {issuer = s."kube-<id>"; commonName = "blue services";};
+      generate.ca = {issuer = kube; commonName = "blue services";};
     };
-    "kube-node-client-<id>" = {
+    "kube-node-client-${meta.id}" = {
       sopsFile = ./authorities.enc.json;
       generate.ca.commonName = "blue kubelet clients";
     };
-    "kube-node-client-next-<id>".nextOf = s."kube-node-client-<id>";
-    "kube-node-serving-<id>" = {
+    "kube-node-client-next-${meta.id}".nextOf = s."kube-node-client-${meta.id}";
+    "kube-node-serving-${meta.id}" = {
       sopsFile = ./authorities.enc.json;
       generate.ca.commonName = "blue kubelets";
     };
-    "kube-node-serving-next-<id>".nextOf = s."kube-node-serving-<id>";
-    "kube-admin-<id>" = {
+    "kube-node-serving-next-${meta.id}".nextOf = s."kube-node-serving-${meta.id}";
+    "kube-admin-${meta.id}" = {
       sopsFile = ./admin.enc.json;
       generate.certificate = {
-        issuer = s."kube-<id>";
+        issuer = kube;
         usages = ["client"];
         commonName = "blue:admin";
         organizations = ["system:masters"];
@@ -84,33 +92,45 @@ trusts. A program that read it once, as one in a Pod that never reads its
 replacements of `kube`, here for about a year:
 
 ```nix
-root = top.config.idr.secrets."kube-<id>".certificate.caBundle;
+root = top.config.idr.secrets."kube-${top.self.idr.meta.roles.kube-ca.id}".certificate.caBundle;
 ```
 
 ### Certificates of services
 
 Run step-ca in the control plane role. It needs no database of its own for
-these certificates, so each machine runs an independent one.
+these certificates, so each machine runs an independent one. The roles declare
+the mesh IDs of their services in their
+[metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-# nix/role/control/nixos-module.nix
-system.services.ca = {
+# nix/role/control/flake-module.nix
+idr.meta.roles.control.apiId = "aaaaaaaaaaaa";
+idr.meta.roles.control.caId = "777777777777";
+
+# nix/role/workers/flake-module.nix
+idr.meta.roles.workers.poolId = "222222222222";
+```
+
+```nix
+# nix/role/control/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+system.services."ca-${meta.id}" = {
   imports = let
+    inherit (top.self.idr.meta.roles) administration;
     certificates = service: service.idr.certificates.cluster.module;
-    administration = top.self.nixosConfigurations.control.config.system.services;
+    control = top.self.nixosConfigurations.control.config.system.services;
   in [
     top.inputs.idr.modules.service.step-ca
-    (certificates config.system.services.api)
-    (certificates administration.reg)
-    (certificates administration.maintenance)
-    (certificates administration.initialize)
-    (certificates administration.publish)
+    (certificates config.system.services."api-${meta.id}")
+    (certificates control."reg-${administration.id}")
+    (certificates control."maintenance-${administration.id}")
+    (certificates control."initialize-${administration.id}")
+    (certificates control."publish-${administration.id}")
   ];
-  idr.mesh.id = "777777777777";
-  idr.dataDirs.default.path = "/persist/kube-ca";
+  idr.mesh.id = meta.caId;
+  idr.dataDirs.default.path = "/persist/kube-ca-${meta.id}";
   idr.step-ca = {
-    rootCertificate = top.config.idr.secrets."kube-<id>".certificate.caBundle;
-    key = top.config.idr.secrets."kube-issuing-<id>";
+    rootCertificate = top.config.idr.secrets."kube-${top.self.idr.meta.roles.kube-ca.id}".certificate.caBundle;
+    key = top.config.idr.secrets."kube-issuing-${meta.id}";
   };
 };
 ```
@@ -177,16 +197,19 @@ replacement in advance, so API servers and workers accept its certificates
 whichever machine a deployment reaches first.
 
 ```nix
-# nix/role/control/nixos-module.nix
-system.services.manager.idr.kube-controller-manager.signers = {
-  client = top.config.idr.secrets."kube-node-client-<id>".certificate;
-  serving = top.config.idr.secrets."kube-node-serving-<id>".certificate;
+# nix/role/control/nixos-module.nix, in the manager service, as in the
+# control plane guide
+idr.kube-controller-manager.signers = {
+  client = top.config.idr.secrets."kube-node-client-${meta.id}".certificate;
+  serving = top.config.idr.secrets."kube-node-serving-${meta.id}".certificate;
 };
 
-# nix/role/workers/nixos-module.nix
-system.services.pool.idr.kubernetes-node.issuers = {
-  client = top.config.idr.secrets."kube-node-client-<id>".certificate.caBundle;
-  serving = top.config.idr.secrets."kube-node-serving-<id>".certificate.caBundle;
+# nix/role/workers/nixos-module.nix, in the pool service, as in the worker guide
+idr.kubernetes-node.issuers = let
+  inherit (top.self.idr.meta.roles) control;
+in {
+  client = top.config.idr.secrets."kube-node-client-${control.id}".certificate.caBundle;
+  serving = top.config.idr.secrets."kube-node-serving-${control.id}".certificate.caBundle;
 };
 ```
 
@@ -201,30 +224,34 @@ shows it with a registrar. For declared workers, list their addresses. A cluster
 with both has one approver, with `nodes` beside `enrollment`.
 
 ```nix
-top: {config, lib, ...}: let
-  approver = config.system.services.approve.idr.kubelet-serving-approver;
-in {
-  # In the control plane role. Add approver.client.commonName = "blue:approver"
-  # to what the API server's service asks for.
-  system.services.approve = {
-    imports = [top.inputs.idr.modules.service.kubelet-serving-approver];
-    idr.network.join = "api";
-    idr.kubelet-serving-approver = {
-      nodes."east.222222222222.mesh".nodeIPs = ["192.0.2.10"];
-      users = ["blue:approver"];
-      api = {
-        server = "https://[::1]:6443";
-        tlsServerName = "aaaaaaaaaaaa.mesh";
-        caFile = top.config.idr.secrets."kube-<id>".certificate.caBundle;
-        client = config.system.services.api.idr.certificates.cluster.issue.approver;
-      };
+# nix/role/control/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+# Add approver.client.commonName = "blue:approver" to what the API server's
+# service asks for.
+system.services."approve-${meta.id}" = {
+  imports = [top.inputs.idr.modules.service.kubelet-serving-approver];
+  idr.network.join = "api-${meta.id}";
+  idr.kubelet-serving-approver = {
+    nodes."east.${top.self.idr.meta.roles.workers.poolId}.mesh".nodeIPs = ["192.0.2.10"];
+    users = ["blue:approver"];
+    api = {
+      server = "https://[::1]:6443";
+      tlsServerName = "${meta.apiId}.mesh";
+      caFile = top.config.idr.secrets."kube-${top.self.idr.meta.roles.kube-ca.id}".certificate.caBundle;
+      client = config.system.services."api-${meta.id}".idr.certificates.cluster.issue.approver;
     };
   };
-  # In the bootstrap role
-  system.services.initialize.idr.kubernetes-bootstrap.grants =
-    top.idr-lib.kubernetes.enrollmentBindings (lib.attrNames approver.nodes)
-    ++ approver.resources;
-}
+};
+```
+
+```nix
+# nix/role/administration/nixos-module.nix, in the initialize service,
+# in its grants, in place of the approver of the enrollment guide
+idr.kubernetes-bootstrap.grants = let
+  control = top.self.nixosConfigurations.control.config.system.services;
+  approver = control."approve-${top.self.idr.meta.roles.control.id}".idr.kubelet-serving-approver;
+in
+  top.idr-lib.kubernetes.enrollmentBindings (lib.attrNames approver.nodes)
+  ++ approver.resources;
 ```
 
 Declare each worker's bootstrap certificate in the role `kube-ca`, with the common
@@ -236,12 +263,12 @@ goes, with the client certificate of the worker's Cilium agent.
 
 ```nix
 # nix/role/kube-ca/flake-module.nix
-idr.secrets."kube-east-<id>" = {
+idr.secrets."kube-east-${meta.id}" = {
   sopsFile = ./east.enc.json;
   generate.certificate = {
-    issuer = config.idr.secrets."kube-<id>";
+    issuer = config.idr.secrets."kube-${meta.id}";
     usages = ["client"];
-    commonName = "system:node:east.222222222222.mesh";
+    commonName = "system:node:east.${top.self.idr.meta.roles.workers.poolId}.mesh";
   };
 };
 ```
@@ -252,7 +279,7 @@ keeps it valid, as the worker needs it again after a long absence.
 The approver matches the exact set of names and addresses. A worker on the
 mesh transport has an address that can change. Give it a preissued `serving`
 certificate with its Node name in `subjectAltNames.dns` and the issuer
-`kube-node-serving-<id>`. Leave it out of `nodes` and add its
+`kube-node-serving-<role-id>`. Leave it out of `nodes` and add its
 name to the list for `enrollmentBindings`.
 
 Before you give a declared name or address to another worker, remove the old
@@ -273,10 +300,12 @@ For logs and `kubectl exec`, the API server connects to the worker's kubelet.
 - The worker's mesh service grants the API's mesh ID the kubelet port, TCP
   10250 by default.
 - RBAC allows the certificate's user to use the kubelet API. Add this
-  binding to the bootstrap role.
+  binding to the bootstrap service.
 
 ```nix
-system.services.initialize.idr.kubernetes-bootstrap.grants = [{
+# nix/role/administration/nixos-module.nix, in the initialize service,
+# appended to its grants
+idr.kubernetes-bootstrap.grants = [{
   apiVersion = "rbac.authorization.k8s.io/v1";
   kind = "ClusterRoleBinding";
   metadata.name = "blue:kubelet-caller";
@@ -296,7 +325,7 @@ system.services.initialize.idr.kubernetes-bootstrap.grants = [{
 ### Preissued certificates
 
 A cluster without `signers` needs no node authorities. Declare for each worker in
-`idr.secrets`, with the issuer `kube-<id>` and in a
+`idr.secrets`, with the issuer `kube-<role-id>` and in a
 [file of its own](#signing-and-approval):
 
 - a client certificate with the common name `system:node:<node name>` and
@@ -308,7 +337,7 @@ In this cluster, set both `clientCAFile` and `kubelet.caFile` of the API
 servers to the `caBundle` of `kube`. When other workers use the node
 authorities, keep the [control plane guide's](../kubernetes-control-plane/README.md#configure-the-hosts)
 bundles and issue the HTTPS certificate with the issuer
-`kube-node-serving-<id>` so that `kubectl logs` and `exec` work.
+`kube-node-serving-<role-id>` so that `kubectl logs` and `exec` work.
 
 The [worker guide](../kubernetes-node/README.md#preissued-credentials) shows
 where they go.
@@ -321,7 +350,7 @@ deploy to all machines together. For a leak of `kube-issuing`, replace `kube`,
 which signs it. A leaked key of a node authority is replaced by its own name.
 
 ```sh
-idr-update-certs --force "kube-<id>"
+idr-update-certs --force "kube-<role-id>"
 ```
 
 For a worker authority, the [API servers](../kubernetes-control-plane/README.md)

@@ -1,7 +1,7 @@
 ## Kubernetes API network
 
 The [API servers](../kubernetes-control-plane/README.md) run on the mesh and
-Pods run in the cluster's own network. `kubernetesApiNetwork` connects them.
+Pods run in the cluster's own network. The API network connects them.
 Pods reach the API through the Service `kubernetes.default`, and API servers
 reach webhooks and aggregated APIs that run behind Services. TLS stays end
 to end.
@@ -12,35 +12,48 @@ The first Service range must be IPv4. The workers need
 
 ### Connect the roles
 
-Share one declaration between the control plane and worker roles. Put each
-service's lines in the role that runs it.
+Declare the network in the service of the API servers. The workers' service
+imports its parts from there. The roles declare the mesh IDs in their
+[metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-top: {pkgs, ...}: let
-  net = top.idr-lib.kubernetesApiNetwork pkgs {
-    advertisements = "10.200.0.0/24";
-    ingress = {id = "aaaaaaaaaaaa"; port = 6443;};
-    ingressConnections = 1024;
-    egress = {
-      id = "cccccccccccc";
-      port = 8131;
-      psk = {sopsFile = ./api-egress.enc.json; key = "psk"; generate.wireguard.psk = true;};
-    };
-    kubelets."222222222222" = 10250;
-    serviceCIDR = "10.96.0.0/16";
-    podCIDRs = ["10.61.0.0/16" "fd63::/96"];
-    ports = [443];
-    webhookURLs."admission.example.org:443" = {id = "eeeeeeeeeeee"; port = 8443;};
+# nix/role/control/flake-module.nix
+idr.meta.roles.control.apiId = "aaaaaaaaaaaa";
+
+# nix/role/workers/flake-module.nix
+idr.meta.roles.workers.poolId = "222222222222";
+idr.meta.roles.workers.callbacksId = "cccccccccccc";
+```
+
+```nix
+# In the api service of the control role. Here roles is top.self.idr.meta.roles.
+imports = [top.inputs.idr.modules.service.kubernetes-api-network];
+idr.kubernetes-api-network = {
+  advertisements = "10.200.0.0/24";
+  ingressConnections = 1024;
+  egress = {
+    id = roles.workers.callbacksId;
+    port = 8131;
+    psk = {sopsFile = ./api-egress.enc.json; key = "psk"; generate.wireguard.psk = true;};
   };
-in {
-  system.services.api.imports = [net.api];
-  system.services.api.idr.mesh.peers."eeeeeeeeeeee".psk = {
-    sopsFile = ./api-webhook.enc.json;
-    key = "psk";
-    generate.wireguard.psk = true;
-  };
-  system.services.pool.imports = [net.worker net.gateway];
-}
+  kubelets.${roles.workers.poolId} = 10250;
+  podCIDRs = ["10.61.0.0/16" "fd63::/96"];
+  ports = [443];
+  webhookURLs."admission.example.org:443" = {id = roles.egress.egressId; port = 8443;};
+};
+idr.mesh.peers.${roles.egress.egressId}.psk = {
+  sopsFile = ./api-webhook.enc.json;
+  key = "psk";
+  generate.wireguard.psk = true;
+};
+```
+
+```nix
+# In the `let` of the workers role
+net = top.self.nixosConfigurations.control.config.system.services."api-${roles.control.id}".idr.kubernetes-api-network;
+
+# In its pool service, added to its imports
+imports = [net.worker net.gateway];
 ```
 
 `advertisements` is a private IPv4 range for the `advertiseAddress` of every
@@ -66,21 +79,21 @@ add `net.physicalInputRules` to the machine's firewall. It lets local Pods
 reach the API port through the advertised range.
 
 ```nix
-# In the worker role, with net as above
+# In the workers role, with net as above
 {
   idr.network.physical.extraInputRules = net.physicalInputRules;
 }
 ```
 
 If workers reach the API through a TCP gateway, set `ingress` to the gateway's
-mesh ID and port, `apiID` to the API's mesh ID and `apiPort` to the API
-servers' port. Make the gateway a mesh peer of the workers.
+mesh ID and port. Make the gateway a mesh peer of the workers.
 
 ### Webhooks and aggregated APIs
 
 Import `net.gateway` on the workers that carry the API servers' calls into
 the cluster, on at least two machines. They form a mesh service of their own
-with the ID in `egress`, and `net.api` makes the API servers its peers.
+with the ID in `egress`, whose peers are the API servers. The PSK stays in
+the control role's file, and these workers' machines become its recipients.
 `kubectl logs` and `exec` do not depend on it.
 
 `ports` lists the Service ports that API servers may call, which can differ
@@ -108,7 +121,8 @@ probe a Service that you keep running for this purpose. Here it has the fixed
 routing alone, so it needs no certificate.
 
 ```nix
-system.services.pool.services.callbacks.idr.mesh.healthChecks.routing.exec = [
+# In the pool service
+services.callbacks.idr.mesh.healthChecks.routing.exec = [
   "${pkgs.curl}/bin/curl" "--fail" "--silent" "--show-error"
   "--proxytunnel" "--proxy" "http://[::1]:8131"
   "http://10.96.0.42:443/ready"
@@ -121,8 +135,7 @@ that its Pods can start without a webhook.
 ### Metrics
 
 On a machine with a [telemetry collector](../telemetry/README.md), the proxies
-serve metrics on the loopback port `metricsPort` of the declaration, by
-default 9902. Alerts report an unreachable API or gateway, failing callbacks,
+serve metrics on the loopback port `metricsPort`, by default 9902. Alerts report an unreachable API or gateway, failing callbacks,
 slow connections and repeated refusals at the Pods' connection limit or for
 undeclared targets. On a worker with the private IPv4 network, slow connections
 to the API do not show, because its proxy connects to a local socket.

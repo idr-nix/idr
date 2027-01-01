@@ -1,4 +1,6 @@
 top: {lib, ...}: {
+  imports = top.idr-lib.importModules ./checks top;
+
   flake.modules.service.goose = lib.modules.importApply ./service-module.nix top;
 
   # Not in idr.packages: its version follows nixpkgs' goose.

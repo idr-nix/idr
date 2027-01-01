@@ -4,28 +4,36 @@
 mesh workload beside the machine's nix-daemon. It has no host root
 privileges. It keeps its own store paths under `root` instead of using
 paths from the machine's store. The service's nix-daemon can read the
-machine's store but cannot write to it.
+machine's store but cannot write to it. The role declares the workload's
+mesh ID in its [metadata](../../docs/mk-role.md#role-metadata).
+
+```nix
+# nix/role/ci/flake-module.nix
+idr.meta.roles.ci.farmBuildsId = "f2f2f2f2f2f2";
+```
 
 ```nix
 # nix/role/ci/nixos-module.nix
 top: {config, lib, ...}: let
-  cfg = config.my-project.ci;
-  builds = config.system.services.farm-builds.idr.nix-daemon;
+  meta = top.self.idr.meta.roles.ci;
+  cfg = config.idr.roles.${meta.name};
+  builds = config.system.services."farm-builds-${meta.id}".idr.nix-daemon;
 in {
+  key = toString ./nixos-module.nix;
   imports = [top.inputs.idr.modules.nixos.nix-daemon];
-  options.my-project.ci.enable = lib.mkEnableOption "the CI machine";
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the CI machine";
 
   config = lib.mkIf cfg.enable {
-    system.services.farm-builds = {
+    system.services."farm-builds-${meta.id}" = {
       imports = [top.inputs.idr.modules.service.nix-daemon];
-      idr.mesh.id = "f2f2f2f2f2f2";
+      idr.mesh.id = meta.farmBuildsId;
       idr.envoy.gateways.outbound = {
-        id = "e2e2e2e2e2e2";
+        id = top.self.idr.meta.roles.egress.egressId;
         psk = {sopsFile = ./egress-psk.enc.json; key = "builds"; generate.wireguard.psk = true;};
         egress.forwardProxies.downloads.allowPublic = true;
       };
       idr.nix-daemon = {
-        root = "/srv/farm-builds";
+        root = "/srv/farm-builds-${meta.id}";
         # idSlot = 12; # Only to resolve a collision on this machine.
         egress = "outbound";
         forwardProxy = "downloads";
@@ -38,7 +46,8 @@ in {
       };
     };
     # Add these settings to an existing local Forgejo runner and user.
-    system.services.ci-runner = {options, ...}: {
+    system.services."ci-runner-${meta.id}" = {options, ...}: {
+      # ... the runner's other settings
       idr.forgejo-runner = {
         packages = options.idr.forgejo-runner.packages.default ++ [config.nix.package];
         settings.runner.envs.NIX_REMOTE = builds.store;

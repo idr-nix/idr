@@ -1226,7 +1226,7 @@ in {
         ssl.cert = mkOption {
           type = types.nullOr secretType;
           default = null;
-          example = lib.literalExpression ''top.config.idr.secrets."tls-storage".certificate.cert'';
+          example = lib.literalExpression ''top.config.idr.secrets."tls-storage-''${meta.id}".certificate.cert'';
           description = "The certificate chain that the dashboard serves with. Without one, set `cluster.config.mgr.\"mgr/dashboard/ssl\" = false`.";
         };
         ssl.certKey = mkOption {

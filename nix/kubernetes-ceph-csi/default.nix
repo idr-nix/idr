@@ -3,17 +3,17 @@
   idr-lib,
 }: pkgs: {
   driver,
-  namespace ? "csi-${driver}",
-  secretNamespace ? "${namespace}-keys",
-  values ? {},
-  client ? null,
-  clients ? {},
-  secrets ? {},
-  snapshots ? false,
-  maintenance ? false,
-  selectWorkers ? false,
-  hostWorkers ? true,
-  images ? {},
+  namespace,
+  secretNamespace,
+  values,
+  client,
+  clients,
+  secrets,
+  snapshots,
+  maintenance,
+  selectWorkers,
+  hostWorkers,
+  images,
 }: let
   package = import ./package.nix pkgs;
   rbd = driver == "rbd";
@@ -43,7 +43,7 @@
       then {ceph-logdir = settings.cephLogDirHostPath;}
       else {ceph-csi-mountinfo = "${socket}/mountinfo";}
     );
-  # The drain controller labels the workers that import the host modules.
+  # The drain controller labels the workers that import the driver's module.
   capabilities = lib.optional selectWorkers namespace;
   selector = lib.optionalAttrs selectWorkers {nodeSelector."idr.io.node-restriction.kubernetes.io/${namespace}" = "true";};
   disposable = lib.optionalAttrs maintenance {"idr.io/disposable-empty-dir" = "true";};
@@ -114,31 +114,25 @@
   # after that. The mounted volumes have to move to the next client by then.
   generated = c: let
     entity = slot: "${c.name}-${slot}";
-    key =
-      if idr-lib.isSecret c.key
-      then c.key
-      else idr-lib.secretFrom c.name c.key;
     login =
       idr-lib.rotatingLogin {
         names = map entity slots;
-        retainFor = c.retainFor or (30 * 86400);
+        inherit (c) retainFor;
       }
-      key;
+      c.key;
   in {
     inherit (c) name;
     keys = lib.genAttrs slots (slot: cephxKey login.passwords.${entity slot});
     current = lib.removePrefix "${c.name}-" login.user;
   };
   rotatingClients = lib.mapAttrs (_: c:
-    if c ? key
+    if c.key != null
     then generated c
     else c) (clients // lib.optionalAttrs (client != null) {inherit client;});
   validClient = name: c:
-    builtins.match "[A-Za-z0-9][A-Za-z0-9._-]{0,60}" (c.name or "")
-    != null
-    && lib.attrNames (c.keys or {}) == slots
-    && lib.all (slot: idr-lib.types.settingsSecret.check c.keys.${slot}) slots
-    && lib.elem (c.current or null) slots
+    lib.attrNames c.keys
+    == slots
+    && c.current != null
     && !(lib.any (field: (secrets.${name} or {}) ? ${field}) ["userID" "userKey" "adminID" "adminKey"]);
   keySecrets =
     secrets
@@ -149,11 +143,12 @@
         userKey = c.keys.${c.current};
       })
     rotatingClients;
+  # Other machines read the keys: those of Ceph and the publisher's.
   # Each operation can have its own capabilities in the storage role.
   cephClientsFor = name: common: let
     c = rotatingClients.${name} or (throw "Ceph CSI has no rotating client for Secret ${name}.");
   in
-    lib.genAttrs' slots (slot: lib.nameValuePair "${c.name}-${slot}" (common // {key = c.keys.${slot};}));
+    lib.genAttrs' slots (slot: lib.nameValuePair "${c.name}-${slot}" (common // {key = idr-lib.secretSourceOf c.keys.${slot};}));
   # File references live exclusively in kubernetes-state. Only the public
   # Ceph identities may be literals in the Secret data.
   resource = name: data:
@@ -162,7 +157,7 @@
       apiVersion = "v1";
       kind = "Secret";
       metadata = {inherit name;};
-      stringData = data;
+      stringData = idr-lib.mapSettingsSecrets idr-lib.secretSourceOf data;
     };
   controllerUser = name: "system:serviceaccount:${namespace}:${name}";
   # How a node program reaches the API with a worker's kubelet credentials.
@@ -201,7 +196,7 @@
   };
   # containerd-images accepts only one definition per reference. Deduplicate
   # the same archive across drivers, keeping conflicts between archives.
-  worker.imports =
+  preloaded =
     lib.mapAttrsToList (ref: archive: {
       key = "ceph-csi-${ref}-${archive}";
       config.services.containerd.idr.containerd.images."k8s.io".${ref} = archive;
@@ -258,11 +253,10 @@
     inherit settings;
   });
 in
-  assert lib.assertMsg (builtins.match "[a-z0-9]([-a-z0-9]*[a-z0-9])?" namespace != null) "Invalid CSI release namespace.";
-  assert lib.assertMsg (lib.elem driver ["rbd" "cephfs"] && namespace != secretNamespace) "Choose rbd or cephfs and a separate credential namespace.";
+  assert lib.assertMsg (namespace != secretNamespace) "Choose a separate credential namespace for the Ceph CSI driver ${namespace}.";
   assert lib.assertMsg (!(values ? secret) && public values) "Use secrets for Ceph CSI keys. Helm values must be public.";
   assert lib.assertMsg (client == null || !(clients ? client)) "Use either client or clients.client for the Ceph CSI client Secret.";
-  assert lib.assertMsg (lib.all (name: validClient name rotatingClients.${name}) (lib.attrNames rotatingClients)) "A Ceph CSI client needs a CephX name and either key, a generated secret, or keys a, b and c and the current one of them. Do not set the same Secret's CephX credentials in secrets.";
+  assert lib.assertMsg (lib.all (name: validClient name rotatingClients.${name}) (lib.attrNames rotatingClients)) "A Ceph CSI client needs either key, a generated secret, or keys a, b and c and the current one of them. Do not set the same Secret's CephX credentials in secrets.";
   assert lib.assertMsg (lib.all (class: !(class.create or false) || (class.clusterID or "") != "") [settings.storageClass (values.volumeSnapshotClass or {}) (values.volumeGroupSnapshotClass or {})]) "Set a clusterID on every class created by Ceph CSI.";
   assert lib.assertMsg (
     settings.kubeletDir
@@ -277,38 +271,68 @@ in
       {files = ["${operator}/${file}"];}
       // lib.optionalAttrs (index == 0) {inherit hostUsers;})
     waves;
-    inherit operator worker hostNode capabilities;
-    inherit cephClientsFor;
+    inherit capabilities cephClientsFor;
     cephClients = cephClientsFor "client";
-    images = archives;
     managedInfrastructure = lib.optionalAttrs (maintenance && hostWorkers) {"${namespace}/${node}" = policy;};
-    host = name: {
+    worker = {
       config,
-      pkgs,
+      options,
       ...
     }: let
-      service = config.system.services.${name};
-      slice = service.idr.slice.name;
-      isolated = (service.idr.kubernetes-node.isolation or "host") == "userNamespace";
+      name = config.systemd.unitName;
+      isolated = (config.idr.kubernetes-node.isolation or "host") == "userNamespace";
+      kubelet = config.services.kubelet.idr.kubelet;
+      rotating = "${kubelet.paths.certDir}/kubelet-client-current.pem";
+      preissued = kubelet.credentials.mode == "preissued";
       reports = "idr-ceph-csi-${name}";
+      metrics = "/run/${reports}/${namespace}.prom";
+      alerts = import ./alerts.nix {
+        inherit lib;
+        source = name;
+        logged = false;
+      };
+      outdated = pkgs.writeText "csi-outdated-${namespace}.json" (builtins.toJSON (endpoint kubelet.credentials
+        // {
+          driver = driverName;
+          kubelet = "${config.services.kubelet.systemd.unitName}.service";
+          inherit root;
+          identityFile =
+            if kubelet.identityFile != null
+            then kubelet.identityFile
+            else
+              pkgs.writeText "csi-node-identity.json" (builtins.toJSON {
+                version = 1;
+                inherit (kubelet) nodeName;
+              });
+          certFile =
+            if preissued
+            then "${kubelet.credentials.api.client.cert.path}"
+            else rotating;
+          keyFile =
+            if preissued
+            then "${kubelet.credentials.api.client.certKey.path}"
+            else rotating;
+          nsenter = lib.getExe' pkgs.util-linux "nsenter";
+          inherit ceph metrics;
+        }));
+      mounts =
+        if rbd
+        then "rbd"
+        else if isolated
+        then "${config.services.${namespace}.systemd.unitName}-driver.service"
+        else "${config.services.kubelet.systemd.unitName}.service";
     in {
-      # Slice device settings are drain inputs. Installing a second driver
-      # must not duplicate existing grants and trigger a spurious drain.
       imports =
-        [
+        preloaded
+        ++ [
+          ./worker-options.nix
           {
-            key = "ceph-csi-devices-${name}";
-            config.systemd.slices.${slice} = {
-              after = ["systemd-modules-load.service"];
-              sliceConfig = {
-                DevicePolicy = "closed";
-                DeviceAllow = ["/dev/kmsg r" "char-pts rw"];
-              };
-            };
+            # The drivers of a worker share the unit.
+            key = "ceph-csi-restage";
             # The host check enters kubelet's mount and network namespaces
             # to compare mounted clients with their Secrets and check Ceph.
             # An isolated worker reads its driver's local records instead.
-            config.system.services.${name}.systemd.services = lib.mkIf (!isolated && (service.idr.kubernetes-drain.rolling.enable or false)) {
+            config.systemd.services = lib.mkIf (!isolated && (config.idr.kubernetes-drain.rolling.enable or false)) {
               restage.serviceConfig = {
                 CapabilityBoundingSet = ["CAP_SYS_ADMIN" "CAP_SYS_CHROOT"];
                 RestrictNamespaces = "mnt net";
@@ -321,117 +345,62 @@ in
             };
           }
         ]
-        ++ lib.optional rbd {
-          key = "ceph-csi-rbd-${name}";
-          config.systemd.slices.${slice}.sliceConfig.DeviceAllow = lib.mkIf (!isolated) ["block-rbd rw"];
+        ++ lib.optional rbd (import ./raw-block/worker.nix {inherit pkgs driverName;});
+      assertions = [
+        {
+          assertion = hostWorkers || isolated;
+          message = "Worker ${name} has isolation = \"host\" and needs the node plugin of ${namespace}. Leave hostWorkers at true in its Ceph CSI declaration. To give the worker its own user namespace, deploy that change first and set hostWorkers = false in a later deployment.";
         }
-        ++ lib.optional rbd (import ./raw-block/module.nix {inherit driverName name;});
-      system.services.${name}.imports = [
-        worker
-        ({
-          config,
-          options,
-          ...
-        }: let
-          isolated = (config.idr.kubernetes-node.isolation or "host") == "userNamespace";
-          kubelet = config.services.kubelet.idr.kubelet;
-          rotating = "${kubelet.paths.certDir}/kubelet-client-current.pem";
-          preissued = kubelet.credentials.mode == "preissued";
-          metrics = "/run/${reports}/${namespace}.prom";
-          alerts = import ./alerts.nix {
-            inherit lib;
-            source = config.systemd.unitName;
-            logged = false;
+      ];
+      idr =
+        {
+          kubernetes-ceph-csi.installed.${namespace} = {
+            kernelModule =
+              if rbd
+              then "rbd"
+              else "ceph";
+            check = pkgs.runCommand "csi-check-${namespace}" {nativeBuildInputs = [pkgs.makeBinaryWrapper];} ''
+              makeBinaryWrapper ${lib.getExe package.host} "$out" --add-flags "unused ${mounts}"
+            '';
           };
-          outdated = pkgs.writeText "csi-outdated-${namespace}.json" (builtins.toJSON (endpoint kubelet.credentials
-            // {
-              driver = driverName;
-              kubelet = "${config.services.kubelet.systemd.unitName}.service";
-              inherit root;
-              identityFile =
-                if kubelet.identityFile != null
-                then kubelet.identityFile
-                else
-                  pkgs.writeText "csi-node-identity.json" (builtins.toJSON {
-                    version = 1;
-                    inherit (kubelet) nodeName;
-                  });
-              certFile =
-                if preissued
-                then "${kubelet.credentials.api.client.cert.path}"
-                else rotating;
-              keyFile =
-                if preissued
-                then "${kubelet.credentials.api.client.certKey.path}"
-                else rotating;
-              nsenter = lib.getExe' pkgs.util-linux "nsenter";
-              inherit ceph metrics;
-            }));
-        in {
-          assertions = [
-            {
-              assertion = hostWorkers || isolated;
-              message = "Worker ${name} has isolation = \"host\" and needs the node plugin of ${namespace}. Leave hostWorkers at true in its Ceph CSI declaration. To give the worker its own user namespace, deploy that change first and set hostWorkers = false in a later deployment.";
-            }
-          ];
-          idr =
-            lib.optionalAttrs (options ? idr.telemetry) {
-              telemetry = lib.mkIf (!isolated) {
-                metrics."${namespace}-volumes" = {
-                  format = "prometheus";
-                  file = metrics;
-                };
-                # The drivers of a worker share the rule. Rulers expect a group alike
-                # from every machine, and a worker of the same name may lack them.
-                alerts.ceph-csi.rules.IdrCsiKeyReplaced = lib.mapAttrsRecursive (_: lib.mkDefault) alerts.rules.IdrCsiKeyReplaced;
-              };
-            }
-            // lib.optionalAttrs (options ? idr.kubernetes-drain) {
-              kubernetes-drain = {
-                releaseChecks = lib.mkIf isolated [
-                  config.services.${namespace}.idr.ceph-csi-node.drained
-                ];
-                restageChecks = [
-                  (
-                    if isolated
-                    then config.services.${namespace}.idr.ceph-csi-node.outdated
-                    else [(lib.getExe package.host) "outdated-host" "${outdated}"]
-                  )
-                ];
-                # Static, so that no passing fault takes the driver off the worker.
-                capabilities = lib.genAttrs capabilities (_: [(lib.getExe' pkgs.coreutils "echo") "true"]);
-              };
+        }
+        // lib.optionalAttrs (options ? idr.telemetry) {
+          telemetry = lib.mkIf (!isolated) {
+            metrics."${namespace}-volumes" = {
+              format = "prometheus";
+              file = metrics;
             };
-          services.${namespace} = lib.mkIf isolated {
-            imports = [
-              (import ./host-service.nix {
-                  inherit pkgs package driverName hostNode endpoint ceph readAffinity rbd;
-                  inherit (idr-lib) hardening;
-                  inherit (settings.CSIDriver) fsGroupPolicy;
-                }
-                config)
-            ];
+            # The drivers of a worker share the rule. Rulers expect a group alike
+            # from every machine, and a worker of the same name may lack them.
+            alerts.ceph-csi.rules.IdrCsiKeyReplaced = lib.mapAttrsRecursive (_: lib.mkDefault) alerts.rules.IdrCsiKeyReplaced;
           };
-        })
-      ];
-      environment.etc."idr-ceph-csi/${name}/${namespace}".source = let
-        mounts =
-          if rbd
-          then "rbd"
-          else if isolated
-          then "${service.services.${namespace}.systemd.unitName}-driver.service"
-          else "${service.services.kubelet.systemd.unitName}.service";
-      in
-        pkgs.runCommand "csi-check-${namespace}" {nativeBuildInputs = [pkgs.makeBinaryWrapper];} ''
-          makeBinaryWrapper ${lib.getExe package.host} "$out" --add-flags "unused ${mounts}"
-        '';
-      boot.kernelModules = [
-        (
-          if rbd
-          then "rbd"
-          else "ceph"
-        )
-      ];
+        }
+        // lib.optionalAttrs (options ? idr.kubernetes-drain) {
+          kubernetes-drain = {
+            releaseChecks = lib.mkIf isolated [
+              config.services.${namespace}.idr.ceph-csi-node.drained
+            ];
+            restageChecks = [
+              (
+                if isolated
+                then config.services.${namespace}.idr.ceph-csi-node.outdated
+                else [(lib.getExe package.host) "outdated-host" "${outdated}"]
+              )
+            ];
+            # Static, so that no passing fault takes the driver off the worker.
+            capabilities = lib.genAttrs capabilities (_: [(lib.getExe' pkgs.coreutils "echo") "true"]);
+          };
+        };
+      services.${namespace} = lib.mkIf isolated {
+        imports = [
+          (import ./host-service.nix {
+              inherit pkgs package driverName hostNode endpoint ceph readAffinity rbd;
+              inherit (idr-lib) hardening;
+              inherit (settings.CSIDriver) fsGroupPolicy;
+            }
+            config)
+        ];
+      };
     };
     # The provisioner's sidecars record the progress of a resize on the claim,
     # and of a provisioning or a clone.

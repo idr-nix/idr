@@ -16,19 +16,26 @@ the registration file and their shared mesh PSK. Keep the API hash and
 encryption key on the bridge machines.
 
 This role allows Alice to link her Telegram account. Use the Matrix
-server name from her user ID for `homeserver.domain`. The example uses
-`matrixId`, `telegramId` and `edgeId` for the three services' mesh IDs.
+server name from her user ID for `homeserver.domain`. The role declares the
+bridge's mesh ID in its [metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-# In the bridge role, config is the machine configuration.
+# nix/role/telegram/flake-module.nix
+idr.meta.roles.telegram.telegramId = "e0e0e0e0e0e0";
+```
+
+```nix
+# In the telegram role, config is the machine configuration.
 system.services = {
-  telegram = {config, ...}: {
+  "telegram-${meta.id}" = {config, ...}: let
+    matrix = top.self.idr.meta.roles.matrix;
+  in {
     imports = [
       top.inputs.idr.modules.service.mautrix-telegram
       top.inputs.idr.modules.service.envoy-gateways
     ];
-    idr.mesh.id = telegramId;
-    idr.mesh.peers.${matrixId} = {
+    idr.mesh.id = meta.telegramId;
+    idr.mesh.peers.${matrix.matrixId} = {
       psk = {sopsFile = ./matrix-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       inbound.appservice = {
         proto = "tcp";
@@ -38,7 +45,7 @@ system.services = {
     idr.mautrix-telegram.settings = {
       homeserver = {
         domain = "example.org";
-        address = "http://${matrixId}.mesh:8008";
+        address = "http://${matrix.matrixId}.mesh:8008";
       };
       appservice = {
         as_token = {sopsFile = ./registration.enc.json; key = "as_token"; generate.random.bytes = 32; rotate = null;};
@@ -58,18 +65,18 @@ system.services = {
       };
     };
     idr.envoy.gateways.edge = {
-      id = edgeId;
+      id = top.self.idr.meta.roles.egress.egressId;
       psk = {sopsFile = ./edge-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       egress.listeners = [];
       egress.forwardProxy = {allowPublic = true; tls = false;};
     };
-    systemd.service.after = ["telegram-socks.service"];
+    systemd.service.after = ["telegram-socks-${meta.id}.service"];
   };
-  telegram-socks = {
+  "telegram-socks-${meta.id}" = {
     imports = [top.inputs.idr.modules.service.gost];
-    idr.network.join = "telegram";
+    idr.network.join = "telegram-${meta.id}";
     idr.gost.upstream =
-      config.system.services.telegram.idr.envoy.gateways.edge.egress.forwardProxy.url;
+      config.system.services."telegram-${meta.id}".idr.envoy.gateways.edge.egress.forwardProxy.url;
   };
 };
 ```
@@ -100,20 +107,19 @@ its own architecture. This example extends the
 [Continuwuity role](../continuwuity/README.md#bridges).
 
 ```nix
-# In the Matrix role, pkgs comes from the NixOS module arguments.
-system.services.matrix = {config, ...}: let
-  telegram = top.self.nixosConfigurations.telegram-1.config.system.services.telegram;
-  bridge = telegram.idr.mautrix-telegram;
-in {
-  imports = [telegram.idr.mesh.peers.${matrixId}.module];
-  idr.mesh.peers.${telegramId}.inbound.matrix = {proto = "tcp"; port = 8008;};
-  idr.secrets.telegram = bridge.registration pkgs;
-  idr.continuwuity.settings.global.appservice_registration_files.${bridge.settings.appservice.id} =
-    config.idr.secrets.telegram;
-};
+# In the matrix service's let
+telegram = top.self.nixosConfigurations.telegram-1.config.system.services."telegram-${top.self.idr.meta.roles.telegram.id}";
+bridge = telegram.idr.mautrix-telegram;
+
+# In the matrix service. The role module takes pkgs as an argument.
+imports = [telegram.idr.mesh.peers.${meta.matrixId}.module];
+idr.mesh.peers.${top.self.idr.meta.roles.telegram.telegramId}.inbound.matrix = {proto = "tcp"; port = 8008;};
+idr.secrets.telegram = bridge.registration pkgs;
+idr.continuwuity.settings.global.appservice_registration_files.${bridge.settings.appservice.id} =
+  config.idr.secrets.telegram;
 ```
 
-If the homeserver uses an outgoing proxy, exclude `${telegramId}.mesh`
+If the homeserver uses an outgoing proxy, exclude the bridge's `<id>.mesh`
 as in the [federation example](../continuwuity/README.md#federation).
 Other homeservers can load the same registration as a runtime file.
 Keep `appservice.id` (default `telegram`) and the `senderLocalpart` derived
@@ -136,22 +142,21 @@ in the same private namespace. Keep the tokens and registration above,
 taking `telegram` from the local machine.
 
 ```nix
-# In the role on a machine with /persist, alongside the other bridge settings
-system.services = {
-  telegram = {
-    idr.network.join = "matrix";
-    idr.dataDirs.default = {path = "/persist/telegram"; requiredMount = "/persist";};
-    idr.mautrix-telegram.settings.homeserver.address = "http://[::1]:8008";
-  };
-  telegram-socks = {
-    idr.network.join = "matrix";
-    idr.gost.upstream = "http://egress.internal:3128";
-  };
-};
+# In the telegram service on a machine with /persist. The address replaces the
+# one above.
+idr.network.join = "matrix-${top.self.idr.meta.roles.matrix.id}";
+idr.dataDirs.default = {path = "/persist/telegram-${meta.id}"; requiredMount = "/persist";};
+idr.mautrix-telegram.settings.homeserver.address = "http://[::1]:8008";
+```
+
+```nix
+# In the telegram-socks service, in place of its join and upstream above
+idr.network.join = "matrix-${top.self.idr.meta.roles.matrix.id}";
+idr.gost.upstream = "http://egress.internal:3128";
 ```
 
 The default callback is `http://[::1]:29317`. Give the SOCKS adapter
-the URL of an HTTP CONNECT gateway reachable from `matrix`.
+the URL of an HTTP CONNECT gateway reachable from that namespace.
 
 ### Connect an account
 
@@ -172,19 +177,22 @@ state directory. For automatic takeover, use one
 exclusive [Ceph RBD image](../ceph/README.md).
 
 ```nix
-# In the bridge role, ceph is the storage service configuration.
-users.groups.telegram.gid = 15104;
-users.users.telegram = {isSystemUser = true; uid = 15104; group = "telegram";};
-system.services.telegram = {
-  idr.mautrix-telegram.ha = {
-    user = "telegram";
-    client = "telegram";
-    image = "rbd/telegram";
-  };
-  services.storage = {
-    imports = [ceph.idr.ceph.clients.telegram.module];
-    idr.mesh.id = storageId;
-  };
+# nix/role/telegram/flake-module.nix
+idr.meta.roles.telegram.storageId = "e1e1e1e1e1e1";
+
+# nix/role/telegram/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+users.groups."telegram-${meta.id}".gid = 15104;
+users.users."telegram-${meta.id}" = {isSystemUser = true; uid = 15104; group = "telegram-${meta.id}";};
+
+# In the telegram service, ceph is the storage service configuration.
+idr.mautrix-telegram.ha = {
+  user = "telegram-${meta.id}";
+  client = "telegram";
+  image = "rbd/telegram";
+};
+services.storage = {
+  imports = [ceph.idr.ceph.clients.telegram.module];
+  idr.mesh.id = meta.storageId;
 };
 ```
 
@@ -192,25 +200,23 @@ Enable the same role on each candidate with the same mesh IDs, UID, GID,
 image and secrets. Only the owner opens the database. The local SOCKS5
 adapter follows the owner. Allow time for the disk lock to transfer and
 the bridge to reconnect. To retire a candidate, stop
-`idr-mesh-netns@telegram.service` on it before removing the role.
+`idr-mesh-netns@telegram-<role-id>.service` on it before removing the role.
 Keep the image and keys when replacing a machine. To move an existing
 bridge to RBD, stop it and copy the contents of
-`/var/lib/private/mautrix-telegram-telegram/` to `data/` on the image,
-owned by `telegram`, before starting the candidates.
+`/var/lib/private/mautrix-telegram-telegram-<role-id>/` to `data/` on the image,
+owned by `telegram-<role-id>`, before starting the candidates.
 
 For [PostgreSQL](../postgresql/README.md#a-database-for-an-application),
 give the bridge its own database. With IDR's PostgreSQL client, use its
 local endpoint and enable the singleton directly for takeover.
 
 ```nix
-# In the bridge role, db is the PostgreSQL service configuration.
-system.services.telegram = {config, ...}: {
-  imports = [db.idr.postgresql.clients.telegram.module];
-  idr.mesh.singleton.enable = true;
-  idr.mautrix-telegram.settings.database = {
-    type = "postgres";
-    uri = "${config.idr.postgresql-client.telegram.url}?sslmode=disable";
-  };
+# In the telegram service, db is the PostgreSQL service configuration.
+imports = [db.idr.postgresql.clients.telegram.module];
+idr.mesh.singleton.enable = true;
+idr.mautrix-telegram.settings.database = {
+  type = "postgres";
+  uri = "${config.idr.postgresql-client.telegram.url}?sslmode=disable";
 };
 ```
 

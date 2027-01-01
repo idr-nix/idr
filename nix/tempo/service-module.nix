@@ -20,9 +20,10 @@ top: {
   # The dynamic user and state directory, of at most 31 characters, as user
   # names are.
   instanceName = name:
-    if builtins.match "[A-Za-z0-9_-]{1,25}" name != null
-    then "tempo-${name}"
-    else "tempo-${builtins.substring 0 16 (builtins.hashString "sha256" name)}";
+    top.idr-lib.boundedName {
+      prefix = "tempo-";
+      inherit name;
+    };
   instance = instanceName unit;
   state = "/var/lib/${instance}";
 

@@ -16,6 +16,7 @@ top: {
       // extra;
   };
 in {
+  idr.meta.roles.tls.id = "7c5a1e9b3d20";
   flake.modules.nixos.role-tls = lib.modules.importApply ./nixos-module.nix top;
   idr.secrets = {
     tls-first = certificate "first.example.test" ./certs.enc.yaml {} // {rotate = null;};

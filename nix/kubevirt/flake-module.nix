@@ -1,4 +1,7 @@
 top: {lib, ...}: {
+  imports = top.idr-lib.importModules ./checks top;
+
+  flake.modules.service.kubevirt-cluster = lib.modules.importApply ./cluster-module.nix top;
   flake.modules.service.kubevirt-worker = lib.modules.importApply ./service-module.nix top;
   flake.modules.nixos.kubevirt = lib.modules.importApply ./nixos-module.nix top;
   perSystem = {pkgs, ...}: {

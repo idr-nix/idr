@@ -3,6 +3,8 @@ top: {lib, ...}: let
   components = ["kube-apiserver"] ++ clients;
   versions = import ./version.nix lib;
 in {
+  imports = top.idr-lib.importModules ./checks top;
+
   perSystem = {pkgs, ...}: {
     idr.packages.idr-kubernetes-control-plane = {
       package = pkgs.callPackage ./program {};

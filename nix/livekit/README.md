@@ -11,22 +11,30 @@ to grant any LiveKit permission.
 This role runs one server and admits an application called `studio`.
 Keep each client's API secret and WireGuard preshared key (PSK) in a
 file of their own. Both the server's machines and the client's read it.
-Set `studioId` to the mesh ID of the `studio` role.
+The roles declare their services' mesh IDs in their
+[metadata](../../docs/mk-role.md#role-metadata).
+
+```nix
+# nix/role/media/flake-module.nix
+idr.meta.roles.media.mediaId = "1e1e1e1e1e1e";
+
+# nix/role/studio/flake-module.nix
+idr.meta.roles.studio.studioId = "5d5d5d5d5d5d";
+```
 
 ```nix
 # nix/role/media/nixos-module.nix
 top: {config, lib, ...}: let
-  inherit (lib.importJSON ./meta.json) id;
-  role = "media-${id}";
-  studioId = "bbbbbbbbbbbb"; # Studio mesh ID.
+  meta = top.self.idr.meta.roles.media;
+  cfg = config.idr.roles.${meta.name};
   sopsFile = ./studio.enc.json;
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${role}.enable = lib.mkEnableOption "LiveKit";
-  config = lib.mkIf config.idr.roles.${role}.enable {
-    system.services.media = {
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "LiveKit";
+  config = lib.mkIf cfg.enable {
+    system.services."media-${meta.id}" = {
       imports = [top.inputs.idr.modules.service.livekit];
-      idr.mesh.id = id;
+      idr.mesh.id = meta.mediaId;
       idr.livekit = {
         settings = {
           port = 7880;
@@ -35,7 +43,7 @@ in {
           room.empty_timeout = 300;
         };
         clients.studio = {
-          meshId = studioId;
+          meshId = top.self.idr.meta.roles.studio.studioId;
           psk = {inherit sopsFile; key = "psk"; generate.wireguard.psk = true;};
           apiSecret = {inherit sopsFile; key = "api-secret"; generate.random.bytes = 32;};
         };
@@ -45,8 +53,9 @@ in {
 }
 ```
 
-Enable `idr.roles."media-<id>".enable` on the media machine.
-Use LiveKit's [own settings](https://github.com/livekit/livekit/blob/v1.14.1/config-sample.yaml).
+Set `idr.roles.${top.self.idr.meta.roles.media.name}.enable = true;` on the
+media machine. Use LiveKit's
+[own settings](https://github.com/livekit/livekit/blob/v1.14.1/config-sample.yaml).
 Give a [secret](../secrets/README.md#secrets-in-module-options) in place
 of a password, a signing secret or the name of a file holding a secret.
 IDR writes the settings when the service starts.
@@ -70,18 +79,18 @@ application reads `credentials` under `$CREDENTIALS_DIRECTORY` at startup.
 ```nix
 # nix/role/studio/nixos-module.nix
 top: {config, lib, pkgs, ...}: let
-  inherit (lib.importJSON ./meta.json) id;
-  role = "studio-${id}";
-  media = top.self.nixosConfigurations.media-1.config.system.services.media;
+  meta = top.self.idr.meta.roles.studio;
+  cfg = config.idr.roles.${meta.name};
+  media = top.self.nixosConfigurations.media-1.config.system.services."media-${top.self.idr.meta.roles.media.id}";
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${role}.enable = lib.mkEnableOption "the studio";
-  config = lib.mkIf config.idr.roles.${role}.enable {
-    system.services.studio = {config, ...}: let
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the studio";
+  config = lib.mkIf cfg.enable {
+    system.services."studio-${meta.id}" = {config, ...}: let
       client = config.idr.livekit-client.studio;
     in {
       imports = [media.idr.livekit.clients.studio.module];
-      idr.mesh.id = id;
+      idr.mesh.id = meta.studioId;
       process.argv = [(lib.getExe pkgs.studio)];
       idr.secrets-restarts = [client.credentials.restartTarget];
       systemd.service = {
@@ -122,27 +131,25 @@ and the LiveKit service ID in `relayTo`. Give LiveKit the same REST secret
 as the gateway. List each public TURN listener the clients can use.
 
 ```nix
-# In the media role
-system.services.media = {config, ...}: let
-  turn = top.self.nixosConfigurations.turn-1.config.system.services.turn;
-in {
-  imports = [
-    top.inputs.idr.modules.service.livekit
-    turn.idr.mesh.peers.${id}.module
-  ];
-  # ... the settings and clients above
-  idr.mesh.peers.${turn.idr.mesh.id}.inbound.media = {
-    proto = "udp";
-    port = config.idr.livekit.settings.rtc.udp_port;
-  };
-  idr.secrets.turn = turn.idr.secrets.rest;
-  idr.livekit.settings.rtc.turn_servers = [{
-    host = "turn.example.com";
-    port = 3478;
-    protocol = "udp";
-    secret_file = config.idr.secrets.turn;
-  }];
+# In the `let` of the media role
+turn = top.self.nixosConfigurations.turn-1.config.system.services."turn-${top.self.idr.meta.roles.turn.id}";
+
+# In the media service, written as {config, ...}: { ... }
+imports = [
+  top.inputs.idr.modules.service.livekit
+  turn.idr.mesh.peers.${meta.mediaId}.module
+];
+idr.mesh.peers.${top.self.idr.meta.roles.turn.turnId}.inbound.media = {
+  proto = "udp";
+  port = config.idr.livekit.settings.rtc.udp_port;
 };
+idr.secrets.turn = turn.idr.secrets.rest;
+idr.livekit.settings.rtc.turn_servers = [{
+  host = "turn.example.com";
+  port = 3478;
+  protocol = "udp";
+  secret_file = config.idr.secrets.turn;
+}];
 ```
 
 Without TURN or explicit `rtc.stun_servers`, LiveKit suggests public STUN
@@ -159,28 +166,26 @@ for rooms and messaging. Here the role imports a
 called `media`. Any Redis service supported by LiveKit works.
 
 ```nix
-# In the media role
-system.services.media = {config, ...}: let
-  store = top.self.nixosConfigurations.db-1.config.system.services.store;
-  db = config.idr.valkey-client.media;
-in {
-  imports = [
-    top.inputs.idr.modules.service.livekit
-    store.idr.valkey.clients.media.module
-  ];
-  # ... the mesh ID and clients above
-  idr.livekit = {
-    replicas = {
-      enable = true;
-      count = 3;
-      psk = {sopsFile = ./members.enc.json; key = "psk"; generate.wireguard.psk = true;};
-    };
-    settings.redis = {
-      sentinel_master_name = db.sentinel.primaryName;
-      sentinel_addresses = ["${db.host}:${toString db.sentinel.port}"];
-      username = db.user;
-      password = db.password;
-    };
+# In the `let` of the media role
+database = top.self.nixosConfigurations.db1.config.system.services."database-${top.self.idr.meta.roles.database.id}";
+
+# In the media service, written as
+# {config, ...}: let db = config.idr.valkey-client.media; in { ... }
+imports = [
+  top.inputs.idr.modules.service.livekit
+  database.idr.valkey.clients.media.module
+];
+idr.livekit = {
+  replicas = {
+    enable = true;
+    count = 3;
+    psk = {sopsFile = ./members.enc.json; key = "psk"; generate.wireguard.psk = true;};
+  };
+  settings.redis = {
+    sentinel_master_name = db.sentinel.primaryName;
+    sentinel_addresses = ["${db.host}:${toString db.sentinel.port}"];
+    username = db.user;
+    password = db.password;
   };
 };
 ```
@@ -215,11 +220,11 @@ and use LiveKit's own API keys. Leave out `idr.mesh.id` or keep the ID
 and set `idr.mesh.enable = false`.
 
 ```nix
-# In the media role
-idr.network.namespaces.media = {};
-system.services.media = {
+# In the media role, in place of the media service above
+idr.network.namespaces."media-${meta.id}" = {};
+system.services."media-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.livekit];
-  idr.network.join = "media";
+  idr.network.join = "media-${meta.id}";
   idr.livekit.settings.keys.studio = {sopsFile = ./studio.enc.json; key = "api-secret";};
 };
 ```
@@ -259,12 +264,12 @@ receiver's port. For an external endpoint, route its host and port through
 [Envoy egress](../envoy/README.md#gateways).
 
 ```nix
-# In system.services.media
+# In the media service
 idr.livekit.settings = {
   keys.events = {sopsFile = ./events.enc.json; key = "secret"; generate.random.bytes = 32; rotate = null;};
   webhook = {
     api_key = "events";
-    urls = ["http://${studioId}.mesh:8080/livekit"];
+    urls = ["http://${top.self.idr.meta.roles.studio.studioId}.mesh:8080/livekit"];
   };
 };
 ```

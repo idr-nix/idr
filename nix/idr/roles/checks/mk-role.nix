@@ -52,6 +52,7 @@ top: {lib, ...}: {
 
       testScript = ''
         import json
+        import re
         import shlex
 
         def operator(command):
@@ -64,38 +65,51 @@ top: {lib, ...}: {
         machine.wait_for_unit("idr-project-fixture.service")
         operator("direnv allow")
 
+        def role_name(name):
+            full = operator("nix eval --raw " + shlex.quote('.#idr.meta.roles."' + name + '".name'))
+            assert re.fullmatch(re.escape(name) + "-[0-9a-f]{12}", full), full
+            return full
+
         with subtest("create the documented role and track its generated files"):
             operator("direnv exec . idr-mk-role some-role </dev/null")
             operator(
                 "git ls-files --error-unmatch nix/role/flake-module.nix "
-                "nix/role/some-role/meta.json nix/role/some-role/flake-module.nix "
-                "nix/role/some-role/nixos-module.nix"
+                "nix/role/some-role/flake-module.nix nix/role/some-role/nixos-module.nix"
             )
-            metadata = json.loads(operator("cat nix/role/some-role/meta.json"))
-            role_name = "some-role-" + metadata["id"]
+            operator("test ! -e nix/role/some-role/meta.json")
+            some_role = role_name("some-role")
 
         with subtest("accept role names beginning with a digit"):
             operator("direnv exec . idr-mk-role 123-role </dev/null")
             operator(
-                "git ls-files --error-unmatch nix/role/123-role/meta.json "
+                "git ls-files --error-unmatch "
                 "nix/role/123-role/flake-module.nix nix/role/123-role/nixos-module.nix"
             )
-            metadata = json.loads(operator("cat nix/role/123-role/meta.json"))
-            numeric_role_name = "123-role-" + metadata["id"]
+            numeric_role = role_name("123-role")
 
         with subtest("settings in the generated conditional block stay disabled by default"):
-            for name in ("some-role", "123-role"):
+            # One role reads what the other declares about itself.
+            operator(
+                "sed -i " + shlex.quote(
+                    r'/idr.meta.roles.some-role.id =/a\  idr.meta.roles.some-role.webId = "aaaaaaaaaaaa";'
+                ) + " nix/role/some-role/flake-module.nix"
+            )
+            messages = {
+                "some-role": '"some-role enabled"',
+                "123-role": '"123-role enabled beside ''${top.self.idr.meta.roles.some-role.webId}"',
+            }
+            for name, message in messages.items():
                 role_config = (
                     r'/config = lib.mkIf cfg.enable {/a\    '
-                    'environment.etc."role-message-' + name + '".text = "' + name + ' enabled";'
+                    'environment.etc."role-message-' + name + '".text = ' + message + ';'
                 )
                 operator(
                     "sed -i " + shlex.quote(role_config) + " nix/role/" + name + "/nixos-module.nix"
                 )
             expression = (
                 'host: with host.pkgs.lib; { enabled = { '
-                'some-role = host.config.idr.roles."' + role_name + '".enable; '
-                '"123-role" = host.config.idr.roles."' + numeric_role_name + '".enable; }; '
+                'some-role = host.config.idr.roles."' + some_role + '".enable; '
+                '"123-role" = host.config.idr.roles."' + numeric_role + '".enable; }; '
                 'messages = mapAttrs (_: file: file.text) '
                 '(filterAttrs (name: _: hasPrefix "role-message-" name) host.config.environment.etc); }'
             )
@@ -106,11 +120,11 @@ top: {lib, ...}: {
             state = json.loads(operator(evaluate))
             assert state == {"enabled": {"some-role": False, "123-role": False}, "messages": {}}, state
 
-        with subtest("enable the role using its generated name and ID"):
+        with subtest("enable the roles by the names in their metadata"):
             role_enables = (
                 r'/networking.hostName =/a\      '
-                'idr.roles."' + role_name + '".enable = true; '
-                'idr.roles."' + numeric_role_name + '".enable = true;'
+                'idr.roles.''${top.self.idr.meta.roles.some-role.name}.enable = true; '
+                'idr.roles.''${top.self.idr.meta.roles."123-role".name}.enable = true;'
             )
             operator(
                 "sed -i " + shlex.quote(role_enables) + " nix/machine/test-machine/configuration.nix"
@@ -120,7 +134,7 @@ top: {lib, ...}: {
                 "enabled": {"some-role": True, "123-role": True},
                 "messages": {
                     "role-message-some-role": "some-role enabled",
-                    "role-message-123-role": "123-role enabled",
+                    "role-message-123-role": "123-role enabled beside aaaaaaaaaaaa",
                 },
             }, state
       '';

@@ -1,4 +1,6 @@
 top: {lib, ...}: {
+  imports = top.idr-lib.importApplyAll top [./checks/web.nix];
+
   flake.modules.service.element-web = lib.modules.importApply ./service-module.nix top;
 
   perSystem = {pkgs, ...}: {

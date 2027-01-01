@@ -20,32 +20,60 @@ it unless its entry lists the port in `inbound`.
 This role runs three Grafana replicas with a shared database from IDR's
 PostgreSQL cluster. It reads the four stores through their query gateways,
 serves `grafana.example.com` through an [ingress](../envoy/README.md#gateways),
-and signs users in with [Authelia](../authelia/README.md).
+and signs users in with [Authelia](../authelia/README.md). The roles declare
+the mesh IDs of Grafana and of the stores' query gateways in their
+[metadata](../../docs/mk-role.md#role-metadata).
+
+```nix
+# nix/role/grafana/flake-module.nix
+idr.meta.roles.grafana.grafanaId = "9a9a9a9a9a9a";
+
+# nix/role/logs/flake-module.nix
+idr.meta.roles.logs.lokiQueryGatewayId = "1a1a1a1a1a1b";
+
+# nix/role/metrics/flake-module.nix
+idr.meta.roles.metrics.mimirQueryGatewayId = "2b2b2b2b2b2c";
+
+# nix/role/traces/flake-module.nix
+idr.meta.roles.traces.tempoQueryGatewayId = "7e3900000003";
+
+# nix/role/profiles/flake-module.nix
+idr.meta.roles.profiles.pyroscopeQueryGatewayId = "4d4d4d4d4d4e";
+```
 
 ```nix
 # nix/role/grafana/nixos-module.nix
 top: {config, lib, ...}: let
-  roleName = "grafana-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
-  grafanaDb = top.self.nixosConfigurations.db-1.config.system.services.grafana-db;
+  meta = top.self.idr.meta.roles.grafana;
+  cfg = config.idr.roles.${meta.name};
+  inherit (top.self.idr.meta) roles;
+  grafanaDb = top.self.nixosConfigurations.db-1.config.system.services."grafana-db-${roles.grafana-db.id}";
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the Grafana role";
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the Grafana role";
 
   config = lib.mkIf cfg.enable {
-    system.services.grafana = {config, ...}: {
+    system.services."grafana-${meta.id}" = {config, ...}: let
+      source = kind: id: queryGateway: let
+        sopsFile = ./. + "/${kind}.enc.json";
+      in {
+        inherit kind id queryGateway;
+        psk = {inherit sopsFile; key = "psk"; generate.wireguard.psk = true;};
+        password = {inherit sopsFile; key = "password"; generate.password.length = 64;};
+      };
+    in {
       imports = [
         top.inputs.idr.modules.service.grafana
         grafanaDb.idr.postgresql.clients.grafana.module
       ];
-      idr.mesh.id = "9a9a9a9a9a9a";
+      idr.mesh.id = meta.grafanaId;
       idr.envoy.gateways.public = {
-        id = "b2b2b2b2b2b2";
+        id = roles.ingress.ingressId;
         psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-        ingress.certificates = [top.config.idr.secrets."tls-${(lib.importJSON ./meta.json).id}".certificate];
+        ingress.certificates = [top.config.idr.secrets."tls-${meta.id}".certificate];
       };
       # Grafana reaches Authelia through the ingress, by its public name.
-      idr.mesh.peers.${config.idr.envoy.gateways.public.id}.names = ["auth.example.com"];
+      idr.mesh.peers.${roles.ingress.ingressId}.names = ["auth.example.com"];
       idr.secrets = {
         secret-key = {sopsFile = ./grafana.enc.json; key = "secret_key"; generate.random.bytes = 32; rotate = null;};
         oidc-client = {sopsFile = ./grafana.enc.json; key = "oidc_client";};
@@ -55,19 +83,11 @@ in {
           enable = true;
           psk = {sopsFile = ./replicas-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         };
-        datasources = let
-          source = kind: id: queryGateway: let
-            sopsFile = ./. + "/${kind}.enc.json";
-          in {
-            inherit kind id queryGateway;
-            psk = {inherit sopsFile; key = "psk"; generate.wireguard.psk = true;};
-            password = {inherit sopsFile; key = "password"; generate.password.length = 64;};
-          };
-        in {
-          logs = source "loki" "1a1a1a1a1a1a" "1a1a1a1a1a1b";
-          metrics = source "mimir" "2b2b2b2b2b2b" "2b2b2b2b2b2c";
-          traces = source "tempo" "7e3900000001" "7e3900000003";
-          profiles = source "pyroscope" "4d4d4d4d4d4d" "4d4d4d4d4d4e";
+        datasources = {
+          logs = source "loki" roles.logs.lokiId roles.logs.lokiQueryGatewayId;
+          metrics = source "mimir" roles.metrics.mimirId roles.metrics.mimirQueryGatewayId;
+          traces = source "tempo" roles.traces.tempoId roles.traces.tempoQueryGatewayId;
+          profiles = source "pyroscope" roles.profiles.pyroscopeId roles.profiles.pyroscopeQueryGatewayId;
         };
         settings = {
           database = let
@@ -105,9 +125,9 @@ in {
 }
 ```
 
-Enable `idr.roles."grafana-<id>".enable` on `grafana-1`, `grafana-2` and
-`grafana-3`. Give all three the same `security.secret_key` and
-`replicas.psk`.
+Enable `idr.roles.${top.self.idr.meta.roles.grafana.name}.enable` on
+`grafana-1`, `grafana-2` and `grafana-3`. Give all three the same
+`security.secret_key` and `replicas.psk`.
 
 The `grafana-db` service declares `idr.postgresql.clients.grafana` with the
 Grafana mesh ID and a PSK. Its client module runs an Envoy on
@@ -119,11 +139,16 @@ database, configure it in `settings.database`:
   a secret reference.
 - Set `database.type` explicitly when `database.url` is a secret reference.
 
-The ingress role imports
-`top.self.nixosConfigurations.grafana-1.config.system.services.grafana.idr.envoy.gateways.public.module`.
-It also lets Grafana reach its HTTPS port, for Authelia, with
-`idr.mesh.peers."9a9a9a9a9a9a".inbound.https = {proto = "tcp"; port = 443;};`
-in `system.services.ingress`.
+The ingress role imports the gateway module that Grafana provides. It also
+lets Grafana reach its HTTPS port, for Authelia.
+
+```nix
+# In the ingress service
+imports = [
+  top.self.nixosConfigurations.grafana-1.config.system.services."grafana-${top.self.idr.meta.roles.grafana.id}".idr.envoy.gateways.public.module
+];
+idr.mesh.peers.${top.self.idr.meta.roles.grafana.grafanaId}.inbound.https = {proto = "tcp"; port = 443;};
+```
 
 The ingress balances requests across healthy replicas at `server.root_url`. It
 answers `404` to requests for `/metrics` below it. Sessions live in the
@@ -146,12 +171,10 @@ share the browser's origin, so a script of any of them acts in Grafana as the
 signed-in user.
 
 ```nix
-# nix/role/grafana/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.grafana = {
-  # ... the instance as above, without its root_url
-  idr.grafana.settings.server.root_url = "https://example.com/grafana/";
-  idr.grafana.virtualHost = "apps";
-};
+# nix/role/grafana/nixos-module.nix, in the grafana service
+# ... the instance as above, without its root_url
+idr.grafana.settings.server.root_url = "https://example.com/grafana/";
+idr.grafana.virtualHost = "apps";
 ```
 
 ### Single instance
@@ -168,12 +191,12 @@ database, since it provisions directly without a mesh lease. Use Grafana's
 native `provision.datasources.datasources` for local data sources.
 
 ```nix
-# In the Grafana role
-idr.network.namespaces.charts = {};
-system.services.grafana = {
+# In the Grafana role, in place of the grafana service above
+idr.network.namespaces."charts-${meta.id}" = {};
+system.services."grafana-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.grafana];
-  idr.network.join = "charts";
-  idr.dataDirs.default.path = "/persist/grafana";
+  idr.network.join = "charts-${meta.id}";
+  idr.dataDirs.default.path = "/persist/grafana-${meta.id}";
   idr.grafana.settings.security = {
     secret_key = {sopsFile = ./grafana.enc.json; key = "secret_key";};
     admin_password = {sopsFile = ./grafana.enc.json; key = "admin_password";};
@@ -181,7 +204,8 @@ system.services.grafana = {
 };
 ```
 
-An HTTPS proxy in `charts` can reach Grafana at `http://127.0.0.1:3000`.
+An HTTPS proxy in `charts-<role-id>` can reach Grafana at
+`http://127.0.0.1:3000`.
 
 To move [temporary authentication data](https://grafana.com/docs/grafana/v13.3/setup-grafana/configure-grafana/#remote_cache)
 out of SQLite, give Grafana a dedicated [Memcached](../memcached/README.md)
@@ -189,15 +213,17 @@ in the same private namespace. Sessions stay in SQLite. For query caches,
 configure the data stores.
 
 ```nix
-# In the Grafana role, alongside the single instance above
-system.services.grafana-cache = {
+# In the Grafana role, with the single instance above
+system.services."grafana-cache-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.memcached];
-  idr.network.join = "charts";
+  idr.network.join = "charts-${meta.id}";
   idr.memcached.memoryMiB = 64;
 };
-system.services.grafana.idr.grafana.settings.remote_cache = {
+
+# In the grafana service. Here config is the machine's.
+idr.grafana.settings.remote_cache = {
   type = "memcached";
-  connstr = "127.0.0.1:${toString config.system.services.grafana-cache.idr.memcached.port}";
+  connstr = "127.0.0.1:${toString config.system.services."grafana-cache-${meta.id}".idr.memcached.port}";
   encryption = true;
 };
 ```
@@ -243,16 +269,14 @@ own password and each backend its own SOPS file. The store's service imports
 the data source's module to run the gateway alongside the store.
 
 ```nix
-# nix/role/logs/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.loki = {
-  imports =
-    [
-      top.inputs.idr.modules.service.loki
-      top.self.nixosConfigurations.grafana-1.config.system.services.grafana.idr.grafana.datasources.logs.module
-    ]
-    ++ top.idr-lib.alloy.sinkModules {service = "alloy"; sink = "logs";} top.self.nixosConfigurations;
-  idr.mesh.id = "1a1a1a1a1a1a";
-};
+# nix/role/logs/nixos-module.nix, in the loki service
+imports =
+  [
+    top.inputs.idr.modules.service.loki
+    top.self.nixosConfigurations.grafana-1.config.system.services."grafana-${top.self.idr.meta.roles.grafana.id}".idr.grafana.datasources.logs.module
+  ]
+  ++ top.idr-lib.alloy.sinkModules {service = "alloy-${top.self.idr.meta.roles.monitoring.id}"; sink = "logs";} top.self.nixosConfigurations;
+idr.mesh.id = meta.lokiId;
 ```
 
 Mimir, Tempo and Pyroscope import theirs in the same way. Use a separate mesh
@@ -289,7 +313,8 @@ Any field of an entry in Grafana's
 goes into `settings`:
 
 ```nix
-idr.grafana.datasources.logs.settings = {
+# In the grafana service, in its data source logs
+settings = {
   isDefault = true;
   jsonData.maxLines = 5000;
 };
@@ -318,36 +343,33 @@ replicas serve requests.
 - A rollback is a deployment of the older configuration, which then wins.
 
 ```nix
-# nix/role/grafana/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.grafana = {config, ...}: {
-  # ... the instance as above
-  idr.secrets.hook-token = {sopsFile = ./grafana.enc.json; key = "hook_token";};
-  idr.grafana = {
-    provisioning.folder.permissions = [{role = "Viewer"; permission = "View";}];
-    folders.fleet = {
-      title = "Fleet";
-      permissions = [{role = "Editor"; permission = "Edit";}];
-    };
-    dashboards.node = {
-      file = ./dashboards/node.json;
-      folder = "fleet";
-      inputs.metrics.datasources = ["metrics"];
-    };
-    provision.alerting = {
-      contactPoints = [{
-        orgId = 1;
-        name = "operators";
-        receivers = [{
-          uid = "operators";
-          type = "webhook";
-          settings = {
-            url = "https://hooks.example.com/grafana";
-            authorization_credentials = config.idr.secrets.hook-token;
-          };
-        }];
+# nix/role/grafana/nixos-module.nix, in the grafana service
+idr.secrets.hook-token = {sopsFile = ./grafana.enc.json; key = "hook_token";};
+idr.grafana = {
+  provisioning.folder.permissions = [{role = "Viewer"; permission = "View";}];
+  folders.fleet = {
+    title = "Fleet";
+    permissions = [{role = "Editor"; permission = "Edit";}];
+  };
+  dashboards.node = {
+    file = ./dashboards/node.json;
+    folder = "fleet";
+    inputs.metrics.datasources = ["metrics"];
+  };
+  provision.alerting = {
+    contactPoints = [{
+      orgId = 1;
+      name = "operators";
+      receivers = [{
+        uid = "operators";
+        type = "webhook";
+        settings = {
+          url = "https://hooks.example.com/grafana";
+          authorization_credentials = config.idr.secrets.hook-token;
+        };
       }];
-      groups = [{orgId = 1; name = "nodes"; folder = "Fleet"; interval = "1m"; rules = [ /* ... */ ];}];
-    };
+    }];
+    groups = [{orgId = 1; name = "nodes"; folder = "Fleet"; interval = "1m"; rules = [ /* ... */ ];}];
   };
 };
 ```
@@ -398,10 +420,11 @@ it reads. An input of a source's dashboard then offers the data sources that
 receive the input's signal:
 
 ```nix
-system.services.grafana.idr.grafana = {
+# In the grafana service
+idr.grafana = {
   inherit
     (top.idr-lib.alloy.dashboards {
-      service = "alloy";
+      service = "alloy-${top.self.idr.meta.roles.monitoring.id}";
       datasources = {logs = "logs"; metrics = "metrics"; traces = "traces"; profiles = "profiles";};
     } top.self.nixosConfigurations)
     dashboards
@@ -424,7 +447,8 @@ create other organizations for separate teams. Map sign-ins by organization
 name in the authentication settings.
 
 ```nix
-system.services.grafana.idr.grafana.provisioning = {
+# In the grafana service
+idr.grafana.provisioning = {
   primaryOrganization = "Operations";
   organizations = ["Support" "Engineering"];
 };
@@ -442,24 +466,21 @@ keeps any path in `server.root_url`. Grafana holds the client secret and
 Authelia holds its digest and sets the sign-in policy.
 
 ```nix
-# nix/role/auth/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.auth = {config, lib, ...}: let
-  grafana = top.self.nixosConfigurations.grafana-1.config.system.services.grafana.idr.grafana.settings;
-in {
-  # ...
-  idr.secrets.grafana-client-digest = {sopsFile = ./authelia.enc.json; key = "grafana_digest";};
-  idr.authelia.settings.identity_providers.oidc.clients = [{
-    inherit (grafana."auth.generic_oauth") client_id;
-    client_name = "Grafana";
-    client_secret = config.idr.secrets.grafana-client-digest;
-    authorization_policy = "one_factor";
-    redirect_uris = ["${lib.removeSuffix "/" grafana.server.root_url}/login/generic_oauth"];
-    scopes = ["openid" "profile" "email" "groups"];
-    require_pkce = true;
-    pkce_challenge_method = "S256";
-    token_endpoint_auth_method = "client_secret_basic";
-  }];
-};
+# nix/role/auth/nixos-module.nix, in the auth service, written as {config, ...}: { ... }
+idr.secrets.grafana-client-digest = {sopsFile = ./authelia.enc.json; key = "grafana_digest";};
+idr.authelia.settings.identity_providers.oidc.clients = let
+  grafana = top.self.nixosConfigurations.grafana-1.config.system.services."grafana-${top.self.idr.meta.roles.grafana.id}".idr.grafana.settings;
+in [{
+  inherit (grafana."auth.generic_oauth") client_id;
+  client_name = "Grafana";
+  client_secret = config.idr.secrets.grafana-client-digest;
+  authorization_policy = "one_factor";
+  redirect_uris = ["${lib.removeSuffix "/" grafana.server.root_url}/login/generic_oauth"];
+  scopes = ["openid" "profile" "email" "groups"];
+  require_pkce = true;
+  pkce_challenge_method = "S256";
+  token_endpoint_auth_method = "client_secret_basic";
+}];
 ```
 
 Before changing `server.root_url`, register both redirect URIs explicitly

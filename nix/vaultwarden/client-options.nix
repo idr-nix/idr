@@ -31,7 +31,7 @@ in {
           };
         };
       };
-      example = lib.literalExpression "top.self.nixosConfigurations.vault-1.config.system.services.vault.idr.vaultwarden.client";
+      example = lib.literalExpression ''top.self.nixosConfigurations.vault-1.config.system.services."vault-''${top.self.idr.meta.roles.vault.id}".idr.vaultwarden.client'';
       description = "Vaultwarden server to work with.";
     };
     account = {

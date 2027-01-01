@@ -26,10 +26,10 @@ top: {
   unit = config.systemd.unitName or (baseNameOf (dirOf config.configData."nix-grpc-store.json".path));
   # The dynamic user and the cache directory, of at most 31 characters, as
   # user names are. Not /run/nix-grpc-store, where clients look for credentials.
-  instance =
-    if builtins.match "[A-Za-z0-9_-]{1,22}" unit != null
-    then "nix-grpc-${unit}"
-    else "nix-grpc-${builtins.substring 0 16 (builtins.hashString "sha256" unit)}";
+  instance = top.idr-lib.boundedName {
+    prefix = "nix-grpc-";
+    name = unit;
+  };
   spool = "/var/cache/${instance}";
 
   builder = lib.elem "builder" cfg.roles;

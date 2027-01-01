@@ -38,15 +38,15 @@ top: {
   replicated = sentinel || cluster;
   exporter = cfg.exporter.enable;
   # The units' dynamic user, of at most 31 characters, as user names are.
-  user =
-    if builtins.match "[A-Za-z0-9_-]{1,24}" unit != null
-    then "valkey-${unit}"
-    else "valkey-${builtins.substring 0 16 (builtins.hashString "sha256" unit)}";
+  user = top.idr-lib.boundedName {
+    prefix = "valkey-";
+    name = unit;
+  };
   # The exporters' own, which reads none of the units' files.
-  exporterUser =
-    if builtins.match "[A-Za-z0-9_-]{1,16}" unit != null
-    then "redis-exporter-${unit}"
-    else "redis-exporter-${builtins.substring 0 16 (builtins.hashString "sha256" unit)}";
+  exporterUser = top.idr-lib.boundedName {
+    prefix = "redis-exporter-";
+    name = unit;
+  };
   stateDirectory = "valkey/${unit}";
   state = "/var/lib/${stateDirectory}";
   runtime = "/run/valkey/${unit}";

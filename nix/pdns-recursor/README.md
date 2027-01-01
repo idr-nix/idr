@@ -2,21 +2,31 @@
 
 Run the same resolver role on two or more machines. Each instance
 answers queries and keeps its own cache. Clients discover ready
-instances by the role's mesh ID. The [authoritative server](../pdns/README.md)
+instances by the service's mesh ID. The [authoritative server](../pdns/README.md)
 can serve zones to the recursors, or you can use any DNS authority.
 
 ### DNS for mesh workloads
 
 The recursors are DNS gateways. To resolve names starting at the DNS
 root they need outbound UDP and TCP to port 53 on arbitrary nameservers.
-Their only mesh client in this example is the checkout service.
+Their only mesh client in this example is the checkout service. The roles
+declare their services' mesh IDs in their
+[metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-# In the resolver role, resolverId and checkoutId are the services' mesh IDs.
-system.services.resolver = {
+# nix/role/resolver/flake-module.nix
+idr.meta.roles.resolver.resolverId = "aaaaaaaaaaaa";
+
+# nix/role/checkout/flake-module.nix
+idr.meta.roles.checkout.checkoutId = "bbbbbbbbbbbb";
+```
+
+```nix
+# In the resolver role
+system.services."resolver-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.pdns-recursor];
   idr.mesh = {
-    id = resolverId;
+    id = meta.resolverId;
     rolling.enable = true;
   };
   idr.network.links.physical.routes = top.idr-lib.uplinkRoutes {
@@ -26,7 +36,7 @@ system.services.resolver = {
   idr.pdns-recursor = {
     settings.dnssec.validation = "validate";
     clients.checkout = {
-      meshId = checkoutId;
+      meshId = top.self.idr.meta.roles.checkout.checkoutId;
       psk = {
         sopsFile = ./checkout.enc.json;
         key = "psk";
@@ -42,13 +52,11 @@ the role. Import the client module from one replica. It grants both
 protocols on `settings.incoming.port` (53 by default) across all replicas.
 
 ```nix
-# In the checkout role, alongside the application process
-system.services.checkout = {
-  imports = [
-    top.self.nixosConfigurations.dns1.config.system.services.resolver.idr.pdns-recursor.clients.checkout.module
-  ];
-  idr.pdns-recursor-client.checkout.forward = ["."];
-};
+# In the checkout service, alongside the application process
+imports = [
+  top.self.nixosConfigurations.dns1.config.system.services."resolver-${top.self.idr.meta.roles.resolver.id}".idr.pdns-recursor.clients.checkout.module
+];
+idr.pdns-recursor-client.checkout.forward = ["."];
 ```
 
 `["."]` forwards the namespace's non-local queries. Mesh names still
@@ -60,8 +68,8 @@ DNS access grants no connection to the addresses in the answers.
 
 For a program that queries DNS directly, omit `forward` and use
 `config.idr.pdns-recursor-client.checkout.host` and `.port`. The host is
-`<resolverId>.mesh`. Retry another ready address on failure and resolve
-the name again when its TTL expires.
+`<id>.mesh`, with the resolver's ID. Retry another ready address on failure
+and resolve the name again when its TTL expires.
 
 ### Private zones
 
@@ -71,8 +79,8 @@ unsigned internal zone to its authoritative servers. The routes above
 already cover both destinations.
 
 ```nix
-# In the resolver role
-system.services.resolver.idr.pdns-recursor.settings = {
+# In the resolver service
+idr.pdns-recursor.settings = {
   recursor.forward_zones = [{
     zone = "lab.example.com.";
     forwarders = ["10.20.0.53" "10.20.0.54"];
@@ -95,20 +103,23 @@ protocols to that port.
 
 Without a mesh ID, place the service in a [private namespace](../network/README.md#place-a-service).
 Here the recursor sends every query to one of two upstream recursive
-resolvers. The `jobs` namespace uses the cache through IDR's
+resolvers. The `jobs-<role-id>` namespace uses the cache through IDR's
 [DNS forwarding](../network/README.md#resolve-names).
 
 ```nix
-# In a role on the worker machine
+# In the worker role
 idr.network.namespaces = {
-  cache = {};
-  jobs.dns = {
-    upstream = "cache";
+  "cache-${meta.id}" = {};
+  "jobs-${meta.id}".dns = {
+    upstream = "cache-${meta.id}";
     nameservers = ["::1"];
   };
 };
-system.services.worker.idr.network.join = "jobs";
-system.services.cache = let
+system.services."worker-${meta.id}" = {
+  idr.network.join = "jobs-${meta.id}";
+  # ... the worker's process
+};
+system.services."cache-${meta.id}" = let
   servers = ["192.0.2.53" "192.0.2.54"];
   route = proto: {
     inherit proto;
@@ -118,7 +129,7 @@ system.services.cache = let
 in {
   imports = [top.inputs.idr.modules.service.pdns-recursor];
   idr.network = {
-    join = "cache";
+    join = "cache-${meta.id}";
     links.physical.routes = top.idr-lib.uplinkRoutes {
       udp = route "udp";
       tcp = route "tcp";
@@ -140,15 +151,14 @@ loopback for local callers. Setting `incoming.allow_from` yourself
 replaces the default ACL, including any mesh client prefixes.
 
 ```nix
-# In the standalone role
-system.services.cache = let
-  sources = ["10.24.0.0/16"];
-in {
-  idr.pdns-recursor.settings.incoming.allow_from = ["127.0.0.1" "::1"] ++ sources;
-  idr.network.links.physical.publish = {
-    udp = {proto = "udp"; port = 53; inherit sources;};
-    tcp = {proto = "tcp"; port = 53; inherit sources;};
-  };
+# In the let of the cache service
+sources = ["10.24.0.0/16"];
+
+# In the cache service
+idr.pdns-recursor.settings.incoming.allow_from = ["127.0.0.1" "::1"] ++ sources;
+idr.network.links.physical.publish = {
+  udp = {proto = "udp"; port = 53; inherit sources;};
+  tcp = {proto = "tcp"; port = 53; inherit sources;};
 };
 ```
 
@@ -161,7 +171,7 @@ starts empty on each restart. Install `pkgs.pdns-recursor` to query
 the running service as root with [rec_control](https://doc.powerdns.com/recursor/manpages/rec_control.1.html).
 
 ```sh
-rec_control --socket-dir=/run/pdns-recursor-resolver ping
+rec_control --socket-dir=/run/pdns-recursor-resolver-<role-id> ping
 ```
 
 IDR reloads changes to forwarding zones and incoming access lists in
@@ -180,17 +190,15 @@ To manage zones through the local API, give each instance its own
 and use a [generated key](../secrets/README.md#generate-a-sops-value).
 
 ```nix
-# In the resolver role on machines with /persist
-system.services.resolver = {
-  idr.dataDirs.default = {path = "/persist/resolver"; requiredMount = "/persist";};
-  idr.pdns-recursor.settings.webservice = {
-    webserver = true;
-    api_dir = "/var/lib/pdns-recursor-resolver";
-    api_key = {
-      sopsFile = ./resolver.enc.json;
-      key = "api_key";
-      generate.password = {};
-    };
+# In the resolver service on machines with /persist
+idr.dataDirs.default = {path = "/persist/resolver-${meta.id}"; requiredMount = "/persist";};
+idr.pdns-recursor.settings.webservice = {
+  webserver = true;
+  api_dir = "/var/lib/pdns-recursor-resolver-${meta.id}";
+  api_key = {
+    sopsFile = ./resolver.enc.json;
+    key = "api_key";
+    generate.password = {};
   };
 };
 ```

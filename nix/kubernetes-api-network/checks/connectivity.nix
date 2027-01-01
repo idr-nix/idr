@@ -25,7 +25,11 @@ top: {lib, ...}: {
       config.Entrypoint = ["${pkgs.python3}/bin/python3"];
     };
     check = physical:
-      pkgs.testers.runNixOSTest ({meshFixture, ...}: let
+      pkgs.testers.runNixOSTest ({
+        meshFixture,
+        config,
+        ...
+      }: let
         psk = meshFixture.secret "psk";
         ports = port: {
           "tcp-${toString port}" = {
@@ -46,8 +50,7 @@ top: {lib, ...}: {
         serviceClusterIPRange = serviceCIDR + lib.optionalString (!physical) ",fd44::/112";
         podCIDRs = ["10.61.0.0/16"] ++ lib.optional (!physical) "fd63::/96";
         network = {
-          inherit apiID serviceCIDR podCIDRs;
-          apiPort = 6443;
+          inherit podCIDRs;
           advertisements = "10.200.0.0/24";
           ingress = {
             id = gateway;
@@ -55,7 +58,8 @@ top: {lib, ...}: {
           };
           egress = {
             id = "cccccccccccc";
-            inherit psk;
+            # With its source, by which the worker provides it too.
+            psk = {inherit (psk) path group;};
             port = 8131;
           };
           kubelets.${pool} = 10250;
@@ -65,7 +69,7 @@ top: {lib, ...}: {
             port = 8443;
           };
         };
-        net = top.idr-lib.kubernetesApiNetwork pkgs (network // lib.optionalAttrs physical {ingressConnections = limit;});
+        net = config.nodes.alpha.system.services.api.idr.kubernetes-api-network;
       in {
         name = "kubernetes-api-network-${
           if physical
@@ -115,7 +119,8 @@ top: {lib, ...}: {
               };
             };
             api = {
-              imports = [self.modules.service.kube-apiserver net.api];
+              imports = [self.modules.service.kube-apiserver self.modules.service.kubernetes-api-network];
+              idr.kubernetes-api-network = network // lib.optionalAttrs physical {ingressConnections = limit;};
               idr.mesh = {
                 id = apiID;
                 peers.${gateway} = {inherit psk;};

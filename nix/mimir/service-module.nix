@@ -19,10 +19,10 @@ top: {
   unit = config.systemd.unitName or (baseNameOf (dirOf config.configData.rules.path));
   # The dynamic user and its directories, of at most 31 characters, as user
   # names are.
-  instance =
-    if builtins.match "[A-Za-z0-9_-]{1,25}" unit != null
-    then "mimir-${unit}"
-    else "mimir-${builtins.substring 0 16 (builtins.hashString "sha256" unit)}";
+  instance = top.idr-lib.boundedName {
+    prefix = "mimir-";
+    name = unit;
+  };
   state = "/var/lib/${instance}";
   configFile = "/run/${instance}/config.json";
 

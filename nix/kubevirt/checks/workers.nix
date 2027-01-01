@@ -29,8 +29,7 @@ top: {lib, ...}: {
       inherit port;
     };
     advertiseAddress = "10.200.0.1";
-    serviceCIDR = "10.96.0.0/16";
-    serviceClusterIPRange = "${serviceCIDR},fd44::/112";
+    serviceClusterIPRange = "10.96.0.0/16,fd44::/112";
     podCIDRs = ["10.61.0.0/16" "fd63::/96"];
     guest = import ./guest {inherit pkgs;};
     # The disks need not survive a crash of the host, so no write waits
@@ -49,31 +48,6 @@ top: {lib, ...}: {
       };
     };
     node = name: "${name}.${pool}.mesh";
-    kv = top.idr-lib.kubevirt pkgs {
-      guests.guests.hotplug = true;
-      spec = {
-        workloads.nodePlacement.tolerations = [
-          {
-            key = "test.idr/virtualization";
-            operator = "Exists";
-            effect = "NoSchedule";
-          }
-        ];
-        infra = {
-          replicas = 1;
-          nodePlacement.nodeSelector."kubernetes.io/hostname" = node "west";
-        };
-        configuration = {
-          developerConfiguration.featureGates = ["HostDevices" "DeclarativeHotplugVolumes"];
-          permittedHostDevices.pciHostDevices = [
-            {
-              pciVendorSelector = "1234:11e8";
-              resourceName = "test.idr/edu";
-            }
-          ];
-        };
-      };
-    };
     check = name: isolation:
       pkgs.testers.runNixOSTest ({
         meshFixture,
@@ -82,7 +56,10 @@ top: {lib, ...}: {
       }: let
         psk = meshFixture.secret "psk";
         drain = config.nodes.alpha.system.services.maintenance.idr.kubernetes-drain-controller;
-        addons = top.idr-lib.kubernetesAddons pkgs {
+        kv = config.nodes.alpha.system.services.initialize.idr.kubevirt-cluster;
+        net = config.nodes.alpha.system.services.api.idr.kubernetes-api-network;
+        # Only the rights of the agents. The workers run without the add-ons.
+        addons = import ../../kubernetes-addons/checks/fixtures/declaration.nix {inherit top lib pkgs;} {
           agentNamespace = null;
           agentUsers = ["agent"];
         };
@@ -94,22 +71,6 @@ top: {lib, ...}: {
           maintenance = drain.username;
           api = local "publisher";
           namespaces.guests.writers = ["admin"];
-        };
-        net = top.idr-lib.kubernetesApiNetwork pkgs {
-          inherit apiID serviceCIDR podCIDRs;
-          apiPort = 6443;
-          advertisements = "10.200.0.0/24";
-          ingress = {
-            id = gateway;
-            port = 9443;
-          };
-          egress = {
-            id = "cccccccccccc";
-            inherit psk;
-            port = 8131;
-          };
-          kubelets.${pool} = 10250;
-          ports = [443 8186];
         };
         worker = name: {
           ip,
@@ -225,7 +186,23 @@ top: {lib, ...}: {
               };
             };
             api = {
-              imports = [self.modules.service.kube-apiserver net.api];
+              imports = with self.modules.service; [kube-apiserver kubernetes-api-network];
+              idr.kubernetes-api-network = {
+                inherit podCIDRs;
+                advertisements = "10.200.0.0/24";
+                ingress = {
+                  id = gateway;
+                  port = 9443;
+                };
+                egress = {
+                  id = "cccccccccccc";
+                  # With its source, by which the workers provide it too.
+                  psk = {inherit (psk) path group;};
+                  port = 8131;
+                };
+                kubelets.${pool} = 10250;
+                ports = [443 8186];
+              };
               idr.mesh = {
                 id = apiID;
                 peers = lib.genAttrs [pool bootstrap] (peer: {
@@ -308,10 +285,35 @@ top: {lib, ...}: {
               };
             };
             initialize = {
-              imports = [self.modules.service.kubernetes-bootstrap];
+              imports = with self.modules.service; [kubernetes-bootstrap kubevirt-cluster];
               idr.mesh = {
                 id = bootstrap;
                 peers.${apiID} = {inherit psk;};
+              };
+              idr.kubevirt-cluster = {
+                guests.guests.hotplug = true;
+                spec = {
+                  workloads.nodePlacement.tolerations = [
+                    {
+                      key = "test.idr/virtualization";
+                      operator = "Exists";
+                      effect = "NoSchedule";
+                    }
+                  ];
+                  infra = {
+                    replicas = 1;
+                    nodePlacement.nodeSelector."kubernetes.io/hostname" = node "west";
+                  };
+                  configuration = {
+                    developerConfiguration.featureGates = ["HostDevices" "DeclarativeHotplugVolumes"];
+                    permittedHostDevices.pciHostDevices = [
+                      {
+                        pciVendorSelector = "1234:11e8";
+                        resourceName = "test.idr/edu";
+                      }
+                    ];
+                  };
+                };
               };
               idr.kubernetes-bootstrap = {
                 cluster = "test";
@@ -323,7 +325,7 @@ top: {lib, ...}: {
                 states.test.bundle = state.bootstrap;
                 isolation = drain.isolation // {wait = "prepared";};
                 grants = drain.resources;
-                infrastructure = kv.infrastructure ++ drain.infrastructure;
+                inherit (drain) infrastructure;
                 timeout = 480;
               };
             };

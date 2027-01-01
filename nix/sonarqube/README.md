@@ -12,12 +12,18 @@ analysers under the [Sonar Source-Available License](https://www.sonarsource.com
 
 Give the `quality` role its own database on a highly available
 [PostgreSQL cluster](../postgresql/README.md#high-availability).
-Use the same mesh ID, `qualityId`, on both candidates.
+Both candidates use the mesh ID that the role declares in its
+[metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-# In the database role
-system.services.db.idr.postgresql.clients.quality = {
-  meshId = qualityId;
+# nix/role/quality/flake-module.nix
+idr.meta.roles.quality.qualityId = "aaaaaaaaaaaa";
+```
+
+```nix
+# nix/role/database/nixos-module.nix, in the db service
+idr.postgresql.clients.quality = {
+  meshId = top.self.idr.meta.roles.quality.qualityId;
   psk = {sopsFile = ./quality-db.enc.json; key = "psk"; generate.wireguard.psk = true;};
 };
 ```
@@ -29,9 +35,9 @@ database, settings, secrets and plugin versions the same on both.
 
 ```nix
 # In the quality role
-disko.devices.zpool.p1.datasets.quality.type = "zfs_fs";
-system.services.quality = {config, ...}: let
-  db = top.self.nixosConfigurations.db1.config.system.services.db;
+disko.devices.zpool.p1.datasets."quality-${meta.id}".type = "zfs_fs";
+system.services."quality-${meta.id}" = {config, ...}: let
+  db = top.self.nixosConfigurations.db1.config.system.services."db-${top.self.idr.meta.roles.database.id}";
   pg = config.idr.postgresql-client.quality;
 in {
   imports = [
@@ -39,10 +45,10 @@ in {
     db.idr.postgresql.clients.quality.module
   ];
   idr.mesh = {
-    id = qualityId;
+    id = meta.qualityId;
     singleton.enable = true;
   };
-  idr.dataDirs.default = {path = "/p1/quality"; requiredMount = true;};
+  idr.dataDirs.default = {path = "/p1/quality-${meta.id}"; requiredMount = true;};
   idr.sonarqube = {
     adminPassword = {
       sopsFile = ./quality.enc.json;
@@ -68,8 +74,8 @@ deploy both candidates before the first promotion.
 
 The [mesh singleton](../mesh/README.md#a-single-active-instance) runs one
 server at a time. PostgreSQL holds the projects, settings, analysis queue
-and history. Reserve `/p1/quality/data/index` for the search index. The
-singleton clears and rebuilds this index on each start, so allow for an
+and history. Reserve `/p1/quality-<role-id>/data/index` for the search index.
+The singleton clears and rebuilds this index on each start, so allow for an
 interruption at takeover. The database connection must cross the singleton's
 network namespace so the former owner loses access before its replacement
 starts. The PostgreSQL client above forwards traffic to the primary over
@@ -94,8 +100,8 @@ of `engineering` can browse the project and its source. The `release` group
 can submit analyses.
 
 ```nix
-# In the quality role
-system.services.quality.idr.sonarqube.provision = {
+# In the quality service
+idr.sonarqube.provision = {
   groups.engineering.description = "Developers";
   groups.release.description = "Release managers";
   projects.checkout = {
@@ -153,34 +159,32 @@ Generate the client secret and its digest as a pair with
 digest on the issuer.
 
 ```nix
-# In the quality role
-system.services.quality = {
-  idr.envoy.gateways.public = {
-    id = edgeId;
-    psk = {sopsFile = ./quality-edge.enc.json; key = "psk"; generate.wireguard.psk = true;};
-    ingress.tlsListeners = ["https"];
-  };
-  idr.sonarqube.ingress = {
-    gateways = ["public"];
-    domain = "quality.example.com";
-    oidc = {
-      issuer = "https://auth.example.com";
-      clientId = "quality";
-      groups = ["engineering" "release"];
-      clientSecret = {sopsFile = ./quality-oidc.enc.json; key = "client";};
-      cookieSecret = {
-        sopsFile = ./quality-oidc.enc.json;
-        key = "cookie";
-        generate.random.bytes = 32;
-        rotate = null;
-      };
+# In the quality service
+idr.envoy.gateways.public = {
+  id = top.self.idr.meta.roles.ingress.ingressId;
+  psk = {sopsFile = ./quality-edge.enc.json; key = "psk"; generate.wireguard.psk = true;};
+  ingress.tlsListeners = ["https"];
+};
+idr.sonarqube.ingress = {
+  gateways = ["public"];
+  domain = "quality.example.com";
+  oidc = {
+    issuer = "https://auth.example.com";
+    clientId = "quality";
+    groups = ["engineering" "release"];
+    clientSecret = {sopsFile = ./quality-oidc.enc.json; key = "client";};
+    cookieSecret = {
+      sopsFile = ./quality-oidc.enc.json;
+      key = "cookie";
+      generate.random.bytes = 32;
+      rotate = null;
     };
   };
 };
 
-# In the ingress role
-system.services.ingress.imports = [
-  top.self.nixosConfigurations.quality1.config.system.services.quality.idr.envoy.gateways.public.module
+# In the ingress service
+imports = [
+  top.self.nixosConfigurations.quality1.config.system.services."quality-${top.self.idr.meta.roles.quality.id}".idr.envoy.gateways.public.module
 ];
 ```
 
@@ -191,9 +195,9 @@ logins such as `admin` for password sign-in. Create the matching groups in
 SonarQube before the first login.
 
 ```nix
-# In the authentication role
-system.services.auth.idr.authelia.settings.identity_providers.oidc = let
-  quality = top.self.nixosConfigurations.quality1.config.system.services.quality;
+# In the auth service
+idr.authelia.settings.identity_providers.oidc = let
+  quality = top.self.nixosConfigurations.quality1.config.system.services."quality-${top.self.idr.meta.roles.quality.id}";
 in {
   claims_policies.quality.id_token = ["preferred_username" "name" "email" "groups"];
   clients = [
@@ -230,18 +234,21 @@ needs no Git credentials. For a runner on the mesh, give it a separate
 endpoint that accepts scanner tokens.
 
 ```nix
-# In the quality role
-system.services.quality.idr.sonarqube.scanners.checkout = {
-  meshId = runnerId;
+# nix/role/runner/flake-module.nix
+idr.meta.roles.runner.runnerId = "bbbbbbbbbbbb";
+
+# In the quality service
+idr.sonarqube.scanners.checkout = {
+  meshId = top.self.idr.meta.roles.runner.runnerId;
   psk = {sopsFile = ./quality-ci.enc.json; key = "psk"; generate.wireguard.psk = true;};
 };
 
 # In the runner role
-system.services.runner = {config, ...}: let
-  quality = top.self.nixosConfigurations.quality1.config.system.services.quality;
+system.services."runner-${meta.id}" = {config, ...}: let
+  quality = top.self.nixosConfigurations.quality1.config.system.services."quality-${top.self.idr.meta.roles.quality.id}";
 in {
   imports = [quality.idr.sonarqube.scanners.checkout.module];
-  idr.mesh.id = runnerId;
+  idr.mesh.id = meta.runnerId;
   systemd.service.environment.SONAR_HOST_URL = config.idr.sonarqube-scanner.checkout.url;
   # ... the runner process
 };
@@ -287,11 +294,11 @@ owned by `quality`.
 
 ```nix
 # In the local role
-idr.network.namespaces.quality = {};
-system.services.quality = {
+idr.network.namespaces."quality-${meta.id}" = {};
+system.services."quality-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.sonarqube];
-  idr.network.join = "quality";
-  idr.dataDirs.default = {path = "/persist/quality"; requiredMount = "/persist";};
+  idr.network.join = "quality-${meta.id}";
+  idr.dataDirs.default = {path = "/persist/quality-${meta.id}"; requiredMount = "/persist";};
   idr.sonarqube = {
     adminPassword = {
       sopsFile = ./quality.enc.json;
@@ -314,14 +321,15 @@ system.services.quality = {
 
 To add a standby, start another machine with the same role and its own disk.
 To replace a candidate, add its replacement first. Check ownership with
-`systemctl is-active idr-mesh-active@quality.target`, stop
-`idr-mesh-netns@quality.service` on the retiring machine and verify that
-the service runs elsewhere before disabling that role.
+`systemctl is-active idr-mesh-active@quality-<role-id>.target`, stop
+`idr-mesh-netns@quality-<role-id>.service` on the retiring machine and verify
+that the service runs elsewhere before disabling that role.
 
 With [monitoring](../../docs/monitoring.md), alerts cover component
 health, queued analyses, index disk pressure, database latency and slow
-or failed provisioning. Check `journalctl -u quality -u quality-provision`
-on the active machine.
+or failed provisioning. Check
+`journalctl -u quality-<role-id> -u quality-<role-id>-provision` on the active
+machine.
 
 Rotate the generated administrator password with
 [`idr-rotate-keys --generated`](../../docs/key-rotation.md#generated-secrets).
@@ -357,9 +365,9 @@ reindexing with `systemd.service.serviceConfig.TimeoutStartSec` and
    active machine as root.
 
    ```sh
-   nsenter --net=/run/idr-mesh-netns/quality/namespace \
+   nsenter --net=/run/idr-mesh-netns/quality-<role-id>/namespace \
      curl -fsS -g --noproxy '*' -X POST 'http://[::1]:9000/api/system/migrate_db'
    ```
 
-3. Wait for `quality.service` to start and verify the UI. Upgrade the
-   remaining candidates before returning them to rotation.
+3. Wait for `quality-<role-id>.service` to start and verify the UI. Upgrade
+   the remaining candidates before returning them to rotation.

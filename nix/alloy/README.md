@@ -24,28 +24,37 @@ sources, sinks and routes. Nothing reaches it from the mesh.
 
 The `monitoring` role runs the collector `alloy` on each machine that enables
 the role. It has one sink of each kind, and every signal of every source goes
-to the sink of its kind.
+to the sink of its kind. The role declares the collector's mesh ID in its
+[metadata](../../docs/mk-role.md#role-metadata). The sinks name the
+[gateways of the backends](#backends) by the IDs that the backends' roles
+declare.
+
+```nix
+# nix/role/monitoring/flake-module.nix
+idr.meta.roles.monitoring.alloyId = "a110c0000001";
+```
 
 ```nix
 # nix/role/monitoring/nixos-module.nix
 top: {config, lib, ...}: let
-  roleName = "monitoring-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
+  meta = top.self.idr.meta.roles.monitoring;
+  cfg = config.idr.roles.${meta.name};
+  roles = top.self.idr.meta.roles;
   psk = key: {sopsFile = ./. + "/${key}-psk.enc.json"; inherit key; generate.wireguard.psk = true;};
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the collector role";
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the collector role";
 
   config = lib.mkIf cfg.enable {
-    system.services.alloy = {
+    system.services."alloy-${meta.id}" = {
       imports = [top.inputs.idr.modules.service.alloy];
-      idr.mesh.id = "a110c0000001";
+      idr.mesh.id = meta.alloyId;
       idr.alloy = {
         sinks = {
-          logs = {kind = "loki"; id = "10c100000011"; psk = psk "loki";};
-          metrics = {kind = "mimir"; id = "cccccccccccd"; psk = psk "mimir";};
-          traces = {kind = "tempo"; id = "7e3900000011"; psk = psk "tempo";};
-          profiles = {kind = "pyroscope"; id = "aaaaaaaaaaab"; psk = psk "pyroscope";};
+          logs = {kind = "loki"; id = roles.logs.lokiGatewayId; psk = psk "loki";};
+          metrics = {kind = "mimir"; id = roles.metrics.mimirGatewayId; psk = psk "mimir";};
+          traces = {kind = "tempo"; id = roles.traces.tempoGatewayId; psk = psk "tempo";};
+          profiles = {kind = "pyroscope"; id = roles.profiles.pyroscopeGatewayId; psk = psk "pyroscope";};
         };
         routes = [
           {to = ["logs" "metrics" "traces" "profiles"];}
@@ -56,8 +65,9 @@ in {
 }
 ```
 
-Each machine sets `idr.roles."monitoring-<id>".enable = true`. The collector
-also sends:
+Each machine sets
+`idr.roles.${top.self.idr.meta.roles.monitoring.name}.enable = true`. The
+collector also sends:
 
 - The machine's node metrics, as the source `host`.
 - Its own metrics, as the collector's source.
@@ -65,8 +75,9 @@ also sends:
 
 ### Routes
 
-A route takes signals of sources, by name and by label, to sinks. Each sink
-gets the signal of its kind. One role sets the routes of every machine:
+A route takes signals of sources, by name and by label, to sinks. The source
+of a role's service is named `<service>-<role-id>`. Each sink gets the signal
+of its kind. One role sets the routes of every machine:
 
 - A name that a machine lacks selects nothing on that machine.
 - A `from` or `signals` that a role computes selects nothing when it is empty.
@@ -78,23 +89,25 @@ by its exact unit name. The collector reads each container's own journal
 directory.
 
 In this example, the logs of `workload-1` and `workload-2` go to one Loki, and
-those of `workload-1` and `workload-3` to another. The metrics and traces of
-the team `shop` go to Mimir and Tempo, excluding its batch jobs.
-Replace `"loki"` with `"loki-alpha" "loki-beta"` in the list of PSKs above.
+those of `workload-1` and `workload-3` to another. The role `apps` runs these
+workloads, and the roles `logs-alpha` and `logs-beta` the two Lokis. The
+metrics and traces of the team `shop` go to Mimir and Tempo, excluding the
+batch jobs of its role `shop`.
+This `idr.alloy` replaces the one above.
 
 ```nix
-# nix/role/monitoring/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.alloy.idr.alloy = {
+# nix/role/monitoring/nixos-module.nix, in the alloy service
+idr.alloy = {
   sinks = {
-    loki-alpha = {kind = "loki"; id = "10c100000001"; psk = psk "loki-alpha";};
-    loki-beta = {kind = "loki"; id = "10c100000002"; psk = psk "loki-beta"; tenant = "beta";};
-    metrics = {kind = "mimir"; id = "cccccccccccc"; psk = psk "mimir";};
-    traces = {kind = "tempo"; id = "7e3700000001"; psk = psk "tempo";};
+    loki-alpha = {kind = "loki"; id = roles.logs-alpha.lokiGatewayId; psk = psk "loki-alpha";};
+    loki-beta = {kind = "loki"; id = roles.logs-beta.lokiGatewayId; psk = psk "loki-beta"; tenant = "beta";};
+    metrics = {kind = "mimir"; id = roles.metrics.mimirGatewayId; psk = psk "mimir";};
+    traces = {kind = "tempo"; id = roles.traces.tempoGatewayId; psk = psk "tempo";};
   };
   routes = [
-    {from = ["workload-1" "workload-2"]; signals = ["logs"]; to = ["loki-alpha"];}
-    {from = ["workload-1" "workload-3"]; signals = ["logs"]; to = ["loki-beta"];}
-    {match.team = "shop"; except = ["shop-batch"]; signals = ["metrics" "traces"]; to = ["metrics" "traces"];}
+    {from = ["workload-1-${roles.apps.id}" "workload-2-${roles.apps.id}"]; signals = ["logs"]; to = ["loki-alpha"];}
+    {from = ["workload-1-${roles.apps.id}" "workload-3-${roles.apps.id}"]; signals = ["logs"]; to = ["loki-beta"];}
+    {match.team = "shop"; except = ["shop-batch-${roles.shop.id}"]; signals = ["metrics" "traces"]; to = ["metrics" "traces"];}
     {from = ["host" "kernel" "audit" "unattributed"]; signals = ["logs"]; to = ["loki-alpha"];}
     # What the routes above leave out is dropped on purpose.
     {to = [];}
@@ -132,8 +145,8 @@ The collector profiles every process of the machine with eBPF, on x86_64
 and aarch64. It does this while a route takes the profiles of a source to a
 `pyroscope` sink:
 
-- A second Alloy, the unit `alloy-ebpf` of the collector's service, samples
-  the stack of each process 19 times a second.
+- A second Alloy, the unit `alloy-<role-id>-ebpf` of the collector's service,
+  samples the stack of each process 19 times a second.
 - It reads native code, and the runtimes of Python, Java, Node.js, Ruby, PHP,
   Perl, .NET and Go.
 - Every 15 seconds it sends a CPU profile of each process to the collector.
@@ -151,10 +164,11 @@ endpoints. A program that pushes its own CPU profiles with a Pyroscope SDK
 counts its CPU time twice. Turn one of the two off.
 
 Upstream states an overhead of up to 1 % of the CPUs and 250 MB of memory.
-The symbols of the programs fill a cache in `/var/cache/alloy-ebpf`. The
-profiler runs as root, with the capabilities to load eBPF programs and to read
-the memory and files of every process. The collector, which parses what the
-sources send, keeps none of these capabilities.
+The symbols of the programs fill a cache in
+`/var/cache/alloy-<role-id>-ebpf`. The profiler runs as root, with the
+capabilities to load eBPF programs and to read the memory and files of every
+process. The collector, which parses what the sources send, keeps none of
+these capabilities.
 
 The profiler reads the kernel's symbols, which
 `boot.kernel.sysctl."kernel.kptr_restrict" = 2` hides, so the machine keeps
@@ -165,8 +179,8 @@ with `endpoint = "ebpf"`, and its journal goes to the collector's source.
 Turn it off on every machine of the role:
 
 ```nix
-# nix/role/monitoring/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.alloy.idr.alloy.ebpf.enable = false;
+# nix/role/monitoring/nixos-module.nix, in the alloy service
+idr.alloy.ebpf.enable = false;
 ```
 
 ### eBPF instrumentation
@@ -181,8 +195,8 @@ take them.
 Beyla runs on x86_64 and aarch64, while a route takes the traces or metrics
 of such a source to a sink:
 
-- The unit `alloy-beyla` of the collector's service runs Beyla for every
-  source of the machine.
+- The unit `alloy-<role-id>-beyla` of the collector's service runs Beyla for
+  every source of the machine.
 - It holds about 90 MB of memory, most of it its eBPF maps.
 - A change of the selectors or of `idr.alloy.beyla.settings` restarts it.
   The collector and the eBPF profiler keep running. It also restarts with
@@ -216,8 +230,8 @@ loses spans or their parents. Each step of the scale factor doubles or halves
 the maps and their memory. `goMemoryLimit` sets Beyla's `GOMEMLIMIT`:
 
 ```nix
-# nix/role/monitoring/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.alloy.idr.alloy.beyla = {
+# nix/role/monitoring/nixos-module.nix, in the alloy service
+idr.alloy.beyla = {
   settings = {
     metrics.features = ["application" "application_service_graph"];
     otel_traces_export.sampler = {name = "traceidratio"; arg = "0.1";};
@@ -243,14 +257,12 @@ collector. `top.idr-lib.alloy.sinkModules` gives them, by the collector's
 service and the sink's name:
 
 ```nix
-# nix/role/logs/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.loki = {
-  imports =
-    [top.inputs.idr.modules.service.loki]
-    ++ top.idr-lib.alloy.sinkModules {service = "alloy"; sink = "logs";} top.self.nixosConfigurations;
-  idr.mesh.id = "10c100000001";
-  idr.loki.gateway.id = "10c100000011";
-};
+# nix/role/logs/nixos-module.nix, in the loki service
+imports =
+  [top.inputs.idr.modules.service.loki]
+  ++ top.idr-lib.alloy.sinkModules {service = "alloy-${top.self.idr.meta.roles.monitoring.id}"; sink = "logs";} top.self.nixosConfigurations;
+idr.mesh.id = meta.lokiId;
+idr.loki.gateway.id = meta.lokiGatewayId;
 ```
 
 Each module makes the collectors a peer of the backend, or of its gateway,
@@ -286,31 +298,37 @@ A sink can be a backend of another
 project. In this example, the machines of the `monitoring` role run workloads
 of the projects alpha and beta. Their collector registers in alpha's cluster,
 the machines' default. It sends the logs of beta's sources to beta's Loki, in
-the cluster `beta`, and everything else to alpha's:
+the cluster `beta`, and everything else to alpha's. Beta's project declares
+the mesh ID of its Loki:
 
 ```nix
-# nix/role/monitoring/nixos-module.nix
+# beta's nix/role/logs/flake-module.nix
+idr.meta.roles.logs.lokiId = "b10c00000001";
+```
+
+```nix
+# nix/role/monitoring/nixos-module.nix, the whole role in this example
 top: {config, lib, ...}: let
-  roleName = "monitoring-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
+  meta = top.self.idr.meta.roles.monitoring;
+  cfg = config.idr.roles.${meta.name};
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the collector role";
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the collector role";
 
   config = lib.mkIf cfg.enable {
-    system.services.alloy = {
+    system.services."alloy-${meta.id}" = {
       imports = [top.inputs.idr.modules.service.alloy];
-      idr.mesh.id = "a110c0000001";
+      idr.mesh.id = meta.alloyId;
       idr.alloy = {
         sinks = {
           logs = {
             kind = "loki";
-            id = "10c100000001";
+            id = top.self.idr.meta.roles.logs.lokiGatewayId;
             psk = {sopsFile = ./loki-psk.enc.json; key = "loki"; generate.wireguard.psk = true;};
           };
           beta-logs = {
             kind = "loki";
-            id = "b10c00000001";
+            id = top.inputs.beta.idr.meta.roles.logs.lokiId;
             cluster = "beta";
             psk = {
               sopsFile = ./beta-loki.enc.json;
@@ -357,7 +375,7 @@ top: {...}: {
     };
     idr.etcd.proxy.beta.endpoints = [{domain = "etcd-1.beta.example.com";}];
     idr.telemetry.labels.project = "alpha";
-    idr.roles."monitoring-<id>".enable = true;
+    idr.roles.${top.self.idr.meta.roles.monitoring.name}.enable = true;
   };
 }
 ```
@@ -366,39 +384,38 @@ In beta's project:
 
 - The flake input `alpha` follows beta's IDR, as in
   `inputs.alpha.inputs.idr.follows = "idr"`, and alpha's input `beta` follows
-  alpha's: a service cannot combine modules of two IDR revisions.
+  alpha's.
 - A role labels its sources.
 - The Loki imports the sink modules of alpha's machines.
 - The RBAC machine of the cluster `beta` derives the etcd users of those
   machines too.
 
 ```nix
-# beta's nix/role/shop/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.shop.idr.telemetry.labels.project = "beta";
+# beta's nix/role/shop/nixos-module.nix, in the shop service
+idr.telemetry.labels.project = "beta";
 
-# beta's nix/role/logs/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.loki = {
-  imports =
-    [top.inputs.idr.modules.service.loki]
-    ++ top.idr-lib.alloy.sinkModules {service = "alloy"; sink = "beta-logs";} top.inputs.alpha.nixosConfigurations;
-  idr.mesh.id = "b10c00000001";
-};
+# beta's nix/role/logs/nixos-module.nix, in the loki service
+imports =
+  [top.inputs.idr.modules.service.loki]
+  ++ top.idr-lib.alloy.sinkModules {service = "alloy-${top.inputs.alpha.idr.meta.roles.monitoring.id}"; sink = "beta-logs";} top.inputs.alpha.nixosConfigurations;
+idr.mesh.id = meta.lokiId;
 
 # beta's nix/machine/etcd-1/configuration.nix, in config
 idr.etcd.clusters.beta.rbac = lib.mkMerge [
-  {...}
+  { /* ... */ }
   (top.idr-lib.meshRbac "beta" top.self.nixosConfigurations)
   (top.idr-lib.meshRbac "beta" top.inputs.alpha.nixosConfigurations)
 ];
 ```
 
 For each other cluster of its sinks, the collector has a sub-service
-`link-<cluster>` in that cluster, here the unit `alloy-link-beta`. Its mesh ID
-comes from the collector's ID and the cluster's name. The collector links to
-it on the machine, and the link forwards the collector's connections to the
-sinks of its cluster:
+`link-<cluster>` in that cluster, here the unit `alloy-<role-id>-link-beta`.
+Its mesh ID comes from the collector's ID and the cluster's name. The
+collector links to it on the machine, and the link forwards the collector's
+connections to the sinks of its cluster:
 
-- The collector sends to `b10c00000001.mesh` as to any sink.
+- The collector sends to `<id>.mesh`, with the ID of beta's Loki, as to any
+  sink.
 - The backend sees the connections coming from the link, which the sink
   modules make its peer.
 - Routes through a link need Linux 6.17 or later.
@@ -416,20 +433,20 @@ the URL's host. In this example, the `monitoring` role sends everything to
 Grafana Cloud's OTLP endpoint through the egress gateway `outbound`:
 
 ```nix
-# nix/role/monitoring/nixos-module.nix
+# nix/role/monitoring/nixos-module.nix, the whole role in this example
 top: {config, lib, ...}: let
-  roleName = "monitoring-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
+  meta = top.self.idr.meta.roles.monitoring;
+  cfg = config.idr.roles.${meta.name};
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the collector role";
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the collector role";
 
   config = lib.mkIf cfg.enable {
-    system.services.alloy = {
+    system.services."alloy-${meta.id}" = {
       imports = [top.inputs.idr.modules.service.alloy];
-      idr.mesh.id = "a110c0000001";
+      idr.mesh.id = meta.alloyId;
       idr.envoy.gateways.outbound = {
-        id = "e9e55e000001";
+        id = top.self.idr.meta.roles.egress.egressId;
         psk = {sopsFile = ./egress-psk.enc.json; key = "egress"; generate.wireguard.psk = true;};
       };
       idr.alloy = {
@@ -457,21 +474,26 @@ Every machine's collector has the same mesh ID and grant, so the egress
 gateway imports the module of one machine:
 
 ```nix
+# nix/role/egress/flake-module.nix
+idr.meta.roles.egress.egressId = "e9e55e000001";
+```
+
+```nix
 # nix/role/egress/nixos-module.nix
 top: {config, lib, ...}: let
-  roleName = "egress-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
+  meta = top.self.idr.meta.roles.egress;
+  cfg = config.idr.roles.${meta.name};
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the egress role";
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the egress role";
 
   config = lib.mkIf cfg.enable {
-    system.services.egress = {config, ...}: {
+    system.services."egress-${meta.id}" = {config, ...}: {
       imports = [
         top.inputs.idr.modules.service.envoy
-        top.self.nixosConfigurations.node-1.config.system.services.alloy.idr.envoy.gateways.outbound.module
+        top.self.nixosConfigurations.node-1.config.system.services."alloy-${top.self.idr.meta.roles.monitoring.id}".idr.envoy.gateways.outbound.module
       ];
-      idr.mesh.id = "e9e55e000001";
+      idr.mesh.id = meta.egressId;
       idr.forwardProxy.enable = true;
       idr.secrets.egress-ca = {sopsFile = ./egress-ca.enc.json; key = "passphrase"; generate.password = {};};
       idr.envoy.caSecret = config.idr.secrets.egress-ca;
@@ -509,8 +531,8 @@ histograms and summaries other than native histograms, become gauges.
 `keepMetricTypes` keeps the types, with an experimental feature of Alloy:
 
 ```nix
-# nix/role/monitoring/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.alloy.idr.alloy = {
+# nix/role/monitoring/nixos-module.nix, in the alloy service
+idr.alloy = {
   stabilityLevel = "experimental";
   sinks.cloud.keepMetricTypes = true;
 };
@@ -532,15 +554,16 @@ This role sends the journal to [Loki](../loki/README.md#a-single-instance-outsid
 on the same machine. The link grants Alloy access to Loki's whole HTTP API.
 
 ```nix
-# In the role, config is the machine configuration.
-idr.network.namespaces.alloy = {};
-idr.network.namespaces.logs.links.alloy.inbound.push = {proto = "tcp"; port = 3100;};
-idr.telemetry.namespaces.${config.idr.telemetry.unitNamespaces."alloy.service"}.private = true;
-system.services.alloy = {
+# In the monitoring role, in place of the alloy service above.
+# Here config is the machine's, and roles is top.self.idr.meta.roles.
+idr.network.namespaces."alloy-${meta.id}" = {};
+idr.network.namespaces."logs-${roles.logs.id}".links."alloy-${meta.id}".inbound.push = {proto = "tcp"; port = 3100;};
+idr.telemetry.namespaces.${config.idr.telemetry.unitNamespaces."alloy-${meta.id}.service"}.private = true;
+system.services."alloy-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.alloy];
-  idr.network.join = "alloy";
+  idr.network.join = "alloy-${meta.id}";
   idr.alloy = {
-    sinks.logs = {kind = "loki"; url = "http://logs.link.idr:3100"; tenant = "anonymous";};
+    sinks.logs = {kind = "loki"; url = "http://logs-${roles.logs.id}.link.idr:3100"; tenant = "anonymous";};
     routes = [{to = ["logs"];}];
   };
 };
@@ -617,7 +640,7 @@ shows how. A dashboard reaches Grafana, or changes there, when Grafana's
 machine is deployed. A sink of the kind `otlp` takes several signals. Map a
 data source to it as `{sinks = ["cloud"]; signal = "logs";}`.
 If collectors use the same sink name for different destinations, choose one
-with `{sinks = ["logs"]; match = {id = "10c100000001"; tenant = "production";};}`.
+with `{sinks = ["logs"]; match = {id = top.self.idr.meta.roles.logs.lokiGatewayId; tenant = "production";};}`.
 Match against the sink's ID, which is the ingest gateway's ID when it has one.
 
 ### While a sink is down
@@ -689,19 +712,17 @@ In labels, every character other than letters, digits and `_` becomes `_`.
 The sink `metrics` drops the metrics of Go's garbage collector before Mimir:
 
 ```nix
-# nix/role/monitoring/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.alloy = {config, ...}: {
-  idr.alloy = {
-    components."prometheus.remote_write".${config.idr.alloy.sinks.metrics.destinationLabel}.endpoint =
-      top.idr-lib.alloy.block {
-        write_relabel_config = top.idr-lib.alloy.block {
-          source_labels = ["__name__"];
-          regex = "go_gc_.*";
-          action = "drop";
-        };
+# nix/role/monitoring/nixos-module.nix, in the alloy service, written as {config, ...}: { ... }
+idr.alloy = {
+  components."prometheus.remote_write".${config.idr.alloy.sinks.metrics.destinationLabel}.endpoint =
+    top.idr-lib.alloy.block {
+      write_relabel_config = top.idr-lib.alloy.block {
+        source_labels = ["__name__"];
+        regex = "go_gc_.*";
+        action = "drop";
       };
-    blocks.logging.level = "warn";
-  };
+    };
+  blocks.logging.level = "warn";
 };
 ```
 
@@ -725,16 +746,17 @@ fails when Alloy refuses the configuration. A start waits until Alloy
 replayed its write-ahead logs and loaded the configuration.
 
 Alloy keeps the journal's positions, the write-ahead logs and the queues in
-`/var/lib/private/alloy`, which the default machine keeps over a reboot. Set
-`idr.dataDirs.default.path` to keep them elsewhere. A start removes the state of components
-that the configuration no longer has, such as a removed sink's queue.
+`/var/lib/private/alloy-<role-id>`, which the default machine keeps over a
+reboot. Set `idr.dataDirs.default.path` to keep them elsewhere. A start
+removes the state of components that the configuration no longer has, such as
+a removed sink's queue.
 
 The eBPF profiler keeps no state. Its configuration, in
-`/etc/system-services/alloy/ebpf.alloy`, changes only with its ports and
-Alloy's version, and a change restarts the profiler.
+`/etc/system-services/alloy-<role-id>/ebpf.alloy`, changes only with its
+ports and Alloy's version, and a change restarts the profiler.
 
 Alloy's UI, health and own metrics are on `127.0.0.1:9099` in its namespace:
 
 ```sh
-nsenter --net=/run/idr-mesh-netns/alloy/namespace curl -s http://127.0.0.1:9099/-/healthy
+nsenter --net=/run/idr-mesh-netns/alloy-<role-id>/namespace curl -s http://127.0.0.1:9099/-/healthy
 ```

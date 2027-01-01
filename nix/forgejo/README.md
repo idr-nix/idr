@@ -5,16 +5,24 @@ role on each candidate and add the shared storage settings below. A single
 instance defaults to SQLite and the service directory.
 This example uses [Authelia](../authelia/README.md) with the
 [LDAP directory](../ldap/README.md) and an [Envoy gateway](../envoy/README.md)
-that serves both public names.
+that serves both public names. The role declares its service's mesh ID in
+its [metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-# In the role
-system.services.forge = {
+# nix/role/forge/flake-module.nix
+idr.meta.roles.forge.forgeId = "f0f0f0f0f0f0";
+```
+
+```nix
+# nix/role/forge/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+system.services."forge-${meta.id}" = let
+  ingress = top.self.idr.meta.roles.ingress;
+in {
   imports = [top.inputs.idr.modules.service.forgejo];
-  idr.mesh.id = id;
-  idr.mesh.peers.${ingressId}.names = ["auth.example.com"];
+  idr.mesh.id = meta.forgeId;
+  idr.mesh.peers.${ingress.ingressId}.names = ["auth.example.com"];
   idr.envoy.gateways.public = {
-    id = ingressId;
+    id = ingress.ingressId;
     psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
   };
   idr.forgejo = {
@@ -60,10 +68,10 @@ system.services.forge = {
 };
 ```
 
-Import `forge.idr.envoy.gateways.public.module` on the gateway. Serve
-the two domains with TLS, normalize paths, merge slashes and reject or
-redirect escaped slashes. Allow the forge's mesh ID to reach port 443 there
-for discovery and code exchange. Without a gateway or peer grant the
+Import the `forge` service's `idr.envoy.gateways.public.module` on the
+gateway. Serve the two domains with TLS, normalize paths, merge slashes and
+reject or redirect escaped slashes. Allow the forge's mesh ID to reach port
+443 there for discovery and code exchange. Without a gateway or peer grant the
 service is private. Health and metrics stay off the public routes.
 To run Actions workflows, deploy [Forgejo Runner](../forgejo-runner/README.md).
 
@@ -71,7 +79,8 @@ Add a confidential client to the portal and store its password digest
 there. Use the same subject, login and mail attributes across deployments.
 
 ```nix
-system.services.auth.idr.authelia.settings.identity_providers.oidc.clients = [{
+# In the auth service
+idr.authelia.settings.identity_providers.oidc.clients = [{
   client_id = "forgejo";
   client_secret = {sopsFile = ./portal.enc.json; key = "forgejo-digest";};
   redirect_uris = ["https://git.example.com/user/oauth2/authelia/callback"];
@@ -104,7 +113,8 @@ To retire a source, disable it in Forgejo before removing its declaration.
 Forgejo keeps omitted sources and their login mappings in its database.
 
 ```nix
-system.services.forge.idr.forgejo = {
+# In the forge service
+idr.forgejo = {
   users.build = {
     settings = {email = "build@example.com"; admin = false;};
     password = {sopsFile = ./forge.enc.json; key = "build"; generate.password.length = 64; rotate = null;};
@@ -160,7 +170,8 @@ For a team that administers its repositories, set
 units that the team keeps:
 
 ```nix
-system.services.forge.idr.forgejo.organizations.acme.teams.maintainers.settings.units_map = {
+# In the forge service
+idr.forgejo.organizations.acme.teams.maintainers.settings.units_map = {
   "repo.code" = "read";
   "repo.issues" = "read";
   "repo.pulls" = "read";
@@ -185,19 +196,18 @@ journal and the metrics `idr_forgejo_apply_failing` and
 
 Give a repository the credentials its trusted workflows need. This
 example uses the [SonarQube scanner grant](../sonarqube/README.md#scan-from-any-ci-system)
-of the `runner` service on `ci1`. Store just the project analysis token
-in the [SOPS file](../secrets/README.md#read-a-sops-secret), without a
-trailing newline.
+of the `runner` service on `ci1`.
+Store just the project analysis token in the
+[SOPS file](../secrets/README.md#read-a-sops-secret), without a trailing newline.
 
 ```nix
-# In the forge role
-system.services.forge.idr.forgejo.organizations.acme.repositories.site = let
-  runner = top.self.nixosConfigurations.ci1.config.system.services.runner;
-in {
+# In the forge service
+idr.forgejo.organizations.acme.repositories.site = {
   settings.has_actions = true;
   actions = {
     secrets.SONAR_TOKEN = {sopsFile = ./site.enc.json; key = "sonar";};
-    variables.SONAR_HOST_URL = runner.idr.sonarqube-scanner.checkout.url;
+    variables.SONAR_HOST_URL =
+      top.self.nixosConfigurations.ci1.config.system.services."runner-${top.self.idr.meta.roles.runner.id}".idr.sonarqube-scanner.checkout.url;
   };
 };
 ```
@@ -229,16 +239,16 @@ Runners upload artifacts and send logs to Forgejo as usual. Only Forgejo
 needs the S3 credentials to serve downloads.
 
 ```nix
-# In the Ceph role
-system.services.ceph.idr.ceph.cluster.rgw = {
-  endpoint = "http://b2b2b2b2b2b2.mesh";
+# In the ceph service of the storage role
+idr.ceph.cluster.rgw = {
+  endpoint = "http://${top.self.idr.meta.roles.gateway.s3Id}.mesh";
   users.forge.keys.FORGEJOACTIONS000001 = {sopsFile = ./forge-s3.enc.json; key = "secret"; generate.password.length = 40; rotate = null;};
   buckets.forgejo-actions.owner = "forge";
 };
 
-# In the gateway role, using the mesh ID of the forge
-system.services.gateway.idr.ceph-rgw.clients.ci = {
-  meshId = "f0f0f0f0f0f0";
+# In the s3 service of the gateway role
+idr.ceph-rgw.clients.ci = {
+  meshId = top.self.idr.meta.roles.forge.forgeId;
   psk = {sopsFile = ./forge-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
   user = "forge";
   accessKey = "FORGEJOACTIONS000001";
@@ -247,11 +257,11 @@ system.services.gateway.idr.ceph-rgw.clients.ci = {
 ```
 
 Include each Forgejo candidate among the recipients of the key and PSK.
-Add this entry to `system.services.forge.imports` in the forge role.
+Add this entry to the `imports` of the `forge` service.
 
 ```nix
 ({config, ...}: let
-  gateway = top.self.nixosConfigurations.storage-1.config.system.services.gateway;
+  gateway = top.self.nixosConfigurations.storage-1.config.system.services."s3-${top.self.idr.meta.roles.gateway.id}";
   s3 = config.idr.ceph-rgw-client.ci;
   storage = {
     STORAGE_TYPE = "minio";
@@ -302,8 +312,8 @@ from the `CI` workflow. The merge requirements also apply to repository
 administrators.
 
 ```nix
-# In the forge role
-system.services.forge.idr.forgejo.organizations.acme.repositories.site.branchProtections.main = {
+# In the forge service
+idr.forgejo.organizations.acme.repositories.site.branchProtections.main = {
   enable_push = false;
   enable_push_whitelist = false;
   push_whitelist_deploy_keys = false;
@@ -359,7 +369,8 @@ For SSH publish the advertised TCP port on the ingress. Forgejo keeps
 the built-in server's host keys in its data directory.
 
 ```nix
-system.services.forge.idr.forgejo = {
+# In the forge service
+idr.forgejo = {
   ssh.gateways = ["public"];
   settings.server = {
     START_SSH_SERVER = true;
@@ -376,7 +387,8 @@ Expose the [LDAP attribute](https://www.authelia.com/configuration/first-factor/
 it in the client's claims policy. Forgejo synchronizes the keys on login.
 
 ```nix
-system.services.auth.idr.authelia.settings = {
+# In the auth service
+idr.authelia.settings = {
   authentication_backend.ldap.attributes.extra.sshPublicKey = {
     name = "ssh_keys";
     value_type = "string";
@@ -400,18 +412,17 @@ on an Envoy gateway and import each gateway's module there. Keep uplink
 routes on the gateway.
 
 ```nix
-system.services.forge = {
-  idr.envoy.gateways.outbound = {
-    id = outboundId;
-    psk = {sopsFile = ./outbound-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-    egress = {
-      listeners = [];
-      forwardProxy.hostnames = ["codeberg.org"];
-    };
+# In the forge service
+idr.envoy.gateways.outbound = {
+  id = top.self.idr.meta.roles.egress.egressId;
+  psk = {sopsFile = ./outbound-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+  egress = {
+    listeners = [];
+    forwardProxy.hostnames = ["codeberg.org"];
   };
-  idr.forgejo.egress.gateway = "outbound";
-  idr.forgejo.egress.webhookGateway = "outbound";
 };
+idr.forgejo.egress.gateway = "outbound";
+idr.forgejo.egress.webhookGateway = "outbound";
 ```
 
 Forgejo's allow lists for migrations and webhooks follow the grants'
@@ -434,20 +445,27 @@ RBD image with exclusive locking. Give all candidates the same service
 name, account numbers, IDs, image, application settings and secrets.
 
 ```nix
-# In the role, alongside the settings above
-users.groups.forge.gid = 15102;
-users.users.forge = {isSystemUser = true; uid = 15102; group = "forge";};
-system.services.forge = {config, ...}: {
-  imports = [db.idr.postgresql.clients.forge.module];
-  idr.postgresql-client.forge.replicas.enable = true;
-  idr.forgejo = {
-    postgresqlClient = "forge";
-    ha = {user = "forge"; client = "git"; image = "rbd/forge";};
-  };
-  services.storage = {
-    imports = [ceph.idr.ceph.clients.git.module];
-    idr.mesh.id = storageId;
-  };
+# nix/role/forge/flake-module.nix
+idr.meta.roles.forge.storageId = "f1f1f1f1f1f1";
+
+# nix/role/forge/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+users.groups."forge-${meta.id}".gid = 15102;
+users.users."forge-${meta.id}" = {isSystemUser = true; uid = 15102; group = "forge-${meta.id}";};
+
+# In the forge service, alongside the settings above
+imports = [
+  top.self.nixosConfigurations.db1.config.system.services."db-${top.self.idr.meta.roles.database.id}".idr.postgresql.clients.forge.module
+];
+idr.postgresql-client.forge.replicas.enable = true;
+idr.forgejo = {
+  postgresqlClient = "forge";
+  ha = {user = "forge-${meta.id}"; client = "git"; image = "rbd/forge";};
+};
+services.storage = {
+  imports = [
+    top.self.nixosConfigurations.storage-1.config.system.services."ceph-${top.self.idr.meta.roles.storage.id}".idr.ceph.clients.git.module
+  ];
+  idr.mesh.id = meta.storageId;
 };
 ```
 
@@ -461,8 +479,8 @@ to drain a candidate before retirement. Keep the image and database.
 For a single instance, an imported PostgreSQL client also works without
 HA. Otherwise use SQLite or set the native database section.
 
-Back up the whole state directory (`/var/lib/private/forgejo-forge` for
-the local example or `/srv/forgejo-forge/data` on RBD) together with the
+Back up the whole state directory (`/var/lib/private/forgejo-forge-<role-id>` for
+the local example or `/srv/forgejo-forge-<role-id>/data` on RBD) together with the
 database and any external object stores. Stop writes across the snapshot,
 including takeover on other candidates. Restore them together before
 starting a replacement. Preserve the generated signing and encryption
@@ -480,11 +498,11 @@ repository declarations work locally. Envoy gateway grants and automatic
 takeover require the mesh.
 
 ```nix
-# In the role on a machine with /persist
-idr.network.namespaces.forge = {};
-system.services.forge = {
+# In the forge role on a machine with /persist, in place of the forge service above
+idr.network.namespaces."forge-${meta.id}" = {};
+system.services."forge-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.forgejo];
-  idr.network.join = "forge";
-  idr.dataDirs.default = {path = "/persist/forge"; requiredMount = "/persist";};
+  idr.network.join = "forge-${meta.id}";
+  idr.dataDirs.default = {path = "/persist/forge-${meta.id}"; requiredMount = "/persist";};
 };
 ```

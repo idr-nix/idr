@@ -160,6 +160,14 @@ top @ {lib, ...}: let
       merge = loc: defs: let
         values = map (def: def.value) defs;
         carried = lib.all (value: !(idr-lib.isSecret value) || value ? source) values;
+        # The merged secret can be the only one of them that the machine
+        # provides, as when several options take one source written in place
+        # and a module gives them all to one option. So it keeps the recipe
+        # of a secret that generates its own value, which the source for
+        # another machine leaves out.
+        sourceOf = secret:
+          idr-lib.secretSourceOf secret
+          // lib.optionalAttrs ((secret.generation.part or null) == "private" && !secret.generation.next) {inherit (secret) generation;};
       in
         if lib.length values == 1 && idr-lib.isSecret (lib.head values)
         then lib.head values
@@ -168,7 +176,7 @@ top @ {lib, ...}: let
         else
           generator.secret (identityOf loc) (source.merge loc (map (def:
             def
-            // lib.optionalAttrs (idr-lib.isSecret def.value) {value = idr-lib.secretSourceOf def.value;})
+            // lib.optionalAttrs (idr-lib.isSecret def.value) {value = sourceOf def.value;})
           defs));
       inherit (source) getSubOptions;
     };
@@ -1457,31 +1465,6 @@ in
       else host;
 
     /**
-    Build the mesh gateways and worker routes for the Kubernetes API.
-    */
-    kubernetesApiNetwork = import ../kubernetes-api-network/network.nix {inherit idr-lib lib;};
-
-    /**
-    Generate the Kubernetes DNS, metrics and Cilium operator bundles.
-    */
-    kubernetesAddons = import ../kubernetes-addons idr-lib;
-
-    /**
-    Build the resources and worker configuration for a Ceph CSI driver.
-    */
-    kubernetesCephCSI = import ../kubernetes-ceph-csi {inherit lib idr-lib;};
-
-    /**
-    Build the KubeVirt infrastructure and its worker configuration.
-    */
-    kubevirt = import ../kubevirt;
-
-    /**
-    Declare the Kubernetes Pods that join the mesh, for workers, gateways and the cluster.
-    */
-    kubernetesPodMesh = import ../kubernetes-pod-mesh {inherit lib idr-lib;};
-
-    /**
     Evaluate the same cluster declaration as a Kubernetes state publisher.
     Use `manifests` for public objects and `command` for a complete apply.
 
@@ -1799,6 +1782,71 @@ in
     : Input text
     */
     shortHash = size: text: builtins.substring 0 size (builtins.hashString "sha512" text);
+
+    /**
+    A name of at most `limit` characters, as a user's may have, for what
+    belongs to the unit `name`: `preferred` where it fits and matches `valid`.
+    Otherwise `prefix`, the start of the unit's name with characters other
+    than letters, digits, `_` and `-` written as `_`, and a hash of the whole.
+
+    # Example
+
+    ```nix
+    boundedName {prefix = "postgresql-"; name = "shop-db";}
+    => "postgresql-shop-db"
+    boundedName {prefix = "postgresql-"; name = "orders-db-0a1b2c3d4e5f";}
+    => "postgresql-orders-db-0-0fc06edf"
+    ```
+
+    # Type
+
+    ```
+    boundedName :: { prefix :: String, name :: String, preferred :: String, limit :: Int, valid :: String } -> String
+    ```
+
+    # Arguments
+
+    prefix
+    : What every such name of the module begins with.
+
+    name
+    : The unit's name.
+
+    preferred
+    : The name where it fits, `prefix + name` by default.
+
+    limit
+    : The most characters the name may have, 31 by default.
+
+    valid
+    : The regular expression that `preferred` must match: letters, digits, `_`
+      and `-` by default.
+    */
+    boundedName = {
+      prefix,
+      name,
+      preferred ? prefix + name,
+      limit ? 31,
+      valid ? "[A-Za-z0-9_-]+",
+    }: let
+      # What the prefix, the separator and the hash leave of the limit.
+      room = limit - lib.stringLength prefix - 9;
+      start = builtins.substring 0 room name;
+      written = lib.concatMapStrings (character:
+        if builtins.match "[A-Za-z0-9_-]" character != null
+        then character
+        else "_") (lib.stringToCharacters start);
+      # Without the separators that the cut leaves at its end.
+      trimmed = builtins.match "(.*[A-Za-z0-9])[_-]*" written;
+      head =
+        if trimmed == null
+        then written
+        else lib.head trimmed;
+    in
+      assert lib.assertMsg (room > 0) "boundedName: the prefix ${prefix} leaves no room for the start of a name within ${toString limit} characters.";
+        if lib.stringLength preferred <= limit && builtins.match valid preferred != null
+        then preferred
+        else "${prefix}${head}-${idr-lib.shortHash 8 name}";
 
     /**
     The name of a modular service's unit, as nixpkgs names it: the names of

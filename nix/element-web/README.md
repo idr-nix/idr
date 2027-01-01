@@ -11,23 +11,28 @@ to that homeserver.
 ### Serve the client
 
 This role publishes the client through an existing [Envoy ingress](../envoy/README.md#gateways).
-Use the mesh IDs of the client and ingress services for `chatId` and
-`edgeId`. The gateway needs an HTTPS listener and a certificate for
-`chat.example.org`.
+It declares the client's mesh ID in its [metadata](../../docs/mk-role.md#role-metadata).
+The gateway needs an HTTPS listener and a certificate for `chat.example.org`.
 
 ```nix
-# In the web client role
-system.services.chat = {config, ...}: let
+# nix/role/chat/flake-module.nix
+idr.meta.roles.chat.chatId = "c0c0c0c0c0c0";
+```
+
+```nix
+# nix/role/chat/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+system.services."chat-${meta.id}" = {config, ...}: let
   host = "chat.example.org";
   port = 8080;
-  cluster = "element-${chatId}";
+  ingress = top.self.idr.meta.roles.ingress;
+  cluster = "element-${meta.chatId}";
 in {
   imports = [
     top.inputs.idr.modules.service.element-web
     top.inputs.idr.modules.service.envoy-gateways
   ];
-  idr.mesh.id = chatId;
-  idr.mesh.peers.${edgeId}.inbound.http = {proto = "tcp"; inherit port;};
+  idr.mesh.id = meta.chatId;
+  idr.mesh.peers.${ingress.ingressId}.inbound.http = {proto = "tcp"; inherit port;};
   idr.mesh.healthChecks.ready.http = {inherit port; host = "::1"; path = "/version";};
   idr.element-web.settings = {
     default_server_name = "example.org";
@@ -42,10 +47,10 @@ in {
     gzip_types = "application/javascript application/json application/wasm text/css image/svg+xml";
   };
   idr.envoy.gateways.edge = {
-    id = edgeId;
+    id = ingress.ingressId;
     psk = {sopsFile = ./edge-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
     ingress.envoy = {
-      meshClusters.${cluster} = {peer = chatId; inherit port;};
+      meshClusters.${cluster} = {peer = meta.chatId; inherit port;};
       resources.routes = [{
         name = config.idr.envoy.gateways.edge.ingress.routes;
         virtual_hosts = [{
@@ -60,7 +65,7 @@ in {
 ```
 
 On the gateway, import `chat.idr.envoy.gateways.edge.module`, taking `chat`
-from `top.self.nixosConfigurations.chat-1.config.system.services.chat`.
+from `top.self.nixosConfigurations.chat-1.config.system.services."chat-${top.self.idr.meta.roles.chat.id}"`.
 For a local installation, the Element Web import, `idr.element-web.settings`
 and an explicit Nginx listener are enough.
 
@@ -76,7 +81,8 @@ To specify the homeserver directly, replace `default_server_name` with the
 following setting. The URL must work from the user's browser.
 
 ```nix
-system.services.chat.idr.element-web.settings.default_server_config."m.homeserver".base_url =
+# In the chat service
+idr.element-web.settings.default_server_config."m.homeserver".base_url =
   "https://matrix.example.org";
 ```
 
@@ -89,7 +95,8 @@ The browser needs to reach LiveKit and the advertised media or TURN
 endpoints.
 
 ```nix
-system.services.chat.idr.element-web = {
+# In the chat service
+idr.element-web = {
   settings.element_call.use_exclusively = true;
   callSettings.matrix_rtc_mode = "matrix_2_0";
 };

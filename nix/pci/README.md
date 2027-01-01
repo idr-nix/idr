@@ -5,8 +5,9 @@ the machine and claim it by name in a modular service, or put the same
 settings directly in the claim.
 
 ```nix
-{inputs, ...}: {
-  imports = with inputs.idr.modules.nixos; [pci systemd];
+# nix/machine/<name>/configuration.nix
+top: {...}: {
+  imports = with top.inputs.idr.modules.nixos; [pci systemd];
 
   idr.pci.devices.gpu = {
     address = "0000:41:00.0";
@@ -15,13 +16,16 @@ settings directly in the claim.
     driver = "vfio-pci";
     bindOnlyDevices = ["0000:41:00.1"];
   };
-
-  system.services.viewer = {
-    idr.preset.enable = true;
-    process.argv = ["/path/to/viewer"];
-    idr.pci.devices.gpu = {};
-  };
 }
+```
+
+```nix
+# nix/role/viewer/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+system.services."viewer-${meta.id}" = {
+  idr.preset.enable = true;
+  process.argv = ["/path/to/viewer"];
+  idr.pci.devices.gpu = {};
+};
 ```
 
 Enable the IOMMU in the firmware for VFIO. Deploy the boot configuration
@@ -42,20 +46,19 @@ consumer and leaves driver selection to the host. List the device nodes
 the program uses. Prefer stable udev symlinks when numbering can change.
 
 ```nix
-{
-  system.services.encoder = {
-    process.argv = ["/path/to/encoder"];
-    systemd.service.serviceConfig.ExecReload = "/path/to/encoderctl reload";
-    idr.pci.devices.render = {
-      address = "0000:43:00.0";
-      deviceNodes."/dev/dri/by-path/pci-0000:43:00.0-render" = "rw";
-      managePermissions = true;
-      required = false;
-      onChange = "reload";
-      onLoss = "continue";
-    };
+# nix/role/encoder/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+system.services."encoder-${meta.id}" = {
+  process.argv = ["/path/to/encoder"];
+  systemd.service.serviceConfig.ExecReload = "/path/to/encoderctl reload";
+  idr.pci.devices."render-${meta.id}" = {
+    address = "0000:43:00.0";
+    deviceNodes."/dev/dri/by-path/pci-0000:43:00.0-render" = "rw";
+    managePermissions = true;
+    required = false;
+    onChange = "reload";
+    onLoss = "continue";
   };
-}
+};
 ```
 
 Use `"r"`, `"w"` or `"rw"`. By default the service needs the ordinary
@@ -71,21 +74,20 @@ the [slice name](../systemd/README.md#service-slices) and the device
 policy applies to its entire subtree.
 
 ```nix
-{
-  system.services.worker = {
-    process.argv = ["/path/to/worker"];
-    systemd.services.dispatch.serviceConfig.ExecStart = "/path/to/dispatch";
-    idr.slice = {
-      enable = true;
-      settings.DevicePolicy = "closed";
-    };
-    idr.pci = {
-      scope = "slice";
-      units = ["dispatch"];
-      devices.gpu = {};
-    };
+# nix/role/worker/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+system.services."worker-${meta.id}" = {
+  process.argv = ["/path/to/worker"];
+  systemd.services.dispatch.serviceConfig.ExecStart = "/path/to/dispatch";
+  idr.slice = {
+    enable = true;
+    settings.DevicePolicy = "closed";
   };
-}
+  idr.pci = {
+    scope = "slice";
+    units = ["dispatch"];
+    devices.gpu = {};
+  };
+};
 ```
 
 For a container runtime that creates its own device nodes, also set

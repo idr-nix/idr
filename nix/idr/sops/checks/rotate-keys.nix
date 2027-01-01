@@ -97,10 +97,10 @@ top: {lib, ...}: {
             operator("nix flake update team")
             operator("direnv allow")
             operator("direnv exec . idr-mk-role some-role </dev/null")
-            role = "some-role-" + json.loads(operator("cat nix/role/some-role/meta.json"))["id"]
             operator(
-                "sed -i '/networking.hostName =/a\\      idr.roles.\"" + role
-                + "\".enable = true;\\n      idr.connectivity.lan.advertise = true;' nix/machine/test-machine/configuration.nix"
+                "sed -i '/networking.hostName =/a\\      "
+                "idr.roles.''${top.self.idr.meta.roles.some-role.name}.enable = true;"
+                "\\n      idr.connectivity.lan.advertise = true;' nix/machine/test-machine/configuration.nix"
             )
             operator("test ! -e .data/machine-host-key/test-machine")
 

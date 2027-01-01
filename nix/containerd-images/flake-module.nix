@@ -1,4 +1,6 @@
 top: {lib, ...}: {
+  imports = top.idr-lib.importModules ./checks top;
+
   flake.containerdImages.buildImage = import ./build-image.nix;
   flake.containerdImages.withRepoDigest = archive: archive // {idrWithRepoDigest = true;};
   perSystem = {

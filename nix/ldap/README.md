@@ -7,24 +7,31 @@ password. All other changes come from the team input or role by deployment.
 
 ### A directory
 
+The role declares the mesh ID of the directory in its
+[metadata](../../docs/mk-role.md#role-metadata).
+
+```nix
+# nix/role/directory/flake-module.nix
+idr.meta.roles.directory.directoryId = "bbbbbbbbbbbb";
+```
+
 ```nix
 # nix/role/directory/nixos-module.nix
 top: {config, lib, ...}: let
-  inherit (lib.importJSON ./meta.json) id;
-  roleName = "directory-${id}";
-  cfg = config.idr.roles.${roleName};
+  meta = top.self.idr.meta.roles.directory;
+  cfg = config.idr.roles.${meta.name};
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the team directory";
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the team directory";
 
   config = lib.mkIf cfg.enable {
-    system.services.directory = {
+    system.services."directory-${meta.id}" = {
       imports = [top.inputs.idr.modules.service.ldap];
-      idr.mesh.id = id;
+      idr.mesh.id = meta.directoryId;
       idr.ldap = {
         domain = "example.com";
         clients.authelia = {
-          meshId = "aaaaaaaaaaaa";
+          meshId = top.self.idr.meta.roles.auth.authId;
           psk = {sopsFile = ./auth.enc.json; key = "psk"; generate.wireguard.psk = true;};
           passwords = [{sopsFile = ./auth.enc.json; key = "bind"; generate.password = {};}];
         };
@@ -53,8 +60,8 @@ LDAP `uid`. Override fields or add users in the role. Use `lib.mkForce` on
 `users` to replace the complete set.
 
 ```nix
-# In the directory role's configuration
-system.services.directory.idr.ldap.users = {
+# In the directory service
+idr.ldap.users = {
   John = {
     mail = "john@example.com";
     initialPasswordHash = "{ARGON2}$argon2id$v=19$m=65536,t=2,p=1$wvYVBW6Svr7GwpwF1mz7Ig$figcLNMi1umqcHhUw9nbmKEYhH7JyXfID2vWGWLINhg";
@@ -183,22 +190,24 @@ from the directory's. Configure all candidates with the same IDs, image
 and service UID, then extend the role above.
 
 ```nix
+# nix/role/directory/flake-module.nix
+idr.meta.roles.directory.storageId = "cccccccccccc";
+```
+
+```nix
 # In the directory role's config = lib.mkIf cfg.enable { ... }
-users.groups.directory.gid = 15100;
-users.users.directory = {
+users.groups."directory-${meta.id}".gid = 15100;
+users.users."directory-${meta.id}" = {
   isSystemUser = true;
-  group = "directory";
+  group = "directory-${meta.id}";
   uid = 15100;
 };
-system.services.directory = {
-  imports = [top.inputs.idr.modules.service.ldap];
-  idr.mesh.id = id;
-  # ... domain, users and applications
-  idr.ldap.passwordVolume = {user = "directory"; client = "directory"; image = "rbd/directory";};
-  services.storage = {
-    imports = [top.self.nixosConfigurations.storage-a.config.system.services.ceph.idr.ceph.clients.directory.module];
-    idr.mesh.id = storageId;
-  };
+
+# In the directory service
+idr.ldap.passwordVolume = {user = "directory-${meta.id}"; client = "directory"; image = "rbd/directory";};
+services.storage = {
+  imports = [top.self.nixosConfigurations.storage-a.config.system.services."ceph-${top.self.idr.meta.roles.storage.id}".idr.ceph.clients.directory.module];
+  idr.mesh.id = meta.storageId;
 };
 ```
 
@@ -217,8 +226,8 @@ passwords.
 
 To add or replace a candidate, enable the role with the same storage
 and verify registration with `idr-mesh status`. To retire the active
-candidate, stop `idr-mesh-netns@directory.service`, check that another
-machine serves the directory, then disable the role on the old one.
+candidate, stop `idr-mesh-netns@directory-<role-id>.service`, check that
+another machine serves the directory, then disable the role on the old one.
 
 ### A local directory
 
@@ -228,20 +237,21 @@ and preshared key. To keep a service ID, set `idr.mesh.enable = false;`.
 This example adds a reader to an existing application.
 
 ```nix
-# In the role, config is the machine configuration.
-idr.network.namespaces.login = {};
+# In the auth role, config is the machine configuration.
+idr.network.namespaces."login-${meta.id}" = {};
 system.services = {
-  directory = {
+  "directory-${meta.id}" = {
     imports = [top.inputs.idr.modules.service.ldap];
-    idr.network.join = "login";
+    idr.network.join = "login-${meta.id}";
     idr.ldap = {
       domain = "example.com";
       clients.auth.passwords = [{sopsFile = ./auth.enc.json; key = "bind";}];
     };
   };
-  auth = {
-    imports = [config.system.services.directory.idr.ldap.clients.auth.module];
-    idr.network.join = "login";
+  "auth-${meta.id}" = {
+    imports = [config.system.services."directory-${meta.id}".idr.ldap.clients.auth.module];
+    idr.network.join = "login-${meta.id}";
+    # ... the application's process and settings
   };
 };
 ```
@@ -251,6 +261,6 @@ system user and mount a dedicated local volume that only this instance
 uses. Without the mesh there is no failover.
 
 ```nix
-# In the role's configuration
-system.services.directory.idr.ldap.passwordVolume = {user = "directory"; mount = "/srv/directory";};
+# In the directory service
+idr.ldap.passwordVolume = {user = "directory-${meta.id}"; mount = "/srv/directory-${meta.id}";};
 ```

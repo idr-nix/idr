@@ -6,36 +6,49 @@ an unreachable proxy fails the connection. Have the application retry.
 
 This role gives a worker an [Envoy forward proxy](../envoy/README.md#forward-proxy-for-runtime-destinations)
 for a binary protocol on port 443. The worker accepts `ALL_PROXY` and uses
-`socks5h` to pass hostnames through to the proxy.
+`socks5h` to pass hostnames through to the proxy. The role declares the
+worker's mesh ID in its [metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-top: {config, ...}: let
-  worker = config.system.services.worker;
-  adapter = config.system.services.worker-socks.idr.gost;
+# nix/role/worker/flake-module.nix
+idr.meta.roles.worker.workerId = "bbbbbbbbbbbb";
+```
+
+```nix
+# nix/role/worker/nixos-module.nix
+top: {config, lib, ...}: let
+  meta = top.self.idr.meta.roles.worker;
+  cfg = config.idr.roles.${meta.name};
+  worker = config.system.services."worker-${meta.id}";
+  adapter = config.system.services."worker-socks-${meta.id}".idr.gost;
 in {
-  system.services = {
-    worker = {
-      imports = [
-        top.self.modules.service.worker
-        top.inputs.idr.modules.service.envoy-gateways
-      ];
-      idr.mesh.id = "bbbbbbbbbbbb";
-      idr.envoy.gateways.outbound = {
-        id = "cccccccccccc";
-        psk = {sopsFile = ./egress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-        egress.listeners = [];
-        egress.forwardProxy = {
-          hostnames = ["stream.example.com"];
-          tls = false;
+  # ... generated role declarations
+
+  config = lib.mkIf cfg.enable {
+    system.services = {
+      "worker-${meta.id}" = {
+        imports = [
+          top.self.modules.service.worker
+          top.inputs.idr.modules.service.envoy-gateways
+        ];
+        idr.mesh.id = meta.workerId;
+        idr.envoy.gateways.outbound = {
+          id = top.self.idr.meta.roles.egress.egressId;
+          psk = {sopsFile = ./egress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+          egress.listeners = [];
+          egress.forwardProxy = {
+            hostnames = ["stream.example.com"];
+            tls = false;
+          };
         };
+        systemd.service.after = ["worker-socks-${meta.id}.service"];
+        systemd.service.environment.ALL_PROXY = "socks5h://127.0.0.1:${toString adapter.port}";
       };
-      systemd.service.after = ["worker-socks.service"];
-      systemd.service.environment.ALL_PROXY = "socks5h://127.0.0.1:${toString adapter.port}";
-    };
-    worker-socks = {
-      imports = [top.inputs.idr.modules.service.gost];
-      idr.network.join = "worker";
-      idr.gost.upstream = worker.idr.envoy.gateways.outbound.egress.forwardProxy.url;
+      "worker-socks-${meta.id}" = {
+        imports = [top.inputs.idr.modules.service.gost];
+        idr.network.join = "worker-${meta.id}";
+        idr.gost.upstream = worker.idr.envoy.gateways.outbound.egress.forwardProxy.url;
+      };
     };
   };
 }
@@ -56,15 +69,14 @@ For a proxy that requires Basic authentication, supply a
 [runtime secret](../secrets/README.md#secrets-in-module-options).
 
 ```nix
-{
-  system.services.worker-socks.idr.gost = {
-    upstream = "http://proxy.example.com:3128";
-    connector.auth = {
-      username = "worker";
-      password = {sopsFile = ./proxy.enc.json; key = "password";};
-    };
+# In the worker-socks service, in place of its upstream
+idr.gost = {
+  upstream = "http://proxy.example.com:3128";
+  connector.auth = {
+    username = "worker";
+    password = {sopsFile = ./proxy.enc.json; key = "password";};
   };
-}
+};
 ```
 
 A changed credential restarts GOST and closes its tunnels. Have the proxy

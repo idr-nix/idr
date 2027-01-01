@@ -14,6 +14,7 @@ in {
       description = ''
         List of directories relative to the project root.
         Used to generate .sops.yaml for roles from the specified directories.
+        A subdirectory is a role when `idr.meta.roles` has its name.
       '';
       type = lib.types.listOf lib.types.str;
       default = [];
@@ -140,8 +141,6 @@ in {
   });
 
   config = {
-    flake.modules.devshell.idr = lib.modules.importApply ./devshell.nix top;
-
     # The project's SOPS policy as written to .sops.yaml, or null without
     # creation rules. Machines and idr-rotate-keys read it without building a file.
     flake.idr.sops =
@@ -234,21 +233,18 @@ in {
             roleDir: let
               roleName = builtins.baseNameOf roleDir;
               prefix = lib.escape ["/" "-"] (lib.escapeRegex roleDir);
-              metaFile = "${self}/${roleDir}/meta.json";
-              hasConfig = builtins.pathExists metaFile;
-              meta = lib.optionalAttrs hasConfig (lib.importJSON metaFile);
-              roleId = meta.id;
+              meta = config.idr.meta.roles.${roleName} or null;
               recipients = lib.flatten (lib.mapAttrsToList
                 (
                   member_name: member:
                     lib.optional
-                    (member ? groups && builtins.elem "role-${roleName}-${roleId}" member.groups && member ? agePublicKey)
+                    (member ? groups && builtins.elem "role-${meta.name}" member.groups && member ? agePublicKey)
                     member.agePublicKey
                 )
                 top.self.lib.team);
-              relatedMachines = builtins.filter (machine: builtins.elem "${roleName}-${roleId}" machine.roles) machines;
+              relatedMachines = builtins.filter (machine: builtins.elem meta.name machine.roles) machines;
             in
-              lib.optional hasConfig {
+              lib.optional (meta != null) {
                 recipients =
                   lib.unique
                   (recipients ++ (lib.flatten (builtins.map (machine: machine.recipients) relatedMachines)));

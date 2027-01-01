@@ -11,140 +11,193 @@ Kubernetes ServiceAccount.
 
 ### Declare a service
 
-Keep one declaration per cluster in a file that all roles import. This one
-connects Pods to a SIP gateway and gives them a TURN password.
+A controller approves the cluster's bindings. Its service, here in the
+administration role, also declares the templates and bindings. This declaration
+connects Pods to a SIP gateway and gives them a TURN password. The roles
+declare the mesh IDs in their [metadata](../../docs/mk-role.md#role-metadata).
+The roles of the workers and the gateway declare the secrets that their
+machines read, as
+[secrets of the project](../secrets/README.md#generate-a-sops-value).
 
 ```nix
-# nix/kubernetes/mesh.nix
-top: {
-  ipv6Prefix = "fd5a:1c3e:9b27"; # As in the workers' idr.mesh.etcd
-  # Kubernetes usernames of these components
-  installer = "blue:bootstrap";
-  controllerUser = "blue:pod-mesh";
-  maintenance = ["blue:drain"];
+# nix/role/workers/flake-module.nix
+top: {config, lib, ...}: let
+  meta = top.self.idr.meta.roles.workers;
+in {
+  # ... generated metadata and module
+  idr.meta.roles.workers.voiceId = "111111111111";
+  idr.secrets = {
+    "carrier-psk-${meta.id}" = {sopsFile = ./carrier-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+    "turn-${meta.id}" = {sopsFile = ./turn.enc.json; key = "current";};
+  };
+}
+```
 
-  templates.voice = {
-    declaration = {
-      imports = [top.inputs.idr.modules.service.sip];
-      idr.mesh.id = "111111111111";
-      idr.sip = {
-        transport = "tcp";
-        mediaPorts = {from = 10000; to = 10100;};
-        gateways.carrier = {
-          id = "999999999999";
-          psk = {sopsFile = ./carrier-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-          trunks.office = {
-            host = "sip.carrier.example";
-            numbers = ["+4930123456"];
-            authentication = {
-              username = "office";
-              password = {sopsFile = ./trunk.enc.json; key = "password";};
+```nix
+# nix/role/carrier/flake-module.nix
+top: {config, lib, ...}: let
+  meta = top.self.idr.meta.roles.carrier;
+in {
+  # ... generated metadata and module
+  idr.meta.roles.carrier.carrierId = "999999999999";
+  idr.secrets."trunk-${meta.id}" = {sopsFile = ./trunk.enc.json; key = "password";};
+}
+```
+
+```nix
+# nix/role/administration/flake-module.nix
+idr.meta.roles.administration.podMeshId = "333333333333";
+```
+
+```nix
+# In the administration role
+top: {config, lib, ...}: let
+  roles = top.self.idr.meta.roles;
+  meta = roles.administration;
+  cfg = config.idr.roles.${meta.name};
+  s = top.config.idr.secrets;
+  root = s."kube-${roles.kube-ca.id}".certificate.caBundle;
+in {
+  # ... generated role declarations
+  imports = [top.inputs.idr.modules.nixos.certificates];
+
+  config = lib.mkIf cfg.enable {
+    system.services."pod-mesh-${meta.id}" = {config, ...}: {
+      imports = with top.inputs.idr.modules.service; [kubernetes-pod-mesh certificates];
+      idr.certificates.cluster = {
+        id = roles.control.caId;
+        psk = {sopsFile = ./ca-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+        rootCertificate = root;
+        issue.pod-mesh.client.commonName = config.idr.kubernetes-pod-mesh.declaration.controllerUser;
+      };
+      idr.mesh = {
+        id = meta.podMeshId;
+        peers.${roles.control.apiId}.psk = {sopsFile = ./api-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+      };
+      idr.kubernetes-pod-mesh.api = {
+        server = "https://${roles.control.apiId}.mesh:6443";
+        caFile = root;
+        client = config.idr.certificates.cluster.issue.pod-mesh;
+      };
+
+      idr.kubernetes-pod-mesh.declaration = {
+        # Kubernetes usernames of these components
+        installer = "blue:bootstrap";
+        controllerUser = "blue:pod-mesh";
+        maintenance = ["blue:drain"];
+
+        templates.voice = {
+          declaration = {
+            imports = [top.inputs.idr.modules.service.sip];
+            idr.mesh.id = roles.workers.voiceId;
+            idr.sip = {
+              transport = "tcp";
+              mediaPorts = {from = 10000; to = 10100;};
+              gateways.carrier = {
+                id = roles.carrier.carrierId;
+                psk = s."carrier-psk-${roles.workers.id}";
+                trunks.office = {
+                  host = "sip.carrier.example";
+                  numbers = ["+4930123456"];
+                  authentication = {
+                    username = "office";
+                    password = s."trunk-${roles.carrier.id}";
+                  };
+                };
+              };
             };
           };
+          credentials.turn = {
+            source = s."turn-${roles.workers.id}";
+            onChange = "reload";
+            reload.check = ["/bin/voice" "check-turn" "/run/turn/turn"];
+          };
+        };
+
+        bindings.voice = {
+          template = "voice";
+          namespace = "calls";
+          serviceAccount = "voice";
+          containers = ["voice"];
+          credentials.turn = {
+            containers = ["voice"];
+            mountPath = "/run/turn";
+          };
+          writers.users = ["blue:publisher"];
         };
       };
     };
-    credentials.turn = {
-      source = {sopsFile = ./turn.enc.json; key = "current";};
-      onChange = "reload";
-      reload.check = ["/bin/voice" "check-turn" "/run/turn/turn"];
-    };
-  };
-
-  bindings.voice = {
-    template = "voice";
-    namespace = "calls";
-    serviceAccount = "voice";
-    containers = ["voice"];
-    credentials.turn = {
-      containers = ["voice"];
-      mountPath = "/run/turn";
-    };
-    writers.users = ["blue:publisher"];
   };
 }
 ```
 
-`declaration` takes the options of an ordinary mesh service. Without a
-gateway module, import `top.inputs.idr.modules.service.mesh` and set the
-peers and their `inbound` ports.
+A template's `declaration` takes the options of an ordinary mesh service.
+Without a gateway module, import `top.inputs.idr.modules.service.mesh` and set
+the peers and their `inbound` ports.
 
-Workers read the PSK and the TURN password. The gateway reads the PSK and the
-trunk password. Keep them in separate files as shown, since a reader can
+The workers role holds what the workers read, the PSK and the TURN password.
+The gateway reads the PSK too, so keep it in a file of its own: a reader can
 decrypt the whole [SOPS file](../secrets/README.md#secrets-in-module-options).
+The carrier role holds the trunk password, which only the gateway reads. The
+controller's machines read none of these files.
 
-### Connect the cluster
-
-Here existing roles define the [workers](worker/README.md) as `pool`,
-[bootstrap](../kubernetes-bootstrap/README.md) as `initialize` and the
-[drain controller](../kubernetes-drain/README.md) as `maintenance`. Put each
-part in the role that runs the service.
-
-```nix
-top: {pkgs, ...}: let
-  declaration = import ../../kubernetes/mesh.nix top;
-  mesh = top.idr-lib.kubernetesPodMesh pkgs declaration;
-in {
-  system.services = {
-    pool.imports = [mesh.workerModule];
-
-    # The SIP gateway
-    carrier = {
-      imports = [mesh.templates.voice.service.idr.sip.gateways.carrier.module];
-      idr.mesh.id = "999999999999";
-    };
-
-    initialize.idr.kubernetes-bootstrap = {
-      inherit (mesh) infrastructure inventories;
-      isolation = {inherit (mesh) requesters;};
-    };
-
-    maintenance.idr.kubernetes-drain-controller = {
-      inherit (mesh) capabilities ephemeralDrivers;
-    };
-
-    # The binding controller
-    pod-mesh = {config, ...}: {
-      imports = [
-        top.inputs.idr.modules.service.kubernetes-pod-mesh
-        top.inputs.idr.modules.service.certificates
-        mesh.controller
-      ];
-      idr.certificates.cluster = {
-        id = "777777777777";
-        psk = {sopsFile = ./ca-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-        rootCertificate = top.config.idr.secrets."kube-<id>".certificate.caBundle;
-        issue.pod-mesh.client.commonName = mesh.controllerUser;
-      };
-      idr.mesh = {
-        id = "333333333333";
-        peers."aaaaaaaaaaaa".psk = {sopsFile = ./api-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-      };
-      idr.kubernetes-pod-mesh.api = {
-        server = "https://aaaaaaaaaaaa.mesh:6443";
-        caFile = top.config.idr.secrets."kube-<id>".certificate.caBundle;
-        client = config.idr.certificates.cluster.issue.pod-mesh;
-      };
-    };
-  };
-}
-```
-
-Combine these lists with those of your other components. The machine imports
-`modules.nixos.certificates`, and
-[step-ca](../kubernetes-pki/README.md#certificates-of-services) the module of the
-service `pod-mesh`, whose certificate names `controllerUser`. Grant its mesh ID the
-API port on the API servers. If
+[step-ca](../kubernetes-pki/README.md#certificates-of-services) imports the
+module of the service `pod-mesh`, whose certificate names `controllerUser`.
+Grant its mesh ID the API port on the API servers. If
 [Kubernetes state](../kubernetes-state/README.md) manages the application's
 namespace, add `controllerUser` to that namespace's `writers`.
 
+### Connect the cluster
+
+The other services take their parts from the controller. Here the
+administration role also defines [bootstrap](../kubernetes-bootstrap/README.md)
+as `initialize` and the [drain controller](../kubernetes-drain/README.md) as
+`maintenance`.
+
+```nix
+# In the `let` of the administration role
+mesh = config.system.services."pod-mesh-${meta.id}".idr.kubernetes-pod-mesh.declaration;
+
+# In its initialize service, combined with its other settings
+idr.kubernetes-bootstrap = {
+  inherit (mesh) infrastructure inventories;
+  isolation = {inherit (mesh) requesters;};
+};
+
+# In its maintenance service, combined with its other settings
+idr.kubernetes-drain-controller = {
+  inherit (mesh) capabilities ephemeralDrivers;
+};
+```
+
+Combine these lists with those of your other components.
+
+The workers role defines the [workers](worker/README.md) as `pool`. It and the
+carrier role read the declaration from the machine `control`, which runs the
+administration role.
+
+```nix
+# In the `let` of the workers and carrier roles.
+# Here roles is top.self.idr.meta.roles.
+mesh = top.self.nixosConfigurations.control.config.system.services."pod-mesh-${roles.administration.id}".idr.kubernetes-pod-mesh.declaration;
+
+# In the pool service, added to its imports
+imports = [mesh.workerModule];
+
+# In the carrier role, the SIP gateway
+system.services."carrier-${meta.id}" = {
+  imports = [mesh.templates.voice.service.idr.sip.gateways.carrier.module];
+  idr.mesh.id = meta.carrierId;
+};
+```
+
 The controller can run on several machines, one of which is active at a time.
 Approved bindings keep working while it is down. After a change to the
-declaration or its secrets, deploy all these machines together, in any order.
-Protect the controller's certificate like a cluster-wide maintenance
-credential. It can read Pods and request their eviction in every namespace,
-including Pods without a binding. It cannot read Secrets or cancel another
-controller's replacement requests.
+declaration or its secrets, deploy the machines of the controller, the workers
+and the gateways together, in any order. Protect the controller's certificate
+like a cluster-wide maintenance credential. It can read Pods and request their
+eviction in every namespace, including Pods without a binding. It cannot read
+Secrets or cancel another controller's replacement requests.
 
 ### Deploy the application
 
@@ -178,7 +231,7 @@ The mesh uses IPv6, so the application has to listen on IPv6. The container
 reads the Pod's mesh address from `/run/idr-mesh/address` and the password
 from `/run/turn/turn`. `sip.carrier.example` [resolves](worker/README.md#names)
 to the gateway. Peers find a replica by its Pod name, such as
-`voice-0.111111111111.mesh` in a StatefulSet.
+`voice-0.<id>.mesh` in a StatefulSet, with the mesh ID of the template.
 
 Containers start once the Pod is registered on the mesh. Gateways send it new
 work while its containers are ready. Set `required = false` in the template if
@@ -277,37 +330,14 @@ For a file already on the worker, set `source.path` and a public
 #### Rotate a shared secret in one deployment
 
 With a server that accepts the next value of a generated secret in advance,
-as [coturn](../coturn/README.md#rotate-a-rest-secret) does, declare the
-secret with its generator in the server's role. The Pods read the same field.
+as [coturn](../coturn/README.md#rotate-a-rest-secret) does, the server's role
+declares the secret with its generator, and the Pods read it from the
+server's configuration.
 
 ```nix
-# In the role of the TURN gateway
-{
-  system.services.turn = {config, ...}: let
-    realm = "turn.example.com";
-  in {
-    idr.secrets.turn = {
-      sopsFile = ../../kubernetes/turn.enc.json;
-      generate.random = {};
-    };
-    idr.coturn = {
-      settings.realm = realm;
-      settings.use-auth-secret = true;
-      database.secrets.${realm} = [config.idr.secrets.turn];
-    };
-  };
-}
-```
-
-```nix
-# In nix/kubernetes/mesh.nix
-top: {
-  # ...
-  templates.voice.credentials.turn.source = {
-    sopsFile = ./turn.enc.json;
-    key = "turn";
-  };
-}
+# In the declaration, with the gateway of the coturn guide on turn-1
+templates.voice.credentials.turn.source =
+  top.self.nixosConfigurations.turn-1.config.system.services."turn-${roles.turn.id}".idr.secrets.rest;
 ```
 
 Deploy this once before the first rotation.
@@ -346,32 +376,35 @@ decrypts HTTPS with its own certificate authority. Agree to this with
 `trust.enable` and name the containers that trust the authority.
 
 ```nix
-# In nix/kubernetes/mesh.nix
-top: {
-  # ...
-  templates.shop = {
-    declaration = {
-      imports = [top.inputs.idr.modules.service.envoy-gateways];
-      idr.mesh.id = "444444444444";
-      idr.envoy.gateways.outbound = {
-        id = "555555555555";
-        psk = {sopsFile = ./egress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-        egress = {
-          listeners = [];
-          forwardProxy.hostnames = ["api.example.com"];
-        };
+# nix/role/workers/flake-module.nix, beside its other declarations
+idr.meta.roles.workers.shopId = "444444444444";
+idr.secrets."egress-psk-${meta.id}" = {sopsFile = ./egress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+```
+
+```nix
+# In the declaration
+templates.shop = {
+  declaration = {
+    imports = [top.inputs.idr.modules.service.envoy-gateways];
+    idr.mesh.id = roles.workers.shopId;
+    idr.envoy.gateways.outbound = {
+      id = roles.egress.egressId;
+      psk = s."egress-psk-${roles.workers.id}";
+      egress = {
+        listeners = [];
+        forwardProxy.hostnames = ["api.example.com"];
       };
     };
-    restrictedEgress = true;
-    trust.enable = true;
   };
-  bindings.shop = {
-    template = "shop";
-    namespace = "shop";
-    serviceAccount = "shop";
-    trustContainers = ["shop"];
-  };
-}
+  restrictedEgress = true;
+  trust.enable = true;
+};
+bindings.shop = {
+  template = "shop";
+  namespace = "shop";
+  serviceAccount = "shop";
+  trustContainers = ["shop"];
+};
 ```
 
 Workers give Pods no direct route to external addresses unless you grant them

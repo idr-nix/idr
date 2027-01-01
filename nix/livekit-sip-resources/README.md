@@ -8,30 +8,36 @@ the same cluster.
 
 ### Declare a controller
 
-Declare a LiveKit client named `routes` with the mesh ID of the controller.
+Declare a LiveKit client named `routes` with the mesh ID of the controller,
+which its role declares in its [metadata](../../docs/mk-role.md#role-metadata).
 This example uses the numbers, domain and gateway credentials of
 the [voice role](../livekit-sip/README.md#a-bridge).
 
 ```nix
+# nix/role/routes/flake-module.nix
+idr.meta.roles.routes.routesId = "eeeeeeeeeeee";
+```
+
+```nix
 # nix/role/routes/nixos-module.nix
 top: {config, lib, ...}: let
-  inherit (lib.importJSON ./meta.json) id;
-  role = "routes-${id}";
-  media = top.self.nixosConfigurations.media-1.config.system.services.media;
-  sip = top.self.nixosConfigurations.voice-1.config.system.services.voice.idr.sip;
+  meta = top.self.idr.meta.roles.routes;
+  cfg = config.idr.roles.${meta.name};
+  media = top.self.nixosConfigurations.media-1.config.system.services."media-${top.self.idr.meta.roles.media.id}";
+  sip = top.self.nixosConfigurations.voice-1.config.system.services."voice-${top.self.idr.meta.roles.voice.id}".idr.sip;
   provider = sip.gateways.main.trunks.provider;
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${role}.enable = lib.mkEnableOption "LiveKit SIP provisioning";
-  config = lib.mkIf config.idr.roles.${role}.enable {
-    system.services.routes = {config, ...}: let
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "LiveKit SIP provisioning";
+  config = lib.mkIf cfg.enable {
+    system.services."routes-${meta.id}" = {config, ...}: let
       livekit = config.idr.livekit-client.routes;
     in {
       imports = [
         top.inputs.idr.modules.service.livekit-sip-resources
         media.idr.livekit.clients.routes.module
       ];
-      idr.mesh.id = id;
+      idr.mesh.id = meta.routesId;
       idr.livekit-sip.resources = {
         inherit (livekit) url apiKey apiSecret;
         inboundTrunks.provider = {
@@ -103,12 +109,12 @@ Omit `idr.mesh.id` and run one controller in the LiveKit server's private
 network namespace. Give it a persistent directory for the ownership record.
 
 ```nix
-# In the role with a LiveKit server in the media namespace
-system.services.routes = {
+# In the media role, with a LiveKit server in its media namespace
+system.services."routes-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.livekit-sip-resources];
-  idr.network.join = "media";
+  idr.network.join = "media-${meta.id}";
   idr.dataDirs.default = {
-    path = "/persist/routes";
+    path = "/persist/routes-${meta.id}";
     requiredMount = "/persist";
   };
   idr.livekit-sip.resources = {
@@ -120,6 +126,6 @@ system.services.routes = {
 };
 ```
 
-Keep `/persist/routes/data/livekit-sip-ids.json` with this controller.
+Keep `/persist/routes-<role-id>/data/livekit-sip-ids.json` with this controller.
 Stop it before moving the directory or resolving an uncertain create in
 the file's `value` field.

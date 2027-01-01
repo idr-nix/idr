@@ -1,4 +1,6 @@
 top: {lib, ...}: {
+  imports = top.idr-lib.importApplyAll top [./checks/ha.nix ./checks/rtc.nix ./checks/server.nix];
+
   flake.modules.service.continuwuity = lib.modules.importApply ./service-module.nix top;
 
   perSystem = {pkgs, ...}: {

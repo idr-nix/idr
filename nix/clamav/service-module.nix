@@ -115,8 +115,11 @@ in {
     instance = mkOption {
       type = types.str;
       readOnly = true;
-      default = "clamav-${unit}";
-      defaultText = literalExpression ''"clamav-''${config.systemd.unitName}"'';
+      default = top.idr-lib.boundedName {
+        prefix = "clamav-";
+        name = unit;
+      };
+      defaultText = lib.literalMD "`clamav-<unit>` within the 31 characters of a user name, and otherwise the start of the unit's name with a hash";
       description = "Name of the user, runtime directory and state directory of this ClamAV service.";
     };
     socket = mkOption {
@@ -137,11 +140,6 @@ in {
 
   config = {
     assertions = [
-      {
-        # Systemd refuses longer names for dynamic users.
-        assertion = lib.stringLength instance <= 31;
-        message = "Shorten the service name of ClamAV ${unit}: its user name ${instance} exceeds 31 characters.";
-      }
       {
         assertion = lib.all (name: builtins.match "[A-Za-z][A-Za-z0-9]*" name != null) names;
         message = "Use the option names of clamd.conf in idr.clamav.settings of ClamAV ${unit}.";

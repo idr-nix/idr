@@ -146,7 +146,7 @@ in {
         };
       });
       default = null;
-      description = "Worker part of a Pod mesh declaration, as `kubernetesPodMesh` returns it in `workerModule`. Null attaches no Pods to the mesh.";
+      description = "Worker part of the Pod mesh, which the `workerModule` of its controller's `idr.kubernetes-pod-mesh.declaration` sets. Null attaches no Pods to the mesh.";
     };
     podMeshCapacity = mkOption {
       type = types.ints.positive;

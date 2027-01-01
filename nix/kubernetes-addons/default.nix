@@ -1,13 +1,13 @@
 idr-lib: pkgs: {
-  namespace ? "idr-addons",
-  clusterDomain ? "cluster.local",
-  dnsIPs ? ["10.96.0.10"],
-  localDNSIPs ? ["10.96.0.11"],
-  retireLocalDNS ? false,
-  upstreams ? [],
-  agentNamespace ? "idr-node-agents",
-  agentUsers ? [],
-  patches ? {},
+  namespace,
+  clusterDomain,
+  dnsIPs,
+  localDNSIPs,
+  retireLocalDNS,
+  upstreams,
+  agentNamespace,
+  agentUsers,
+  patches,
 }: let
   inherit (pkgs) lib;
   inherit (idr-lib) isIPv4 isIPv6;

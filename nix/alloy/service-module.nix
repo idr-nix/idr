@@ -18,10 +18,12 @@ top: {
   # configuration data has its name.
   unit = config.systemd.unitName or (baseNameOf (dirOf config.configData."config.alloy".path));
   # The dynamic user and the state directory, named as users are.
-  instance =
-    if builtins.match "[A-Za-z_][A-Za-z0-9_-]{0,30}" unit != null
-    then unit
-    else "alloy-${builtins.substring 0 16 (builtins.hashString "sha256" unit)}";
+  instance = top.idr-lib.boundedName {
+    prefix = "alloy-";
+    name = unit;
+    preferred = unit;
+    valid = "[A-Za-z_][A-Za-z0-9_-]*";
+  };
   storage = "/var/lib/${instance}";
   # What both `alloy run` and `alloy validate` load.
   features = ["--stability.level=${cfg.stabilityLevel}"] ++ lib.optional cfg.communityComponents "--feature.community-components.enabled";

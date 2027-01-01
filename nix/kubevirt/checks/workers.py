@@ -382,7 +382,7 @@ def refuse():
     # A guest outside the declared namespaces gets an isolated launcher.
     api("create namespace others")
     guest("anonymous", [{"name": "data", "emptyDisk": {"capacity": "16Mi"}}], namespace="others")
-    wait(ctl + "-n others get events | grep 'List this namespace in the guests argument'", 60)
+    wait(ctl + "-n others get events | grep 'List this namespace in idr.kubevirt-cluster.guests'", 60)
     api("-n others delete vm anonymous")
     # In a guest namespace, only the launchers of KubeVirt's controller share
     # the worker's users, whoever else creates a Pod, an administrator too.

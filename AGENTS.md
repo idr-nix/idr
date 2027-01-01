@@ -120,9 +120,15 @@ counterpart imports that module.
   `top.idr-lib.types.sharedSecret`, or of type
   `top.idr-lib.types.secretSource` if only the other machine reads it, or
   with `top.idr-lib.secretSourceOf`.
-- One role takes what another declares through Nix attributes, such as
-  `top.self.nixosConfigurations.<machine>.config`, never by a path into the
-  other role's folder.
+- One role takes what another declares through Nix attributes, never by a
+  path into the other role's folder: its IDs from
+  `top.self.idr.meta.roles.<role>`, its configuration from
+  `top.self.nixosConfigurations.<machine>.config`.
+- A feature with parts in several services is declared once, as options of
+  one of them, and that service offers the others their parts. Do not write
+  a function whose declaration every one of these roles has to evaluate. A
+  part that is a module for another machine is built with that machine's
+  packages.
 
 ### Clusters and replicas
 
@@ -150,9 +156,25 @@ rules:
   a reusable module holds neither and exposes options for them.
 - A role defines its services and exposes options for what differs between
   machines. A machine only enables the role and sets those options.
+- A role declares its ID and the mesh IDs of its services, as `<service>Id`,
+  in `idr.meta.roles.<role>` in its `flake-module.nix`. Nothing else writes
+  such an ID as a literal, and the role ID is not a mesh ID.
 - Everything must be able to share a machine: roles of several projects, and
-  several instances of a module. Use distinct service names and keep ports
-  and data directories configurable.
+  several instances of a module. Every name that a role claims on the whole
+  machine ends in the role's ID: `<name>-<role ID>` for a modular service, a
+  network namespace, a mesh template, a plain unit, a secret of the machine,
+  a user or group, a dataset or a data directory. Where a name must be
+  short, part of the ID. A role that shares one on purpose composes the name
+  from the owner's metadata. Keep ports and data directories configurable.
+- A role is self-contained. It shares no file and no configuration with
+  another role, also when the two are almost alike, as the roles of two
+  environments are.
+- A SOPS file lives in the directory of the role or the machine that owns
+  its secrets: IDR generates recipients only there. Where a service names a
+  secret that only machines of another role read, that role declares it in
+  its `flake-module.nix`, and the service takes
+  `top.config.idr.secrets.<name>`.
+- Guides show roles in this form, as `docs/mk-role.md` describes it.
 
 ## Documentation
 
@@ -206,9 +228,13 @@ check, only if `idr.documentation.assets` in `flake.nix` lists it.
 - Test end to end with NixOS checks, and keep them few: extend an existing
   scenario before adding a check. Checks stay in the Nix sandbox and simulate
   external parties inside their VMs.
-- Keep checks beside the modules they exercise. A flake module that
-  consuming projects import must not import IDR's own checks. Import those
-  through `nix/testing/flake-module.nix`.
+- The flake modules under `nix/idr` run in every project that uses IDR.
+  Define there only what a project gets. What IDR alone provides, such as an
+  exported module, a package, a reminder or a check, is defined in a flake
+  module outside `nix/idr`, or in `flake.nix`.
+- Keep checks beside the modules they exercise, and import them in the
+  module's own `flake-module.nix`. For the checks of the features under
+  `nix/idr` that is `nix/testing/flake-module.nix`.
 - Exercise the transition the feature promises to handle. Force the
   relevant value to change and verify that it did. Where possible, make
   the old value unusable. Verify the result through the service that

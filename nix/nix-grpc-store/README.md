@@ -23,21 +23,27 @@ A role with a store, a farm's node or a client has
 The ingress terminates TLS with the site's certificate. It reaches the
 store's nix-grpc-daemon over the mesh. Callers present [tokens](#tokens) of
 an OpenID Connect issuer. nix-grpc-daemon fetches the issuer's keys through
-an [egress](../envoy/README.md#gateways):
+an [egress](../envoy/README.md#gateways). The role declares the store's mesh
+ID in its [metadata](../../docs/mk-role.md#role-metadata).
+
+```nix
+# nix/role/builder/flake-module.nix
+idr.meta.roles.builder.builderId = "b1b1b1b1b1b1";
+```
 
 ```nix
 # nix/role/builder/nixos-module.nix
 config = lib.mkIf cfg.enable {
-  system.services.builder = {
+  system.services."builder-${meta.id}" = {
     imports = [top.inputs.idr.modules.service.nix-grpc-store];
-    idr.mesh.id = "b1b1b1b1b1b1";
+    idr.mesh.id = meta.builderId;
     idr.envoy.gateways = {
       public = {
-        id = "e1e1e1e1e1e1";
+        id = top.self.idr.meta.roles.ingress.ingressId;
         psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       };
       outbound = {
-        id = "e2e2e2e2e2e2";
+        id = top.self.idr.meta.roles.egress.egressId;
         psk = {sopsFile = ./egress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       };
     };
@@ -63,7 +69,7 @@ config = lib.mkIf cfg.enable {
 ```
 
 The ingress role imports the `public` entry's module,
-`top.self.nixosConfigurations.builder-1.config.system.services.builder.idr.envoy.gateways.public.module`.
+`top.self.nixosConfigurations.builder-1.config.system.services."builder-${top.self.idr.meta.roles.builder.id}".idr.envoy.gateways.public.module`.
 The ingress role serves `builder.example.com` on its HTTPS listener. The
 listener offers `h2` and picks its filter chains by server name, as the
 Envoy guide's
@@ -76,12 +82,12 @@ hosts that the store's settings name, here the issuer:
 ```nix
 # nix/role/egress/nixos-module.nix
 config = lib.mkIf cfg.enable {
-  system.services.egress = {
+  system.services."egress-${meta.id}" = {
     imports = [
       top.inputs.idr.modules.service.envoy
-      top.self.nixosConfigurations.builder-1.config.system.services.builder.idr.envoy.gateways.outbound.module
+      top.self.nixosConfigurations.builder-1.config.system.services."builder-${top.self.idr.meta.roles.builder.id}".idr.envoy.gateways.outbound.module
     ];
-    idr.mesh.id = "e2e2e2e2e2e2";
+    idr.mesh.id = meta.egressId;
     idr.network = {
       dns.upstream = "physical";
       links.physical.routes = top.idr-lib.uplinkRoutes {https = {proto = "tcp"; port = 443;};};
@@ -145,22 +151,23 @@ issuer needs the CA key.
 ```nix
 # In the builder role's flake-module.nix
 top: {config, lib, ...}: let
-  inherit (lib.importJSON ./meta.json) id;
-  issuer = config.idr.secrets."builder-ca-${id}";
+  meta = top.self.idr.meta.roles.builder;
+  issuer = config.idr.secrets."builder-ca-${meta.id}";
 in {
+  # ... generated metadata and module
   idr.secrets = {
-    "builder-ca-${id}" = {
+    "builder-ca-${meta.id}" = {
       sopsFile = ./ca.enc.json;
       generate.ca.commonName = "Build service";
     };
-    "builder-${id}" = {
+    "builder-${meta.id}" = {
       sopsFile = ./builder.enc.json;
       generate.certificate = {
         inherit issuer;
         subjectAltNames.dns = ["builder.internal"];
       };
     };
-    "runner-${id}" = {
+    "runner-${meta.id}" = {
       sopsFile = ./runner.enc.json;
       generate.certificate = {
         inherit issuer;
@@ -176,30 +183,35 @@ Assign roles by common name or SPIFFE ID. Each enabled rule needs a
 distinct priority. The first match wins, starting with the lowest number.
 
 ```nix
-# In the builder role's nixos-module.nix
-top: {lib, ...}: let
-  inherit (lib.importJSON ./meta.json) id;
+# In the builder role's nixos-module.nix, in place of the service above
+top: {config, lib, ...}: let
+  meta = top.self.idr.meta.roles.builder;
+  cfg = config.idr.roles.${meta.name};
   s = top.config.idr.secrets;
 in {
-  system.services.builder = {
-    imports = [top.inputs.idr.modules.service.nix-grpc-store];
-    idr.mesh.id = "b1b1b1b1b1b1";
-    idr.nix-grpc-store = {
-      tls = {
-        certFile = s."builder-${id}".certificate.cert;
-        keyFile = s."builder-${id}";
-        clientCaFile = s."builder-ca-${id}".certificate.caBundle;
-      };
-      accessRules = {
-        ci = {priority = 10; cn = "ci-*"; role = "write";};
-        readers = {priority = 20; cn = "*"; role = "read-only";};
+  # ... generated role declarations
+
+  config = lib.mkIf cfg.enable {
+    system.services."builder-${meta.id}" = {
+      imports = [top.inputs.idr.modules.service.nix-grpc-store];
+      idr.mesh.id = meta.builderId;
+      idr.nix-grpc-store = {
+        tls = {
+          certFile = s."builder-${meta.id}".certificate.cert;
+          keyFile = s."builder-${meta.id}";
+          clientCaFile = s."builder-ca-${meta.id}".certificate.caBundle;
+        };
+        accessRules = {
+          ci = {priority = 10; cn = "ci-*"; role = "write";};
+          readers = {priority = 20; cn = "*"; role = "read-only";};
+        };
       };
     };
   };
 }
 ```
 
-Give the CI client the `runner-<id>` key and its `certificate.cert`
+Give the CI client the `runner-<role-id>` key and its `certificate.cert`
 chain. Have it verify `builder.internal` with the same `caBundle`.
 The bundle includes earlier authorities through the expiry of the
 client and server certificates they issued.
@@ -216,18 +228,21 @@ machine uses [transparent proxies](../network/README.md#proxy-individual-sockets
 to reach the store and the issuer through the ingress.
 
 ```nix
-# In the CI role, which imports top.inputs.idr.modules.nixos.oidc-tokens
+# nix/role/ci/flake-module.nix
+idr.meta.roles.ci.hostId = "c1c1c1c1c1c1";
+
+# nix/role/ci/nixos-module.nix, with top.inputs.idr.modules.nixos.oidc-tokens among its imports
 config = lib.mkIf cfg.enable {
-  system.services.host = {
-    idr.mesh.id = "c1c1c1c1c1c1";
+  system.services."host-${meta.id}".idr.mesh = {
+    id = meta.hostId;
+    peers.${top.self.idr.meta.roles.ingress.ingressId} = {
+      psk = {sopsFile = ./ci-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+      names = ["builder.example.com" "auth.example.com"];
+    };
   };
-  idr.network.namespaces.root.links.host.proxies =
+  idr.network.namespaces.root.links."host-${meta.id}".proxies =
     lib.genAttrs ["builder.example.com" "auth.example.com"] (host: {inherit host; port = 443;});
-  system.services.host.idr.mesh.peers."e1e1e1e1e1e1" = {
-    psk = {sopsFile = ./ci-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-    names = ["builder.example.com" "auth.example.com"];
-  };
-  idr.oidc-tokens.builder = {
+  idr.oidc-tokens."builder-${meta.id}" = {
     issuer = "https://auth.example.com";
     clientId = "ci-1";
     clientSecret = {sopsFile = ./secrets.enc.json; key = "oidc-client-secret";};
@@ -235,12 +250,12 @@ config = lib.mkIf cfg.enable {
   };
   idr.nix-grpc-store.client = {
     enable = true;
-    profiles.builder = {
+    profiles."builder-${meta.id}" = {
       address = "builder.example.com";
-      parameters.token-file = config.idr.oidc-tokens.builder.files.token.path;
+      parameters.token-file = config.idr.oidc-tokens."builder-${meta.id}".files.token.path;
     };
-    buildMachines.builder = {
-      profile = "builder";
+    buildMachines."builder-${meta.id}" = {
+      profile = "builder-${meta.id}";
       systems = ["x86_64-linux"];
       maxJobs = 16;
     };
@@ -250,7 +265,7 @@ config = lib.mkIf cfg.enable {
 };
 ```
 
-The ingress role declares `c1c1c1c1c1c1` as its peer, with the same PSK and
+The ingress role declares the `host` service as its peer, with the same PSK and
 `inbound.https = {proto = "tcp"; port = 443;};`. The issuer signs the client's
 access tokens and gives them the store's audience, as the
 [token's guide](../oidc-tokens/README.md#a-machines-token) shows. The
@@ -325,13 +340,17 @@ state. Each worker uses its mesh instance name, generated on first start
 and kept across reboots. Leave `workerName` unset in a shared role.
 
 ```nix
+# nix/role/farm-node/flake-module.nix
+idr.meta.roles.farm-node.farmNodeId = "f1f1f1f1f1f1";
+idr.meta.roles.farm-node.farmBuildsId = "f2f2f2f2f2f2";
+
 # nix/role/farm-node/nixos-module.nix, with the oidc-tokens module of top.inputs.idr.modules.nixos among its imports
 config = lib.mkIf cfg.enable {
-  system.services.farm-node = {config, ...}: let
-    cache = top.self.nixosConfigurations.cache-1.config.system.services.cache;
+  system.services."farm-node-${meta.id}" = {config, ...}: let
+    cache = top.self.nixosConfigurations.cache-1.config.system.services."cache-${top.self.idr.meta.roles.cache.id}";
   in {
     imports = with top.inputs.idr.modules.service; [nix-grpc-store oidc-tokens];
-    idr.mesh.id = "f1f1f1f1f1f1";
+    idr.mesh.id = meta.farmNodeId;
     # The node's token for niks3's API: scheduling and publication.
     idr.oidc-tokens.niks3 = {
       issuer = "https://auth.example.com";
@@ -345,11 +364,11 @@ config = lib.mkIf cfg.enable {
       # scheduler and the builder of each build. It serves
       # farm.example.com.
       public = {
-        id = "e1e1e1e1e1e1";
+        id = top.self.idr.meta.roles.ingress.ingressId;
         psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       };
       outbound = {
-        id = "e2e2e2e2e2e2";
+        id = top.self.idr.meta.roles.egress.egressId;
         psk = {sopsFile = ./egress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         # Where niks3 sends uploads.
         egress.hosts = ["objects.example.com:443"];
@@ -377,20 +396,20 @@ config = lib.mkIf cfg.enable {
         cacheCredentials.password = {sopsFile = ./niks3.enc.json; key = "cache-password";};
       };
       # The builds go to a nix-daemon of their own.
-      backend.daemon = "farm-builds";
+      backend.daemon = "farm-builds-${meta.id}";
     };
   };
-  system.services.farm-builds = {
+  system.services."farm-builds-${meta.id}" = {
     imports = [top.inputs.idr.modules.service.nix-daemon];
-    idr.mesh.id = "f2f2f2f2f2f2";
+    idr.mesh.id = meta.farmBuildsId;
     idr.envoy.gateways.outbound = {
-      id = "e2e2e2e2e2e2";
+      id = top.self.idr.meta.roles.egress.egressId;
       psk = {sopsFile = ./egress-psk.enc.json; key = "builds"; generate.wireguard.psk = true;};
       egress.forwardProxies.downloads.allowPublic = true;
     };
     idr.nix-daemon = {
       # A ZFS dataset of its own, or a directory that Impermanence keeps.
-      root = "/srv/farm-builds";
+      root = "/srv/farm-builds-${meta.id}";
       # The cache goes through this gateway entry's static egress. The
       # downloads of fixed-output builds go through the grant.
       egress = "outbound";
@@ -418,7 +437,8 @@ builders there with `farm.tunnel.names` or `farm.tunnel.spiffeId`.
 In the ingress role, add ports and sources alongside the TLS settings.
 
 ```nix
-system.services.ingress.idr.nix-grpc-store-farm.ci = {
+# In the ingress service
+idr.nix-grpc-store-farm.ci = {
   listeners.runners = {port = 50051; sources = ["192.0.2.0/24"];};
   tunnel = {port = 9443; nodesPort = 50053; sources = ["198.51.100.0/24"];};
 };
@@ -449,17 +469,18 @@ Join the store and its trusted client to the same
 or set `idr.mesh.enable = false` to keep an ID while running outside the mesh.
 
 ```nix
+# In the builder role, in place of its mesh service above
 config = lib.mkIf cfg.enable {
-  idr.network.namespaces.builds = {};
-  system.services.builder = {
+  idr.network.namespaces."builds-${meta.id}" = {};
+  system.services."builder-${meta.id}" = {
     imports = [top.inputs.idr.modules.service.nix-grpc-store];
-    idr.network.join = "builds";
+    idr.network.join = "builds-${meta.id}";
     idr.nix-grpc-store = {
       listen = "[::1]:50051";
       networkTrust = true;
     };
   };
-  system.services.ci.idr.network.join = "builds";
+  system.services."ci-${meta.id}".idr.network.join = "builds-${meta.id}";
 };
 ```
 
@@ -527,11 +548,11 @@ sessions, the roots of the session that was idle longest expire.
 separate store, copy the closures there. Then verify every path.
 
 ```console
-# nix-grpc-store-ops export builder /var/backup/builder
+# nix-grpc-store-ops export builder-<role-id> /var/backup/builder
 # nix copy --no-check-sigs --from file:///var/backup/builder/cache --to /tmp/restore \
     $(jq -r '.roots[].target' /var/backup/builder/roots.json)
 # nix store verify --store /tmp/restore --all --no-trust
-# nix-grpc-store-ops import builder /var/backup/builder --no-check-sigs
+# nix-grpc-store-ops import builder-<role-id> /var/backup/builder --no-check-sigs
 ```
 
 `--no-trust` checks the paths' contents without their signatures. Paths
@@ -605,7 +626,7 @@ takes the `max` of `queued` over the nodes. It reads `workers` and
 Set `metricsListen` on every scheduler candidate as in the
 [build farm](#build-farm) example and route their metrics to the same
 Mimir tenant. IDR labels each monitored scheduler's telemetry with the
-gateway's mesh ID and the farm name, `idr_nix_grpc_farm="e1e1e1e1e1e1:ci"`
+gateway's mesh ID and the farm name, `idr_nix_grpc_farm="<id>:ci"`
 in the example. Farms with the same name on different gateways stay separate.
 
 `IdrNixGrpcFarmSchedulerMissing` names the farm and gateway after five

@@ -25,12 +25,12 @@ top: {
   # rtpengine's user and group, which the recording unit joins: the unit's name
   # up to an @, as a dynamic user has by default, unless it is invalid or longer
   # than 31 characters. Then systemd would name the user by a hash of its own.
-  mediaUser = let
-    prefix = builtins.head (lib.splitString "@" "${unit}-rtpengine");
-  in
-    if builtins.match "[A-Za-z_][A-Za-z0-9_-]{0,30}" prefix != null
-    then prefix
-    else "idr-sip-${builtins.substring 0 16 (builtins.hashString "sha256" unit)}";
+  mediaUser = top.idr-lib.boundedName {
+    prefix = "idr-sip-";
+    name = unit;
+    preferred = builtins.head (lib.splitString "@" "${unit}-rtpengine");
+    valid = "[A-Za-z_][A-Za-z0-9_-]*";
+  };
   stateDirectory = "idr-sip-${unit}";
 
   apps = cfg.apps;
@@ -1195,7 +1195,7 @@ in {
       certificates = mkOption {
         type = top.idr-lib.types.certificates;
         default = {};
-        example = lib.literalExpression ''[top.config.idr.secrets.tls-sip.certificate]'';
+        example = lib.literalExpression ''[top.config.idr.secrets."tls-sip-''${meta.id}".certificate]'';
         description = ''
           Gateway certificates declared through `idr.secrets`, or JSON SOPS
           files by certificate name. The name that a client

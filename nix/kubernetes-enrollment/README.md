@@ -18,69 +18,94 @@ The controller manager needs both
 [worker signers](../kubernetes-pki/README.md#signing-and-approval). On the API
 servers, grant TCP port 6443 to the mesh IDs of the registrar and the workers.
 [step-ca](../kubernetes-pki/README.md#certificates-of-services) imports the
-module of the service `reg` for the certificates that it asks for.
+module of the service `reg` for the certificates that it asks for. The roles
+declare the mesh IDs in their [metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-top: {config, ...}: let
-  psk = key: {sopsFile = ./registrar.enc.json; inherit key; generate.wireguard.psk = true;};
-  root = top.config.idr.secrets."kube-<id>".certificate.caBundle;
-  inherit (config.system.services.reg.idr.certificates.cluster) issue;
+# nix/role/administration/flake-module.nix
+idr.meta.roles.administration.regId = "eeeeeeeeeeee";
+
+# nix/role/control/flake-module.nix
+idr.meta.roles.control.apiId = "aaaaaaaaaaaa";
+idr.meta.roles.control.caId = "777777777777";
+
+# nix/role/workers/flake-module.nix
+idr.meta.roles.workers.poolId = "222222222222";
+```
+
+```nix
+# In the administration role
+top: {config, lib, ...}: let
+  roles = top.self.idr.meta.roles;
+  meta = roles.administration;
+  cfg = config.idr.roles.${meta.name};
+  registrarPsk = key: {sopsFile = ./registrar.enc.json; inherit key; generate.wireguard.psk = true;};
+  root = top.config.idr.secrets."kube-${roles.kube-ca.id}".certificate.caBundle;
+  inherit (config.system.services."reg-${meta.id}".idr.certificates.cluster) issue;
   api = client: {
-    server = "https://aaaaaaaaaaaa.mesh:6443";
+    server = "https://${roles.control.apiId}.mesh:6443";
     caFile = root;
     inherit client;
   };
-  reg = config.system.services.reg.idr.kubernetes-registrar;
+  reg = config.system.services."reg-${meta.id}".idr.kubernetes-registrar;
+  approver = config.system.services."approve-${meta.id}".idr.kubelet-serving-approver;
 in {
-  environment.systemPackages = [reg.retirement];
+  # ... generated role declarations
   imports = [top.inputs.idr.modules.nixos.certificates];
-  system.services = {
-    reg = {
-      imports = with top.inputs.idr.modules.service; [kubernetes-registrar certificates];
-      idr.certificates.cluster = {
-        id = "777777777777";
-        psk = psk "ca-peer";
-        rootCertificate = root;
-        issue = {
-          https.domains = ["eeeeeeeeeeee.mesh"];
-          registrar.client.commonName = "blue:registrar";
-          approver.client.commonName = "blue:approver";
+
+  config = lib.mkIf cfg.enable {
+    environment.systemPackages = [reg.retirement];
+    system.services = {
+      "reg-${meta.id}" = {
+        imports = with top.inputs.idr.modules.service; [kubernetes-registrar certificates];
+        idr.certificates.cluster = {
+          id = roles.control.caId;
+          psk = registrarPsk "ca-peer";
+          rootCertificate = root;
+          issue = {
+            https.domains = ["${meta.regId}.mesh"];
+            registrar.client.commonName = "blue:registrar";
+            approver.client.commonName = "blue:approver";
+          };
+        };
+        idr.mesh = {
+          id = meta.regId;
+          peers.${roles.control.apiId}.psk = registrarPsk "api-peer";
+          peers.${roles.workers.poolId} = {
+            psk = {sopsFile = ./workers.enc.json; key = "registrar-peer"; generate.wireguard.psk = true;};
+            inbound.enrollment = {proto = "tcp"; port = 9443;};
+          };
+        };
+        idr.kubernetes-registrar = {
+          cluster = "blue";
+          api = api issue.registrar;
+          username = "blue:registrar";
+          serving = issue.https;
+          workers.${roles.workers.poolId} = "mesh";
+          ipv4Pool = "172.22.0.0/16";
+          agentRole = "cilium";
         };
       };
-      idr.mesh = {
-        id = "eeeeeeeeeeee";
-        peers."aaaaaaaaaaaa".psk = psk "api-peer";
-        peers."222222222222" = {
-          psk = {sopsFile = ./workers.enc.json; key = "registrar-peer"; generate.wireguard.psk = true;};
-          inbound.enrollment = {proto = "tcp"; port = 9443;};
+      "approve-${meta.id}" = {
+        imports = [top.inputs.idr.modules.service.kubelet-serving-approver];
+        idr.network.join = "reg-${meta.id}";
+        idr.kubelet-serving-approver = {
+          inherit (reg) enrollment;
+          users = ["blue:approver"];
+          api = api issue.approver;
         };
       };
-      idr.kubernetes-registrar = {
-        cluster = "blue";
-        api = api issue.registrar;
-        username = "blue:registrar";
-        serving = issue.https;
-        workers."222222222222" = "mesh";
-        ipv4Pool = "172.22.0.0/16";
-        agentRole = "cilium";
-      };
-    };
-    approve = {
-      imports = [top.inputs.idr.modules.service.kubelet-serving-approver];
-      idr.network.join = "reg";
-      idr.kubelet-serving-approver = {
-        inherit (reg) enrollment;
-        users = ["blue:approver"];
-        api = api issue.approver;
-      };
-    };
-    # In the bootstrap role
-    initialize.idr.kubernetes-bootstrap = {
-      enrollment = reg.bootstrap;
-      grants = config.system.services.approve.idr.kubelet-serving-approver.resources;
     };
   };
 }
+```
+
+```nix
+# In the initialize service of the same role, as in the bootstrap guide
+idr.kubernetes-bootstrap = {
+  enrollment = reg.bootstrap;
+  grants = approver.resources;
+};
 ```
 
 Run as many replicas of both services as you need. They keep their state in
@@ -122,8 +147,8 @@ side. It imports `kubernetes-enrollment`, names the cluster and the registrar, a
 generates the worker's name.
 
 To grow the pool, deploy the role to another machine with empty storage. It
-generates a name such as `<name>.222222222222.mesh`, enrolls and registers
-its Node. No change to the registrar or to other machines is needed. Set
+generates a name `<name>.<id>.mesh`, with the pool's mesh ID, enrolls and
+registers its Node. No change to the registrar or to other machines is needed. Set
 `instanceName = "east"` instead to choose the name of a single worker.
 
 Credentials renew in the background while the registrar and the API are
@@ -163,7 +188,7 @@ replace its tokens and HTTPS certificate at once, reload its enrollment service.
 unit is named after the worker service, here `pool`.
 
 ```sh
-systemctl reload pool-enrollment.service
+systemctl reload pool-<role-id>-enrollment.service
 ```
 
 The old certificate stays in use until the new one is ready. The kubelet renews
@@ -193,10 +218,10 @@ so deploy the registrar and the pool together. Each machine then
 them.
 
 ```nix
-# In the registrar's role
-{
-  system.services.reg.idr.kubernetes-registrar.retired = ["x7k2.222222222222.mesh"];
-}
+# In the reg service
+idr.kubernetes-registrar.retired = [
+  "x7k2.${top.self.idr.meta.roles.workers.poolId}.mesh"
+];
 ```
 
 The registrar retires a listed worker once no kubelet runs it: when the Lease
@@ -205,10 +230,10 @@ controller retired the worker, or for an hour otherwise. It then deletes the
 Node and the worker's service accounts. A name can stay in the list.
 
 For a lost machine, the example also provides
-`idr-retire-reg /path/to/admin.kubeconfig x7k2.222222222222.mesh`.
-Run it where that kubeconfig reaches the API. It checks the same Lease and
-registry, using your own API access. You can repeat it after an interruption.
-Use the list for a running machine so that the worker drains first.
+`idr-retire-reg-<role-id> /path/to/admin.kubeconfig x7k2.<id>.mesh`, which takes
+the Node name. Run it where that kubeconfig reaches the API. It checks the same
+Lease and registry, using your own API access. You can repeat it after an
+interruption. Use the list for a running machine so that the worker drains first.
 
 Retirement frees the address for another worker. The name and key stay
 reserved forever, and a replacement enrolls as a new worker. Certificates of
@@ -232,18 +257,17 @@ deployment of the API servers and its own.
   check who owns it before deleting it yourself.
 - [Withdraw the pool configuration's mesh registrations](../../docs/mesh-operations.md#withdraw-a-machines-registrations).
   Rotate the password and raise the registration epoch together.
-- [Replace](../kubernetes-pki/README.md#after-a-leak) `kube-node-client` with
-  `idr-update-certs --force`, so that its kubelet certificate stops working. The
-  other workers enroll again by themselves.
+- [Replace](../kubernetes-pki/README.md#after-a-leak)
+  `kube-node-client-<role-id>` with `idr-update-certs --force`, so that its
+  kubelet certificate stops working. The other workers enroll again by
+  themselves.
 
 ```nix
-# In the registrar's role
-{
-  system.services.reg.idr.kubernetes-registrar = {
-    closedPools = ["222222222222"];
-    revoked = ["x7k2.222222222222.mesh"];
-  };
-}
+# In the reg service
+idr.kubernetes-registrar = {
+  closedPools = [roles.workers.poolId];
+  revoked = ["x7k2.${roles.workers.poolId}.mesh"];
+};
 ```
 
 Check for workers the thief already enrolled, including those with a bootstrap
@@ -273,12 +297,12 @@ To end those links or reopen the old pool, first do the following.
 1. As etcd's root user, find the registrations of the pool that belong to none of
    your machines, and remove them. The `instanceName` in a registration is the
    first part of the Node name. One on a long etcd lease does not end by itself.
-   `fd5a:1c3e:9b27` is the mesh's `ipv6Prefix`.
+   `fd5a:1c3e:9b27` is the mesh's `ipv6Prefix` and `<id>` the pool's mesh ID.
 
    ```sh
    export ETCDCTL_ENDPOINTS=https://etcd-alpha.example.com:2379 ETCDCTL_USER=root
-   etcdctl get --prefix /idr/mesh/fd5a:1c3e:9b27/services/222222222222/instances/
-   etcdctl del /idr/mesh/fd5a:1c3e:9b27/services/222222222222/instances/<instance>
+   etcdctl get --prefix /idr/mesh/fd5a:1c3e:9b27/services/<id>/instances/
+   etcdctl del /idr/mesh/fd5a:1c3e:9b27/services/<id>/instances/<instance>
    ```
 
 2. Reboot the machine's peers to forget the removed instances. Reopen the pool

@@ -6,8 +6,6 @@ top: args @ {
   inputs,
   ...
 }: {
-  config.flake.modules.devshell.idr = lib.modules.importApply ./base.nix top;
-
   imports = [top.inputs.devshell.flakeModule];
 
   # process-compose-flake's option without its flake module, which would also

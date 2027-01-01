@@ -19,18 +19,26 @@ formats, and Lua of your own extends the policy.
 
 The `mail` role runs the gateway. Its machines deliver directly to the
 recipients' MX hosts, over IPv4 and IPv6: each needs a public name whose
-addresses' PTR records give the name back.
+addresses' PTR records give the name back. The roles declare their services'
+mesh IDs in their [metadata](../../docs/mk-role.md#role-metadata).
+
+```nix
+# nix/role/mail/flake-module.nix
+idr.meta.roles.mail.mailId = "dddddddddddd";
+
+# nix/role/billing/flake-module.nix
+idr.meta.roles.billing.billingId = "aaaaaaaaaaaa";
+```
 
 ```nix
 # nix/role/mail/nixos-module.nix
 top: {config, lib, pkgs, ...}: let
-  inherit (lib.importJSON ./meta.json) id;
-  roleName = "mail-${id}";
-  cfg = config.idr.roles.${roleName};
-  billingId = "aaaaaaaaaaaa";
+  meta = top.self.idr.meta.roles.mail;
+  cfg = config.idr.roles.${meta.name};
+  billing = top.self.idr.meta.roles.billing;
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName} = {
+  options.idr.roles.${meta.name} = {
     enable = lib.mkEnableOption "the mail gateway";
     hostname = lib.mkOption {
       type = lib.types.str;
@@ -40,16 +48,16 @@ in {
   };
 
   config = lib.mkIf cfg.enable {
-    disko.devices.zpool.p1.datasets.mail.type = "zfs_fs";
+    disko.devices.zpool.p1.datasets."mail-${meta.id}".type = "zfs_fs";
     environment.systemPackages = [
       top.inputs.idr.packages.${pkgs.stdenv.hostPlatform.system}.idr-kumomta
     ];
 
-    system.services.mail = {
+    system.services."mail-${meta.id}" = {
       imports = [top.inputs.idr.modules.service.kumomta];
-      idr.mesh.id = id;
+      idr.mesh.id = meta.mailId;
       idr.dataDirs.default = {
-        path = "/p1/mail";
+        path = "/p1/mail-${meta.id}";
         requiredMount = true;
       };
 
@@ -57,7 +65,7 @@ in {
         inherit (cfg) hostname;
         spool.flush = true;
         clients.billing = {
-          meshId = billingId;
+          meshId = billing.billingId;
           psk = {sopsFile = ./billing-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
           senders = ["example.com"];
         };
@@ -73,7 +81,7 @@ in {
 ```
 
 Each gateway machine enables the role with its name:
-`idr.roles."mail-<id>" = {enable = true; hostname = "mx1.example.com";};`.
+`idr.roles.${top.self.idr.meta.roles.mail.name} = {enable = true; hostname = "mx1.example.com";};`.
 
 The gateway makes each client its mesh peer and opens its SMTP port to it. A
 client may use the domains and addresses of its `senders` as envelope sender
@@ -102,9 +110,10 @@ DNS independently, use KumoMTA's `dkim.domain` with `selector` and a
 `filename` secret.
 
 The gateway uses the `smtp` route for delivery on port 25 and the `mta-sts`
-route for policies on port 443. Its spool and logs live on
-the `p1/mail` dataset, in `/p1/mail/data`. Without `idr.dataDirs.default`, IDR keeps
-`/var/lib/private/kumomta-mail` across root resets with Impermanence.
+route for policies on port 443. Its spool and logs live on the
+`p1/mail-<role-id>` dataset, in `/p1/mail-<role-id>/data`. Without
+`idr.dataDirs.default`, IDR keeps `/var/lib/private/kumomta-mail-<role-id>`
+across root resets with Impermanence.
 The gateway keeps the logs' completed segments for `logRetentionDays`, 30 by
 default.
 
@@ -117,19 +126,19 @@ client, from a machine that runs the gateway. It finds the gateway in
 ```nix
 # nix/role/billing/nixos-module.nix
 top: {config, lib, ...}: let
-  inherit (lib.importJSON ./meta.json) id;
-  roleName = "billing-${id}";
-  cfg = config.idr.roles.${roleName};
-  mail = top.self.nixosConfigurations.mail-1.config.system.services.mail;
+  meta = top.self.idr.meta.roles.billing;
+  cfg = config.idr.roles.${meta.name};
+  mail = top.self.nixosConfigurations.mail-1.config.system.services."mail-${top.self.idr.meta.roles.mail.id}";
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the billing application";
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the billing application";
 
   config = lib.mkIf cfg.enable {
-    system.services.billing = {config, ...}: {
+    system.services."billing-${meta.id}" = {config, ...}: {
       imports = [
         mail.idr.kumomta.clients.billing.module
       ];
+      idr.mesh.id = meta.billingId;
       # ... process.argv of the application
       systemd.service.environment = {
         SMTP_HOST = config.idr.kumomta-client.billing.host;
@@ -155,7 +164,7 @@ mail of its envelope sender's domain.
 The gateway takes the mail of whole domains for a client:
 
 ```nix
-# nix/role/mail/nixos-module.nix, in system.services.mail
+# nix/role/mail/nixos-module.nix, in the mail service
 idr.network.links.physical.publish.smtp = {proto = "tcp"; port = 25; sources = top.idr-lib.allNetworks;};
 idr.kumomta = {
   clients.billing.receive = {
@@ -163,7 +172,7 @@ idr.kumomta = {
     port = 2525;
   };
   listener = let
-    key = top.config.idr.secrets."tls-${id}";
+    key = top.config.idr.secrets."tls-${meta.id}";
   in {
     tls_certificate = key.certificate.cert;
     tls_private_key = key;
@@ -216,7 +225,7 @@ configuration and refuses what it refuses.
 To deliver through a provider, and to post delivery events to billing:
 
 ```nix
-# nix/role/mail/nixos-module.nix, in system.services.mail
+# nix/role/mail/nixos-module.nix, in the mail service
 idr.network.links.physical.routes = {
   smtp.enable = false;
   mta-sts.enable = false;
@@ -246,7 +255,7 @@ idr.kumomta = {
     local log_hooks = require 'policy-extras.log_hooks'
     log_hooks:new_json {
       name = 'billing-events',
-      url = 'http://${billingId}.mesh:8080/mail-events',
+      url = 'http://${billing.billingId}.mesh:8080/mail-events',
       log_parameters = { meta = { 'tenant', 'invoice' } },
     }
 
@@ -263,8 +272,8 @@ idr.kumomta = {
 ```
 
 ```nix
-# nix/role/billing/nixos-module.nix, in system.services.billing
-idr.mesh.peers.${mail.idr.mesh.id}.inbound.http = {proto = "tcp"; port = 8080;};
+# nix/role/billing/nixos-module.nix, in the billing service
+idr.mesh.peers.${top.self.idr.meta.roles.mail.mailId}.inbound.http = {proto = "tcp"; port = 8080;};
 ```
 
 All mail goes to the provider on port 587 with SMTP AUTH, except the mail of
@@ -300,41 +309,40 @@ SMTP settings. This gateway uses two accounts through an
 [Envoy egress](../envoy/README.md#gateways).
 
 ```nix
-# In the mail role, with the gateway and clients as above
-system.services.mail = {
-  imports = [top.inputs.idr.modules.service.envoy-gateways];
-  idr.envoy.gateways.outbound = {
-    id = envoyId;
-    psk = {sopsFile = ./outbound-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-    egress.hosts = ["comms.twilio.com:443"];
+# nix/role/mail/nixos-module.nix, in the mail service with the clients as above.
+# Here billingKeySid is the SID of the key in billing.enc.json.
+imports = [top.inputs.idr.modules.service.envoy-gateways];
+idr.envoy.gateways.outbound = {
+  id = top.self.idr.meta.roles.egress.egressId;
+  psk = {sopsFile = ./outbound-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+  egress.hosts = ["comms.twilio.com:443"];
+};
+idr.network = {
+  dns.upstream = null;
+  links.physical.routes = {
+    smtp.enable = false;
+    mta-sts.enable = false;
   };
-  idr.network = {
-    dns.upstream = null;
-    links.physical.routes = {
-      smtp.enable = false;
-      mta-sts.enable = false;
+};
+idr.kumomta = {
+  twilio = {
+    "company.invalid".apiKeySecret = {
+      sopsFile = ./company.enc.json;
+      key = "secret";
+      generate.public = true;
+      generate.script = ''
+        issue-company-key --request-id "$IDR_REQUEST_ID" \
+          --sid-file "$publicOut" --secret-file "$out"
+      '';
+    };
+    "billing.invalid" = {
+      apiKeySid = billingKeySid;
+      apiKeySecret = {sopsFile = ./billing.enc.json; key = "secret";};
     };
   };
-  idr.kumomta = {
-    twilio = {
-      "company.invalid".apiKeySecret = {
-        sopsFile = ./company.enc.json;
-        key = "secret";
-        generate.public = true;
-        generate.script = ''
-          issue-company-key --request-id "$IDR_REQUEST_ID" \
-            --sid-file "$publicOut" --secret-file "$out"
-        '';
-      };
-      "billing.invalid" = {
-        apiKeySid = billingKeySid;
-        apiKeySecret = {sopsFile = ./billing.enc.json; key = "secret";};
-      };
-    };
-    queues.queue = {
-      default.routing_domain = "company.invalid";
-      "*".billing.routing_domain = "billing.invalid";
-    };
+  queues.queue = {
+    default.routing_domain = "company.invalid";
+    "*".billing.routing_domain = "billing.invalid";
   };
 };
 ```
@@ -390,41 +398,45 @@ For development, run one [Mailpit](https://mailpit.axllent.org/) inbox for
 all gateway replicas. In `local` mode the gateway needs no SMTP provider,
 provider credentials, public MX records or internet connection. It sets
 neither physical routes nor an external DNS upstream. Without receiving
-mesh clients the inbox is the only destination.
+mesh clients the inbox is the only destination. Here the `inbox` role runs
+both on a development machine, and the billing application imports the
+client module of this gateway.
 
 ```nix
-# In the development role
-top: {config, ...}: {
-  system.services.mail = {
-    imports = [top.inputs.idr.modules.service.kumomta];
-    idr.mesh.id = "eeeeeeeeeeee";
-    idr.kumomta = {
-      hostname = "mail.internal";
-      spool.flush = true;
-      clients.billing = {
-        meshId = "aaaaaaaaaaaa";
-        psk = {sopsFile = ./billing-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-        senders = ["example.com"];
-      };
-      capture = {
-        mode = "local";
-        meshId = "bbbbbbbbbbbb";
-        psk = {sopsFile = ./mailpit.enc.json; key = "psk"; generate.wireguard.psk = true;};
-        port = 1025;
-      };
-    };
-  };
+# nix/role/inbox/flake-module.nix
+idr.meta.roles.inbox.mailId = "eeeeeeeeeeee";
+idr.meta.roles.inbox.inboxId = "bbbbbbbbbbbb";
 
-  disko.devices.zpool.p1.datasets.inbox.type = "zfs_fs";
-  system.services.inbox = {
-    imports = [config.system.services.mail.idr.kumomta.capture.module];
-    idr.dataDirs.default = {path = "/p1/inbox"; requiredMount = true;};
-    idr.mailpit = {
-      httpPort = 8025;
-      retention = {maxAge = "30d"; maxMessages = 100000;};
+# nix/role/inbox/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+system.services."mail-${meta.id}" = {
+  imports = [top.inputs.idr.modules.service.kumomta];
+  idr.mesh.id = meta.mailId;
+  idr.kumomta = {
+    hostname = "mail.internal";
+    spool.flush = true;
+    clients.billing = {
+      meshId = top.self.idr.meta.roles.billing.billingId;
+      psk = {sopsFile = ./billing-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+      senders = ["example.com"];
+    };
+    capture = {
+      mode = "local";
+      meshId = meta.inboxId;
+      psk = {sopsFile = ./mailpit.enc.json; key = "psk"; generate.wireguard.psk = true;};
+      port = 1025;
     };
   };
-}
+};
+
+disko.devices.zpool.p1.datasets."inbox-${meta.id}".type = "zfs_fs";
+system.services."inbox-${meta.id}" = {
+  imports = [config.system.services."mail-${meta.id}".idr.kumomta.capture.module];
+  idr.dataDirs.default = {path = "/p1/inbox-${meta.id}"; requiredMount = true;};
+  idr.mailpit = {
+    httpPort = 8025;
+    retention = {maxAge = "30d"; maxMessages = 100000;};
+  };
+};
 ```
 
 For normal delivery with a copy in the same inbox, add this to the
@@ -432,10 +444,10 @@ public gateway in [A gateway and its clients](#a-gateway-and-its-clients),
 keeping its MX or provider configuration.
 
 ```nix
-# In the mail role
-system.services.mail.idr.kumomta.capture = {
+# nix/role/mail/nixos-module.nix, in the mail service
+idr.kumomta.capture = {
   mode = "copy";
-  meshId = "bbbbbbbbbbbb";
+  meshId = top.self.idr.meta.roles.inbox.inboxId;
   psk = {sopsFile = ./mailpit.enc.json; key = "psk"; generate.wireguard.psk = true;};
 };
 ```
@@ -448,17 +460,18 @@ edits and DKIM signing. Leave `deferred_queue` and `deferred_spool` off,
 including in the listener's `peer` and `via` blocks.
 
 Import `capture.module` from just one replica. On another machine use
-`top.self.nixosConfigurations.mx1.config.system.services.mail.idr.kumomta.capture.module`.
+`top.self.nixosConfigurations.mx1.config.system.services."mail-${top.self.idr.meta.roles.mail.id}".idr.kumomta.capture.module`.
 It runs `modules.service.mailpit`, sets the SMTP port and allows the gateway
 mesh ID to submit. Keep one writer for the SQLite database. Without a data
 directory mapping, Impermanence preserves the service's state. For a
-[Ceph RBD mount](../ceph/README.md#clients) supplied at `/srv/mail`, replace
-the ZFS dataset and mapping with this mapping.
+[Ceph RBD mount](../ceph/README.md#clients) supplied at
+`/srv/mail-<role-id>`, replace the ZFS dataset and mapping with this mapping.
 
 ```nix
-system.services.inbox.idr.dataDirs.default = {
-  path = "/srv/mail/inbox";
-  requiredMount = "/srv/mail";
+# nix/role/inbox/nixos-module.nix, in the inbox service
+idr.dataDirs.default = {
+  path = "/srv/mail-${meta.id}/inbox";
+  requiredMount = "/srv/mail-${meta.id}";
 };
 ```
 
@@ -469,7 +482,7 @@ Size storage for the retained volume including attachments, SQLite's
 write-ahead log and space to reclaim deleted pages. Give the inbox and
 gateway spools separate capacity so a full inbox cannot fill a spool.
 
-Monitor `idr-kumomta mail queue-summary` on each replica. While Mailpit is
+Monitor `idr-kumomta mail-<role-id> queue-summary` on each replica. While Mailpit is
 down, the `idr-capture.invalid` queue retries independently and grows on
 each gateway until delivery resumes or copies reach KumoMTA's default
 queue age of seven days. A full spool can stop acceptance. An SMTP retry
@@ -483,17 +496,21 @@ or external delivery resumes. Drain the capture queue before removing
 follows normal delivery and queued copies stay off external routes.
 To keep browsing the stored mail after removing capture, replace the
 `capture.module` import with `top.inputs.idr.modules.service.mailpit`
-and set `idr.mesh.id` to the inbox's existing ID.
+and set `idr.mesh.id = meta.inboxId;`.
 
 ### Inbox access
 
 HTTP is closed by default. Without OIDC, grant only trusted mesh peers
 access to the entire Mailpit UI and API. In this example the viewer imports
 the inbox's [peer module](../mesh/README.md) and opens
-`http://bbbbbbbbbbbb.mesh:8025/`.
+`http://<id>.mesh:8025/`, with the inbox's ID.
 
 ```nix
-system.services.inbox.idr.mesh.peers."cccccccccccc" = {
+# nix/role/viewer/flake-module.nix
+idr.meta.roles.viewer.viewerId = "cccccccccccc";
+
+# nix/role/inbox/nixos-module.nix, in the inbox service
+idr.mesh.peers.${top.self.idr.meta.roles.viewer.viewerId} = {
   psk = {sopsFile = ./viewer.enc.json; key = "psk"; generate.wireguard.psk = true;};
   inbound.mailpit = {proto = "tcp"; port = 8025;};
 };
@@ -505,33 +522,31 @@ that selects TLS chains by server name. Here the ingress already serves
 hosts. Only the ingress gets HTTP access.
 
 ```nix
-# In the inbox role
-system.services.inbox = {
-  idr.envoy.gateways.public = {
-    id = "444444444444";
-    psk = {sopsFile = ./ingress.enc.json; key = "psk"; generate.wireguard.psk = true;};
-    ingress.tlsListeners = ["https"];
+# nix/role/inbox/nixos-module.nix, in the inbox service
+idr.envoy.gateways.public = {
+  id = top.self.idr.meta.roles.ingress.ingressId;
+  psk = {sopsFile = ./ingress.enc.json; key = "psk"; generate.wireguard.psk = true;};
+  ingress.tlsListeners = ["https"];
+};
+idr.mailpit.oidc = {
+  gateway = "public";
+  host = "mail.example.com";
+  issuer = "https://auth.example.com";
+  clientId = "mailpit";
+  clientSecret = {sopsFile = ./mailpit-oidc.enc.json; key = "client";};
+  cookieSecret = {
+    sopsFile = ./mailpit-oidc.enc.json;
+    key = "cookie";
+    generate.random.bytes = 32;
+    rotate = null;
   };
-  idr.mailpit.oidc = {
-    gateway = "public";
-    host = "mail.example.com";
-    issuer = "https://auth.example.com";
-    clientId = "mailpit";
-    clientSecret = {sopsFile = ./mailpit-oidc.enc.json; key = "client";};
-    cookieSecret = {
-      sopsFile = ./mailpit-oidc.enc.json;
-      key = "cookie";
-      generate.random.bytes = 32;
-      rotate = null;
-    };
-    readGroups = ["staff"];
-    writeGroups = ["admins"];
-  };
+  readGroups = ["staff"];
+  writeGroups = ["admins"];
 };
 
-# In the ingress role
-system.services.ingress.imports = [
-  top.self.nixosConfigurations.inbox.config.system.services.inbox.idr.envoy.gateways.public.module
+# In the ingress service
+imports = [
+  top.self.nixosConfigurations.inbox.config.system.services."inbox-${top.self.idr.meta.roles.inbox.id}".idr.envoy.gateways.public.module
 ];
 ```
 
@@ -548,7 +563,8 @@ paths differ from Authelia's. Register the client with the digest of its
 secret and include groups in its ID tokens.
 
 ```nix
-system.services.auth.idr.authelia.settings.identity_providers.oidc = {
+# In the auth service
+idr.authelia.settings.identity_providers.oidc = {
   claims_policies.mailpit.id_token = ["groups"];
   clients = [{
     client_id = "mailpit";
@@ -577,7 +593,7 @@ Enable the role on several machines, or declare the service under several
 names on one, with rolling restarts:
 
 ```nix
-# nix/role/mail/nixos-module.nix, in system.services.mail
+# nix/role/mail/nixos-module.nix, in the mail service
 idr.mesh.rolling.enable = true;
 ```
 
@@ -588,7 +604,7 @@ A deployment restarts instances by turns. Each has its own spool and
 throttles. Queued mail stays on the disk of the instance that accepted it.
 
 With [Ceph](../ceph/README.md), give each VM its own RBD image as the
-persistent disk holding `/p1/mail`. To replace a failed VM, ensure it can
+persistent disk holding `/p1/mail-<role-id>`. To replace a failed VM, ensure it can
 no longer write to the image, then attach that same disk to its replacement.
 The disk carries the generated name and the spool. KumoMTA resumes delivery
 when it starts. Each image needs a single writer.
@@ -601,22 +617,30 @@ to the receiving domains' MX records if it has its own name.
 A stopped instance keeps its queued mail until it runs again. Before you
 remove one for good, let it deliver what it holds. Remove its MX record
 or its addresses from the shared name, and make it refuse new mail on
-that machine:
+that machine, with an option of the role:
 
 ```nix
-# nix/machine/mail-2/configuration.nix
-system.services.mail.idr.kumomta.policy = ''
+# nix/role/mail/nixos-module.nix, in options.idr.roles.${meta.name}
+retire = lib.mkEnableOption "refusing new mail, before this machine's instance is removed";
+
+# In the mail service
+idr.kumomta.policy = lib.mkIf cfg.retire ''
   kumo.on('smtp_server_connection_accepted', function()
     kumo.reject(421, '4.3.2 this instance retires, try another')
   end)
 '';
 ```
 
+```nix
+# nix/machine/mail-2/configuration.nix
+idr.roles.${top.self.idr.meta.roles.mail.name}.retire = true;
+```
+
 Applications retry, and reach another instance in time. Once
-`idr-kumomta mail queue-summary` shows nothing queued there, disable the role
-on the machine and remove these lines. Mail that a remote site keeps deferring
+`idr-kumomta mail-<role-id> queue-summary` shows nothing queued there, disable the role
+on the machine and remove this line. Mail that a remote site keeps deferring
 stays queued until its `max_age`, a week by default;
-`idr-kumomta mail bounce --everything --reason retired` gives it up sooner.
+`idr-kumomta mail-<role-id> bounce --everything --reason retired` gives it up sooner.
 
 ### Outside the mesh
 
@@ -625,34 +649,33 @@ For direct internet delivery, give the gateway DNS and routes for SMTP and
 MTA-STS. Omit them for an isolated gateway.
 
 ```nix
-top: {...}: {
-  idr.network.namespaces = {mail = {}; inbox = {};};
-  system.services.mail = {
-    imports = [top.inputs.idr.modules.service.kumomta];
-    idr.dataDirs.default = {path = "/persist/mail"; requiredMount = "/persist";};
-    idr.network = {
-      join = "mail";
-      dns.upstream = "physical";
-      links.physical.routes = top.idr-lib.uplinkRoutes {
-        smtp = {proto = "tcp"; port = 25;};
-        mta-sts = {proto = "tcp"; port = 443;};
-      };
+# nix/role/mail/nixos-module.nix, in place of the mail service above
+idr.network.namespaces = {"mail-${meta.id}" = {}; "inbox-${meta.id}" = {};};
+system.services."mail-${meta.id}" = {
+  imports = [top.inputs.idr.modules.service.kumomta];
+  idr.dataDirs.default = {path = "/persist/mail-${meta.id}"; requiredMount = "/persist";};
+  idr.network = {
+    join = "mail-${meta.id}";
+    dns.upstream = "physical";
+    links.physical.routes = top.idr-lib.uplinkRoutes {
+      smtp = {proto = "tcp"; port = 25;};
+      mta-sts = {proto = "tcp"; port = 443;};
     };
-    idr.kumomta.hostname = "mx1.example.com";
   };
-  system.services.inbox = {
-    imports = [top.inputs.idr.modules.service.mailpit];
-    idr.dataDirs.default = {path = "/persist/inbox"; requiredMount = "/persist";};
-    idr.network.join = "inbox";
-  };
-}
+  idr.kumomta.hostname = "mx1.example.com";
+};
+system.services."inbox-${meta.id}" = {
+  imports = [top.inputs.idr.modules.service.mailpit];
+  idr.dataDirs.default = {path = "/persist/inbox-${meta.id}"; requiredMount = "/persist";};
+  idr.network.join = "inbox-${meta.id}";
+};
 ```
 
 With `idr.kumomta.tsa.enable`, map `idr.dataDirs.tsa` to a separate
 directory on the same persistent mount. Only trusted programs should
-share these namespaces. In `mail`, loopback permits SMTP relay on port 25
-and administration on port 8000. In `inbox`,
-submit directly to Mailpit on port 1025 and browse the inbox on port 8025.
+share these namespaces. In `mail-<role-id>`, loopback permits SMTP relay on
+port 25 and administration on port 8000. In `inbox-<role-id>`, submit
+directly to Mailpit on port 1025 and browse the inbox on port 8025.
 The gateway's named clients, DKIM signing for them, Twilio delivery,
 `capture` and the inbox's OIDC ingress use the mesh.
 
@@ -691,9 +714,9 @@ for `example.com.`. For several zones select the entries belonging to
 each zone by name, such as `mail.idr.dns.records."s1._domainkey.example.com"`.
 
 ```nix
-# In the DNS role
-system.services.dns.idr.pdns.provision.zones."example.com.".imports = let
-  mail = top.self.nixosConfigurations.mail-1.config.system.services.mail;
+# In the dns service
+idr.pdns.provision.zones."example.com.".imports = let
+  mail = top.self.nixosConfigurations.mail-1.config.system.services."mail-${top.self.idr.meta.roles.mail.id}";
 in lib.attrValues mail.idr.dns.records;
 ```
 
@@ -708,12 +731,12 @@ The role installs `idr-kumomta`, which runs KumoMTA's
 machine, by the name of its service. Run it as root:
 
 ```console
-# idr-kumomta mail queue-summary
-# idr-kumomta mail bounce --domain example.org --reason "domain retired"
+# idr-kumomta mail-<role-id> queue-summary
+# idr-kumomta mail-<role-id> bounce --domain example.org --reason "domain retired"
 ```
 
 kumod writes its logs as zstd-compressed JSON lines, a file per segment, in
-the `logs` directory of its data, as `/p1/mail/data/logs`; read them with
+the `logs` directory of its data, as `/p1/mail-<role-id>/data/logs`; read them with
 `zstdcat`.
 
 Rotate a DKIM key with a fresh selector.
@@ -728,8 +751,8 @@ Rotate a DKIM key with a fresh selector.
    the old TXT set explicitly in that deployment if you own the whole set.
 
    ```nix
-   # In the DNS role
-   system.services.dns.idr.pdns.provision.zones."example.com.".rrsets."s1._domainkey.example.com.".TXT.mode = "retire";
+   # In the dns service
+   idr.pdns.provision.zones."example.com.".rrsets."s1._domainkey.example.com.".TXT.mode = "retire";
    ```
 
    Remove the retirement declaration once every authority has dropped

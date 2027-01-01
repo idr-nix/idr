@@ -8,20 +8,26 @@ at least 4 CPU cores and 16 GiB of memory for rendering.
 
 ### Connect a Grafana role
 
-Give the renderer its own [mesh ID](../mesh/README.md). This example
-uses the ID of the [three Grafana replicas](../grafana/README.md#three-replicas)
+Give the renderer its own [mesh ID](../mesh/README.md) in its role's
+[metadata](../../docs/mk-role.md#role-metadata). This example uses the ID of
+the [three Grafana replicas](../grafana/README.md#three-replicas)
 for the client. Give the renderer and those replicas access to the
 [shared SOPS file](../../docs/mk-role.md).
 
 ```nix
+# nix/role/renderer/flake-module.nix
+idr.meta.roles.renderer.rendererId = "9a9a9a9a9a9d";
+```
+
+```nix
 # In the renderer role on render-1
-system.services.renderer = {
+system.services."renderer-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.grafana-image-renderer];
-  idr.mesh.id = "9a9a9a9a9a9d";
+  idr.mesh.id = meta.rendererId;
   idr.grafana-image-renderer = {
     port = 8081;
     clients.dash = {
-      meshId = "9a9a9a9a9a9a";
+      meshId = top.self.idr.meta.roles.grafana.grafanaId;
       psk = {sopsFile = ./renderer.enc.json; key = "psk"; generate.wireguard.psk = true;};
       token = {sopsFile = ./renderer.enc.json; key = "token"; generate.password.length = 64;};
     };
@@ -54,16 +60,12 @@ Use a separate token for each Grafana installation. Grafana also uses the
 token to sign render sessions.
 
 ```nix
-# In the Grafana role
-system.services.grafana = {config, ...}: {
-  imports = [
-    top.inputs.idr.modules.service.grafana
-    top.self.nixosConfigurations.render-1.config.system.services.renderer.idr.grafana-image-renderer.clients.dash.module
-    # ... existing database client
-  ];
-  idr.mesh.id = "9a9a9a9a9a9a";
-  # ... existing Grafana settings
-};
+# In the grafana service
+imports = [
+  top.inputs.idr.modules.service.grafana
+  top.self.nixosConfigurations.render-1.config.system.services."renderer-${top.self.idr.meta.roles.renderer.id}".idr.grafana-image-renderer.clients.dash.module
+  # ... existing database client
+];
 ```
 
 After deployment, open a saved panel's menu in Grafana, choose
@@ -73,21 +75,24 @@ and check that the PNG shows the panel's data.
 ### In a private namespace
 
 For the [single Grafana instance](../grafana/README.md#single-instance)
-in the `charts` namespace, add the renderer there and give both services
-the same token. Include Grafana's subpath in `callback_url` if it serves one.
+in the `charts-<role-id>` namespace, add the renderer there and give both
+services the same token. Include Grafana's subpath in `callback_url` if it
+serves one.
 
 ```nix
-# In the Grafana role, alongside the single instance
-idr.secrets.render = {sopsFile = ./renderer.enc.json; key = "token"; generate.password.length = 64;};
-system.services.renderer = {
+# In the Grafana role, with the single instance
+idr.secrets."render-${meta.id}" = {sopsFile = ./renderer.enc.json; key = "token"; generate.password.length = 64;};
+system.services."renderer-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.grafana-image-renderer];
-  idr.network.join = "charts";
-  idr.grafana-image-renderer.settings.server.auth-token = [config.idr.secrets.render];
+  idr.network.join = "charts-${meta.id}";
+  idr.grafana-image-renderer.settings.server.auth-token = [config.idr.secrets."render-${meta.id}"];
 };
-system.services.grafana.idr.grafana.settings.rendering = {
+
+# In the grafana service. Here config is the machine's.
+idr.grafana.settings.rendering = {
   server_url = "http://127.0.0.1:8081/render";
   callback_url = "http://127.0.0.1:3000/";
-  renderer_token = config.idr.secrets.render;
+  renderer_token = config.idr.secrets."render-${meta.id}";
 };
 ```
 

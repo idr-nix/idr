@@ -1,4 +1,6 @@
 top: {lib, ...}: {
+  imports = top.idr-lib.importApplyAll top [./checks/discovery.nix];
+
   perSystem = {
     pkgs,
     system,

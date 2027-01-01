@@ -17,10 +17,10 @@ top: {
   unit = config.systemd.unitName;
   # The dynamic user, which names the state directory too, of at most 31
   # characters, as user names are.
-  instance =
-    if builtins.match "[A-Za-z0-9_-]{1,23}" unit != null
-    then "step-ca-${unit}"
-    else "step-ca-${builtins.substring 0 16 (builtins.hashString "sha256" unit)}";
+  instance = top.idr-lib.boundedName {
+    prefix = "step-ca-";
+    name = unit;
+  };
   state = "/var/lib/${instance}";
 
   isObject = value: lib.isAttrs value && !(value ? outPath) && !(isSecret value);

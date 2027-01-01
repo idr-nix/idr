@@ -12,24 +12,23 @@ configured runtime. Change its settings under
 ### Configure a runtime
 
 ```nix
-# In the role's NixOS module
-top: {config, ...}: {
-  disko.devices.zpool.p1.datasets.jobs.type = "zfs_fs";
-  system.services.jobs = {
-    imports = [top.inputs.idr.modules.service.containerd];
-    idr.network.placement = "root";
-    idr.dataDirs.default = {path = "/p1/jobs"; requiredMount = true;};
-    idr.containerd = {
-      metricsPort = 16627;
-      settings.debug.level = "warn";
-    };
+# nix/role/jobs/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+disko.devices.zpool.p1.datasets."jobs-${meta.id}".type = "zfs_fs";
+system.services."jobs-${meta.id}" = {
+  imports = [top.inputs.idr.modules.service.containerd];
+  idr.network.placement = "root";
+  idr.dataDirs.default = {path = "/p1/jobs-${meta.id}"; requiredMount = true;};
+  idr.containerd = {
+    metricsPort = 16627;
+    settings.debug.level = "warn";
   };
-  environment.systemPackages = [config.system.services.jobs.idr.containerd.package];
-}
+};
+environment.systemPackages = [config.system.services."jobs-${meta.id}".idr.containerd.package];
 ```
 
-As root, run `ctr -a /run/jobs/containerd.sock -n jobs`. In Nix, take the
-socket from `config.system.services.jobs.idr.containerd.paths.socket`. When
+As root, run `ctr -a /run/jobs-<role-id>/containerd.sock -n jobs`. In Nix, take
+the socket from
+`config.system.services."jobs-${meta.id}".idr.containerd.paths.socket`. When
 several runtimes run native tasks, give each its own containerd namespace
 or cgroup paths.
 
@@ -41,9 +40,9 @@ Private values can be [runtime secrets](../secrets/README.md#use-a-secret).
 need different ports. See [service placement](../network/README.md#place-a-service)
 for the choice of namespace.
 
-Images, snapshots and containers are in `/var/lib/jobs`, which persists
-across reboots by default. The example places them on a ZFS dataset through
-a [data directory](../systemd/README.md#data-directories-of-modular-services).
+Images, snapshots and containers are in `/var/lib/jobs-<role-id>`, which
+persists across reboots by default. The example places them on a ZFS dataset
+through a [data directory](../systemd/README.md#data-directories-of-modular-services).
 Choose a snapshotter that supports the filesystem. If you set its
 `root_path` to a directory elsewhere, make that directory persistent too.
 
@@ -56,25 +55,23 @@ yourself. This runtime joins the network of the existing mesh service
 pause image.
 
 ```nix
-# In the role's NixOS module
-top: {pkgs, ...}: {
-  system.services.runtime = {
-    imports = with top.inputs.idr.modules.service; [containerd containerd-images];
-    idr.network.join = "node";
-    idr.containerd = {
-      cri.enable = true;
-      settings.plugins."io.containerd.cri.v1.runtime".cni.bin_dirs =
-        ["/run/node/cni/bin" "${pkgs.cni-plugins}/bin"];
-    };
+# In the workers role, whose module takes pkgs as an argument
+system.services."runtime-${meta.id}" = {
+  imports = with top.inputs.idr.modules.service; [containerd containerd-images];
+  idr.network.join = "node-${meta.id}";
+  idr.containerd = {
+    cri.enable = true;
+    settings.plugins."io.containerd.cri.v1.runtime".cni.bin_dirs =
+      ["/run/node-${meta.id}/cni/bin" "${pkgs.cni-plugins}/bin"];
   };
-}
+};
 ```
 
-The network provider writes its CNI configuration to `/etc/cni/runtime` and
-its plugins to `/run/node/cni/bin`. Let the provider rotate its own
-credentials. Device specifications (CDI) go in `/etc/containerd/runtime/cdi`
-or `/run/runtime/cdi`. Run `crictl exec` and other streaming clients in the
-runtime's network namespace.
+The network provider writes its CNI configuration to
+`/etc/cni/runtime-<role-id>` and its plugins to `/run/node-<role-id>/cni/bin`.
+Let the provider rotate its own credentials. Device specifications (CDI) go in
+`/etc/containerd/runtime-<role-id>/cdi` or `/run/runtime-<role-id>/cdi`. Run
+`crictl exec` and other streaming clients in the runtime's network namespace.
 
 CRI pulls images from every registry it reaches. To limit it, declare the
 [registries](../containerd-images/README.md#pull-images-from-a-registry) and
@@ -140,13 +137,9 @@ resources of the CNI provider that the cleanup needs in `triggers`, so that
 replacing them also requires a drain.
 
 ```nix
-# In the role's NixOS module
-{pkgs, ...}: {
-  system.services.runtime.idr = {
-    containerd.admissionCheck = ["${pkgs.coreutils}/bin/test" "-f" "/run/node/paused"];
-    drain.triggers = ["/run/node/cni.sock"];
-  };
-}
+# In the runtime service
+idr.containerd.admissionCheck = ["${pkgs.coreutils}/bin/test" "-f" "/run/node-${meta.id}/paused"];
+idr.drain.triggers = ["/run/node-${meta.id}/cni.sock"];
 ```
 
 See [services with surviving workers](../systemd/README.md#services-with-surviving-workers)

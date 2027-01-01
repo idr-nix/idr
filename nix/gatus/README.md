@@ -14,18 +14,24 @@ history from PostgreSQL.
 This role checks the public checkout API once a minute. A response must
 have status 200 and arrive in under 500 milliseconds. An [Envoy egress](../envoy/README.md#gateways)
 with uplink DNS forwards both the probe and the connection to the external
-database. Use the mesh IDs of the two services for `statusId` and `egressId`.
+database. The role declares the monitor's mesh ID in its
+[metadata](../../docs/mk-role.md#role-metadata).
+
+```nix
+# nix/role/status/flake-module.nix
+idr.meta.roles.status.statusId = "5a5a5a5a5a5a";
+```
 
 ```nix
 # In the status role
-system.services.status = {
+system.services."status-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.gatus];
   idr.mesh = {
-    id = statusId;
+    id = meta.statusId;
     singleton.enable = true;
   };
   idr.envoy.gateways.outbound = {
-    id = egressId;
+    id = top.self.idr.meta.roles.egress.egressId;
     psk = {sopsFile = ./outbound.enc.json; key = "psk"; generate.wireguard.psk = true;};
     egress.hosts = ["api.example.com:443" "db.example.com:5432"];
   };
@@ -49,17 +55,15 @@ system.services.status = {
   };
 };
 
-# In the egress role
-system.services.egress = {
-  imports = [
-    top.self.nixosConfigurations.status1.config.system.services.status.idr.envoy.gateways.outbound.module
-  ];
-  idr.network = {
-    dns.upstream = "physical";
-    links.physical.routes = top.idr-lib.uplinkRoutes {
-      api = {proto = "tcp"; port = 443;};
-      database = {proto = "tcp"; port = 5432;};
-    };
+# In the egress service
+imports = [
+  top.self.nixosConfigurations.status1.config.system.services."status-${top.self.idr.meta.roles.status.id}".idr.envoy.gateways.outbound.module
+];
+idr.network = {
+  dns.upstream = "physical";
+  links.physical.routes = top.idr-lib.uplinkRoutes {
+    api = {proto = "tcp"; port = 443;};
+    database = {proto = "tcp"; port = 5432;};
   };
 };
 ```
@@ -89,16 +93,21 @@ interface. The [peer grant](../mesh/README.md#firewall) allows probes from
 `status`. Importing the check alone grants no access.
 
 ```nix
+# nix/role/worker/flake-module.nix
+idr.meta.roles.worker.workerId = "6b6b6b6b6b6b";
+```
+
+```nix
 # In the worker role
-system.services.worker = {config, ...}: {
+system.services."worker-${meta.id}" = {config, ...}: {
   # ... the worker process
   imports = [top.inputs.idr.modules.service.gatus-endpoints];
-  idr.mesh.id = workerId;
+  idr.mesh.id = meta.workerId;
   idr.mesh.healthChecks.ready.http = {
     port = 8081;
     path = "/health";
   };
-  idr.mesh.peers.${statusId} = {
+  idr.mesh.peers.${top.self.idr.meta.roles.status.statusId} = {
     psk = {sopsFile = ./status-worker.enc.json; key = "psk"; generate.wireguard.psk = true;};
     inbound.health = {proto = "tcp"; inherit (config.idr.mesh.healthChecks.ready.http) port;};
   };
@@ -112,19 +121,19 @@ system.services.worker = {config, ...}: {
   };
 };
 
-# In the status role
-system.services.status.imports = let
-  worker = top.self.nixosConfigurations.worker1.config.system.services.worker;
+# In the status service
+imports = let
+  worker = top.self.nixosConfigurations.worker1.config.system.services."worker-${top.self.idr.meta.roles.worker.id}";
 in [
   worker.idr.gatus-endpoints.queue.module
-  worker.idr.mesh.peers.${statusId}.module
+  worker.idr.mesh.peers.${meta.statusId}.module
 ];
 ```
 
-Import the check from one replica. Gatus probes `<workerId>.mesh` and
-measures the service through a ready instance. A loopback-only listener
-cannot serve this probe. For HTTPS, the certificate must cover the name
-Gatus uses.
+Import the check from one replica. Gatus probes `<id>.mesh`, with the
+worker's ID, and measures the service through a ready instance. A
+loopback-only listener cannot serve this probe. For HTTPS, the certificate
+must cover the name Gatus uses.
 
 `healthCheck` reuses the port and timeout for HTTP, TCP or overall gRPC
 health. HTTP also reuses the path, TLS and expected status, without
@@ -143,23 +152,21 @@ an existing [Envoy ingress](../envoy/README.md#gateways), configure the
 ingress's HTTPS listener with a certificate for the domain.
 
 ```nix
-# In the status role
-system.services.status = {
-  idr.envoy.gateways.public = {
-    id = ingressId;
-    psk = {sopsFile = ./ingress.enc.json; key = "psk"; generate.wireguard.psk = true;};
-    ingress.tlsListeners = ["https"];
-  };
-  idr.gatus.ingress = {
-    domain = "status.example.com";
-    gateways = ["public"];
-    access = "public";
-  };
+# In the status service
+idr.envoy.gateways.public = {
+  id = top.self.idr.meta.roles.ingress.ingressId;
+  psk = {sopsFile = ./ingress.enc.json; key = "psk"; generate.wireguard.psk = true;};
+  ingress.tlsListeners = ["https"];
+};
+idr.gatus.ingress = {
+  domain = "status.example.com";
+  gateways = ["public"];
+  access = "public";
 };
 
-# In the ingress role
-system.services.ingress.imports = [
-  top.self.nixosConfigurations.status1.config.system.services.status.idr.envoy.gateways.public.module
+# In the ingress service
+imports = [
+  top.self.nixosConfigurations.status1.config.system.services."status-${top.self.idr.meta.roles.status.id}".idr.envoy.gateways.public.module
 ];
 ```
 
@@ -174,16 +181,19 @@ requests and keeps `/metrics` and `/health` private.
 
 On the mesh, omit `singleton.enable`. To monitor an application outside
 the mesh, put both services in a [private namespace](../network/README.md#place-a-service).
-Here Gatus keeps its SQLite database under `/persist/status`.
+Here Gatus keeps its SQLite database under `/persist/status-<role-id>`.
 
 ```nix
-# In a role on a machine with /persist
-idr.network.namespaces.shop = {};
-system.services.checkout.idr.network.join = "shop";
-system.services.status = {
+# In the shop role, on a machine with /persist
+idr.network.namespaces."shop-${meta.id}" = {};
+system.services."checkout-${meta.id}" = {
+  # ... the application
+  idr.network.join = "shop-${meta.id}";
+};
+system.services."status-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.gatus];
-  idr.network.join = "shop";
-  idr.dataDirs.default = {path = "/persist/status"; requiredMount = "/persist";};
+  idr.network.join = "shop-${meta.id}";
+  idr.dataDirs.default = {path = "/persist/status-${meta.id}"; requiredMount = "/persist";};
   idr.gatus.settings = {
     storage.type = "sqlite";
     endpoints = [{
@@ -242,8 +252,8 @@ before restarting.
 
 To add a standby, enable the same role on another VM. To replace a machine,
 add its replacement first. Before retiring a candidate, stop
-`idr-mesh-netns@status.service` on it, check
-`systemctl is-active idr-mesh-active@status.target` on the new owner,
+`idr-mesh-netns@status-<role-id>.service` on it, check
+`systemctl is-active idr-mesh-active@status-<role-id>.target` on the new owner,
 then disable the old role. Keep the database.
 
 With [monitoring](../../docs/monitoring.md), the collector scrapes

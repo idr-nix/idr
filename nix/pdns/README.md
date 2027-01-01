@@ -12,16 +12,23 @@ Give the DNS user a dedicated, empty database. This example uses an
 [Envoy egress](../envoy/README.md#gateways) to reach an external database
 with a publicly trusted TLS certificate. The egress must be able to
 resolve `db.example.net` independently of the zones this role serves.
+The role declares its service's mesh ID in its
+[metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-# In the DNS role, dnsId and egressId are the services' mesh IDs.
-system.services.dns = {
+# nix/role/dns/flake-module.nix
+idr.meta.roles.dns.dnsId = "aaaaaaaaaaaa";
+```
+
+```nix
+# In the dns role
+system.services."dns-${meta.id}" = {
   imports = [
     top.inputs.idr.modules.service.pdns
     top.inputs.idr.modules.service.envoy-gateways
   ];
   idr.mesh = {
-    id = dnsId;
+    id = meta.dnsId;
     rolling.enable = true;
   };
   idr.network.links.physical.publish = {
@@ -29,7 +36,7 @@ system.services.dns = {
     dns-tcp = {proto = "tcp"; port = 53; sources = top.idr-lib.allNetworks;};
   };
   idr.envoy.gateways.database = {
-    id = egressId;
+    id = top.self.idr.meta.roles.egress.egressId;
     psk = {sopsFile = ./egress.enc.json; key = "psk"; generate.wireguard.psk = true;};
     egress.hosts = ["db.example.net:5432"];
   };
@@ -61,16 +68,14 @@ system.services.dns = {
   };
 };
 
-# In the egress role
-system.services.egress = {
-  imports = [
-    top.self.nixosConfigurations.dns1.config.system.services.dns.idr.envoy.gateways.database.module
-  ];
-  idr.network = {
-    dns.upstream = "physical";
-    links.physical.routes = top.idr-lib.uplinkRoutes {
-      database = {proto = "tcp"; port = 5432;};
-    };
+# In the egress service, added to its imports and routes
+imports = [
+  top.self.nixosConfigurations.dns1.config.system.services."dns-${top.self.idr.meta.roles.dns.id}".idr.envoy.gateways.database.module
+];
+idr.network = {
+  dns.upstream = "physical";
+  links.physical.routes = top.idr-lib.uplinkRoutes {
+    database = {proto = "tcp"; port = 5432;};
   };
 };
 ```
@@ -84,17 +89,18 @@ omit the external database settings and egress. PostgreSQL identifies the
 service over the mesh without a database password.
 
 ```nix
-# In the PostgreSQL role
-system.services.db.idr.postgresql.clients.dns = {
-  meshId = dnsId;
+# In the db service, which runs PostgreSQL
+idr.postgresql.clients.dns = {
+  meshId = top.self.idr.meta.roles.dns.dnsId;
   psk = {sopsFile = ./dns.enc.json; key = "psk"; generate.wireguard.psk = true;};
 };
 
-# In the DNS role, alongside the zone declarations
-system.services.dns = {
-  imports = [top.self.nixosConfigurations.db1.config.system.services.db.idr.postgresql.clients.dns.module];
-  idr.pdns.postgresqlClient = "dns";
-};
+# In the dns service, alongside the zone declarations
+imports = [
+  top.inputs.idr.modules.service.pdns
+  top.self.nixosConfigurations.db1.config.system.services."db-${top.self.idr.meta.roles.db.id}".idr.postgresql.clients.dns.module
+];
+idr.pdns.postgresqlClient = "dns";
 ```
 
 Use [PowerDNS settings](https://doc.powerdns.com/authoritative/settings.html)
@@ -138,8 +144,8 @@ and follows [scheduled rotation](../../docs/key-rotation.md#generated-secrets),
 give the server and provisioner a single generated value.
 
 ```nix
-# In the DNS role
-system.services.dns.idr.pdns.settings.api-key = {
+# In the dns service
+idr.pdns.settings.api-key = {
   sopsFile = ./dns-api.enc.json;
   key = "api_key";
   generate.password = {};
@@ -175,20 +181,18 @@ which to publish. Entries for the same name and type combine additively
 when their TTLs agree.
 
 ```nix
-# In the checkout role, alongside the application process
-system.services.checkout = {
-  imports = [top.inputs.idr.modules.service.dns-records];
-  idr.dns.records.public = {
-    name = "checkout.example.com.";
-    type = "CNAME";
-    ttl = 300;
-    records = ["edge.example.net."];
-  };
+# In the checkout service, alongside the application process
+imports = [top.inputs.idr.modules.service.dns-records];
+idr.dns.records.public = {
+  name = "checkout.example.com.";
+  type = "CNAME";
+  ttl = 300;
+  records = ["edge.example.net."];
 };
 
-# In the DNS role
-system.services.dns.idr.pdns.provision.zones."example.com.".imports = [
-  top.self.nixosConfigurations.app1.config.system.services.checkout.idr.dns.records.public
+# In the dns service
+idr.pdns.provision.zones."example.com.".imports = [
+  top.self.nixosConfigurations.app1.config.system.services."checkout-${top.self.idr.meta.roles.checkout.id}".idr.dns.records.public
 ];
 ```
 
@@ -199,12 +203,12 @@ without a mesh ID. Keep its database on persistent storage. Add zone
 declarations as above or use the secondary configuration below.
 
 ```nix
-# In a role on a machine with /persist
-idr.network.namespaces.localdns = {};
-system.services.localdns = {
+# In the localdns role, on a machine with /persist
+idr.network.namespaces."localdns-${meta.id}" = {};
+system.services."localdns-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.pdns];
-  idr.network.join = "localdns";
-  idr.dataDirs.default = {path = "/persist/localdns"; requiredMount = "/persist";};
+  idr.network.join = "localdns-${meta.id}";
+  idr.dataDirs.default = {path = "/persist/localdns-${meta.id}"; requiredMount = "/persist";};
   idr.pdns.settings.launch = "gsqlite3";
 };
 ```
@@ -215,26 +219,25 @@ serve the last transferred copy during a database outage. Here the
 secondary's public address is `192.0.2.54`.
 
 ```nix
-# In the DNS role on both source servers
-system.services.dns.idr.pdns.settings.allow-axfr-ips = ["192.0.2.54"];
+# In the dns service on both source servers
+idr.pdns.settings.allow-axfr-ips = ["192.0.2.54"];
 
-# On the secondary, using the standalone server above
-system.services.localdns = let
-  primaries = ["192.0.2.53" "192.0.2.55"];
-  destinations = map (ip: "${ip}/32") primaries;
-in {
-  idr.network.links.physical.routes = top.idr-lib.uplinkRoutes {
-    refresh = {proto = "udp"; port = 53; inherit destinations;};
-    transfer = {proto = "tcp"; port = 53; inherit destinations;};
-  };
-  idr.pdns = {
-    settings.secondary = true;
-    settings.gsqlite3-dnssec = true;
-    settings.allow-notify-from = primaries;
-    provision.zones."example.com." = {
-      kind = "Slave";
-      inherit primaries;
-    };
+# In the let of the localdns role
+primaries = ["192.0.2.53" "192.0.2.55"];
+destinations = map (ip: "${ip}/32") primaries;
+
+# In the localdns service on the secondary
+idr.network.links.physical.routes = top.idr-lib.uplinkRoutes {
+  refresh = {proto = "udp"; port = 53; inherit destinations;};
+  transfer = {proto = "tcp"; port = 53; inherit destinations;};
+};
+idr.pdns = {
+  settings.secondary = true;
+  settings.gsqlite3-dnssec = true;
+  settings.allow-notify-from = primaries;
+  provision.zones."example.com." = {
+    kind = "Slave";
+    inherit primaries;
   };
 };
 ```
@@ -260,9 +263,11 @@ For a new signed zone, enable DNSSEC on the backend and ask PowerDNS
 to generate its keys in the database.
 
 ```nix
-# In the DNS role
+# In the dns role. The role module takes pkgs as an argument.
 environment.systemPackages = [pkgs.pdns];
-system.services.dns.idr.pdns = {
+
+# In the dns service
+idr.pdns = {
   settings.gpgsql-dnssec = true;
   provision.zones."example.com.".dnssec = true;
 };
@@ -279,8 +284,8 @@ With the service running, export the public DS records as root on a DNS
 machine.
 
 ```sh
-nsenter --target "$(systemctl show -P MainPID dns.service)" --mount --net \
-  --setuid=follow --setgid=follow -- pdnsutil --config-dir=/run/pdns-dns zone export-ds example.com.
+nsenter --target "$(systemctl show -P MainPID dns-<role-id>.service)" --mount --net \
+  --setuid=follow --setgid=follow -- pdnsutil --config-dir=/run/pdns-dns-<role-id> zone export-ds example.com.
 ```
 
 Check DNSKEY and signatures on every server before [publishing DS records](https://doc.powerdns.com/authoritative/dnssec/operational.html#publishing-a-ds)

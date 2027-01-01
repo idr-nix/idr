@@ -8,21 +8,27 @@ in this example talks to the gateway, room servers and Redis over the mesh.
 ### A bridge
 
 Declare `telephony` as a client of both LiveKit and its Redis service.
-Give both clients the mesh ID of the voice role. Here
+Give both clients the mesh ID of the `voice` service, which its role
+declares in its [metadata](../../docs/mk-role.md#role-metadata). Here
 [Valkey](../valkey/README.md#replicas-and-failover) runs Sentinel.
+
+```nix
+# nix/role/voice/flake-module.nix
+idr.meta.roles.voice.voiceId = "7c7c7c7c7c7c";
+```
 
 ```nix
 # nix/role/voice/nixos-module.nix
 top: {config, lib, ...}: let
-  inherit (lib.importJSON ./meta.json) id;
-  role = "voice-${id}";
-  media = top.self.nixosConfigurations.media-1.config.system.services.media;
-  database = top.self.nixosConfigurations.db1.config.system.services.database;
+  meta = top.self.idr.meta.roles.voice;
+  cfg = config.idr.roles.${meta.name};
+  media = top.self.nixosConfigurations.media-1.config.system.services."media-${top.self.idr.meta.roles.media.id}";
+  database = top.self.nixosConfigurations.db1.config.system.services."database-${top.self.idr.meta.roles.database.id}";
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${role}.enable = lib.mkEnableOption "the voice bridge";
-  config = lib.mkIf config.idr.roles.${role}.enable {
-    system.services.voice = {config, ...}: let
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the voice bridge";
+  config = lib.mkIf cfg.enable {
+    system.services."voice-${meta.id}" = {config, ...}: let
       lk = config.idr.livekit-client.telephony;
       db = config.idr.valkey-client.telephony;
       sip = config.idr.sip;
@@ -33,7 +39,7 @@ in {
         media.idr.livekit.clients.telephony.module
         database.idr.valkey.clients.telephony.module
       ];
-      idr.mesh.id = id;
+      idr.mesh.id = meta.voiceId;
       idr.livekit-sip = {
         replicas = {
           enable = true;
@@ -63,7 +69,7 @@ in {
           password = {sopsFile = ./gateway.enc.json; key = "password"; generate.password = {}; rotate = null;};
         };
         gateways.main = {
-          id = "bbbbbbbbbbbb"; # SIP gateway mesh ID.
+          id = top.self.idr.meta.roles.gateway.gatewayId;
           psk = {sopsFile = ./peer.enc.json; key = "psk"; generate.wireguard.psk = true;};
           trunks.provider = {
             host = "sip.provider.example";
@@ -77,10 +83,11 @@ in {
 }
 ```
 
-Enable `idr.roles."voice-<id>".enable` on each bridge machine. In the
-gateway service import the voice service's `idr.sip.gateways.main.module`.
-The gateway authenticates to the bridge as `gateway`. Keep carrier
-credentials in `idr.sip.gateways.main.trunks.provider.authentication`.
+Set `idr.roles.${top.self.idr.meta.roles.voice.name}.enable = true;` on each
+bridge machine. In the gateway service import the voice service's
+`idr.sip.gateways.main.module`. The gateway authenticates to the bridge as
+`gateway`. Keep carrier credentials in
+`idr.sip.gateways.main.trunks.provider.authentication`.
 
 Configure LiveKit's inbound trunk with the number and gateway credentials,
 and a dispatch rule selecting the room for each incoming call. Use the
@@ -114,11 +121,11 @@ ID, or set `idr.mesh.enable = false` to keep an ID. The bridge requests
 an IPv4 address for SIP discovery in that namespace.
 
 ```nix
-# In the voice role, with LiveKit and Redis listening on loopback in "voice".
-idr.network.namespaces.voice = {};
-system.services.bridge = {
+# In the voice role, with LiveKit and Redis listening on loopback in its voice namespace.
+idr.network.namespaces."voice-${meta.id}" = {};
+system.services."bridge-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.livekit-sip];
-  idr.network.join = "voice";
+  idr.network.join = "voice-${meta.id}";
   idr.livekit-sip.settings = {
     api_key = "telephony";
     api_secret = {sopsFile = ./voice.enc.json; key = "telephony";};

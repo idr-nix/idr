@@ -20,8 +20,8 @@ without the leading `--`, with one value per option. A secret supplies a file
 path.
 
 ```nix
-# In the worker role
-system.services.pool.services.cilium.idr.cilium = {
+# In the pool service of the workers role
+services.cilium.idr.cilium = {
   settings.enable-l7-proxy = true;
   metricsPort = 9962;
 };
@@ -54,22 +54,18 @@ rules apply. Every NodePort Service can use these addresses.
 
 On workers in the machine's physical namespace, the default NodePort range
 (`30000`–`32767`) overlaps the [mesh](../mesh/README.md) ports. Set one
-range for the cluster and give it to both the workers and the API servers.
-If they run in separate roles, share `ports` in the cluster declaration.
+range for the cluster on the API servers, and let the workers read it from
+there.
 
 ```nix
-# In a role that defines the worker pool and the API server api
-top: {lib, ...}: let
-  ports = ["28000" "29999"];
-in {
-  system.services = {
-    pool.services.cilium.idr.cilium.settings = {
-      nodeport-addresses = "192.168.10.0/24";
-      node-port-range = lib.concatStringsSep "," ports;
-    };
-    api.idr.kube-apiserver.flags.service-node-port-range = lib.concatStringsSep "-" ports;
-  };
-}
+# In the api service of the control role
+idr.kube-apiserver.flags.service-node-port-range = "28000-29999";
+
+# In the pool service of the workers role, with control as in the worker guide
+services.cilium.idr.cilium.settings = {
+  nodeport-addresses = "192.168.10.0/24";
+  node-port-range = lib.replaceStrings ["-"] [","] control."api-${roles.control.id}".idr.kube-apiserver.flags.service-node-port-range;
+};
 ```
 
 Health checks for external load balancers are off. With
@@ -91,71 +87,82 @@ or `"root"`, the agent shares the network with the rest of the machine:
 
 This example connects an existing [kubelet](../kubelet/README.md#use-your-own-runtime),
 `east-kubelet`, and [containerd](../containerd/README.md#serve-kubernetes-clients), `east-runtime`.
-The namespace `east` has a private interface and a route to the API that works
-before Pods have a network.
+The namespace of the mesh workload `east` has a private interface and a route
+to the API that works before Pods have a network.
 
 ```nix
 # In the machine configuration
 {
   idr.network.interfaces.fabric = {
-    namespace = "east";
+    namespace = "east-${top.self.idr.meta.roles.workers.id}";
     match.macAddress = "02:00:00:00:00:02";
     addresses = ["172.22.0.2/24"];
   };
   # Pod traffic from the other workers
-  idr.network.namespaces.east.firewall.uplinkInput = ''
+  idr.network.namespaces."east-${top.self.idr.meta.roles.workers.id}".firewall.uplinkInput = ''
     iifname "fabric" ip saddr { 172.22.0.3, 172.22.0.4 } udp dport 8472 accept
   '';
 }
 ```
 
 ```nix
-# In the role
-top: {config, pkgs, ...}: let
-  inherit (config.system.services.east-agent.idr.cilium) cni;
+# In the workers role
+top: {config, lib, pkgs, ...}: let
+  meta = top.self.idr.meta.roles.workers;
+  cfg = config.idr.roles.${meta.name};
+  inherit (config.system.services."east-agent-${meta.id}".idr.cilium) cni;
   worker = {
-    idr.network.join = "east";
-    idr.slice = {enable = true; name = "east";};
+    idr.network.join = "east-${meta.id}";
+    idr.slice = {enable = true; name = "east\\x2d${meta.id}";};
   };
 in {
-  system.services = {
-    east-agent = {
-      imports = [worker top.inputs.idr.modules.service.cilium-agent];
-      idr.cilium = {
-        nodeName = "east";
-        api = {
-          server = "https://10.203.0.1:6443";
-          tlsServerName = "api.example.org";
-          caFile = ./api-ca.pem;
-          client = {
-            cert = config.idr.secrets.agent-cert;
-            certKey = config.idr.secrets.agent-key;
+  # ... generated role declarations
+
+  config = lib.mkIf cfg.enable {
+    system.services = {
+      "east-agent-${meta.id}" = {
+        imports = [worker top.inputs.idr.modules.service.cilium-agent];
+        idr.cilium = {
+          nodeName = "east.${meta.eastId}.mesh";
+          api = {
+            server = "https://10.203.0.1:6443";
+            tlsServerName = "api.example.org";
+            caFile = ./api-ca.pem;
+            client = {
+              cert = {sopsFile = ./east-agent.enc.json; key = "cert";};
+              certKey = {sopsFile = ./east-agent.enc.json; key = "key";};
+            };
           };
+          settings = {
+            enable-ipv6 = false;
+            ipv4-node = "172.22.0.2";
+            k8s-require-ipv4-pod-cidr = true;
+            devices = "fabric";
+            direct-routing-device = "fabric";
+            routing-mode = "tunnel";
+            tunnel-protocol = "vxlan";
+            kube-proxy-replacement = true;
+            enable-bpf-masquerade = true;
+          };
+          # Succeeds once the Node is closed and its Pods are gone
+          drainCheck = ["${pkgs.coreutils}/bin/test" "-f" "/run/east-${meta.id}/drained"];
         };
-        settings = {
-          enable-ipv6 = false;
-          ipv4-node = "172.22.0.2";
-          k8s-require-ipv4-pod-cidr = true;
-          devices = "fabric";
-          direct-routing-device = "fabric";
-          routing-mode = "tunnel";
-          tunnel-protocol = "vxlan";
-          kube-proxy-replacement = true;
-          enable-bpf-masquerade = true;
+      };
+      "east-runtime-${meta.id}" = {
+        # ... its containerd settings. With the kubelet's mounts, write
+        # idr.sharedMounts = kl.runtimeMounts // {${cni.sharedMount}.target = "/run/cilium";};
+        imports = [worker];
+        idr.sharedMounts.${cni.sharedMount}.target = "/run/cilium";
+        idr.containerd.settings.plugins."io.containerd.cri.v1.runtime".cni = {
+          bin_dirs = cni.binDirs;
+          conf_dir = cni.confDir;
         };
-        # Succeeds once the Node is closed and its Pods are gone
-        drainCheck = ["${pkgs.coreutils}/bin/test" "-f" "/run/east/drained"];
+      };
+      "east-kubelet-${meta.id}" = {
+        # ... its kubelet settings
+        imports = [worker];
       };
     };
-    east-runtime = {
-      imports = [worker];
-      idr.sharedMounts.${cni.sharedMount}.target = "/run/cilium";
-      idr.containerd.settings.plugins."io.containerd.cri.v1.runtime".cni = {
-        bin_dirs = cni.binDirs;
-        conf_dir = cni.confDir;
-      };
-    };
-    east-kubelet.imports = [worker];
   };
 }
 ```
@@ -185,16 +192,18 @@ as peers of one another. Assign each Node a PodCIDR per family and an IPv4
 address that is unique in the cluster.
 
 ```nix
-# In the role
-top: {...}: {
-  system.services = {
-    # The mesh workload of the Node
-    west = {config, ...}: {
-      idr.mesh.firewall.input = ''
-        iifname "idr-mesh" ip6 saddr ${top.idr-lib.meshRange config.idr.mesh} udp dport 8472 accept
-      '';
-    };
-    west-agent.idr.cilium.settings = {
+# In the workers role
+system.services = {
+  # The mesh workload of the Node
+  "west-${meta.id}" = {config, ...}: {
+    # ... mesh ID and peers
+    idr.mesh.firewall.input = ''
+      iifname "idr-mesh" ip6 saddr ${top.idr-lib.meshRange config.idr.mesh} udp dport 8472 accept
+    '';
+  };
+  "west-agent-${meta.id}" = {
+    # ... as the agent above, in the network of west
+    idr.cilium.settings = {
       devices = "idr-mesh";
       direct-routing-device = "idr-mesh";
       routing-mode = "tunnel";
@@ -206,7 +215,7 @@ top: {...}: {
       enable-bpf-masquerade = true;
     };
   };
-}
+};
 ```
 
 Use this firewall rule in place of an `inbound` port, which does not cover all
@@ -220,23 +229,23 @@ broker on the machine, which runs Cilium's plugin for it. Workers with
 your own runtime, enable the broker on the agent:
 
 ```nix
-top: {config, ...}: let
-  inherit (config.system.services.east-agent.idr.cilium) broker;
+# In the east-agent service
+idr.cilium.broker = {
+  enable = true;
+  registration = "/run/east-worker-${meta.id}/worker.json";
+};
+
+# In the workers role. Starts containerd in a user namespace of its own.
+systemd.services."east-worker-${meta.id}" = let
+  inherit (config.system.services."east-agent-${meta.id}".idr.cilium) broker;
 in {
-  system.services.east-agent.idr.cilium.broker = {
-    enable = true;
-    registration = "/run/east-worker/worker.json";
-  };
-  # Starts containerd in a user namespace of its own.
-  systemd.services.east-worker = {
-    requires = [broker.worker.unit];
-    after = [broker.worker.unit];
-    # ...
-  };
-}
+  requires = [broker.worker.unit];
+  after = [broker.worker.unit];
+  # ...
+};
 ```
 
-The service `east-worker` has to:
+The service `east-worker-<role-id>` has to:
 
 1. Enter the Node's network namespace before it creates the user namespace.
 2. Bind `broker.worker.source` read-only at `broker.worker.target` in the
@@ -249,7 +258,7 @@ The service `east-worker` has to:
   "version": 1,
   "generation": "5f0c2a9e1b7d4c3a",
   "isolation": "userNamespace",
-  "namespaces": {"user": "/run/east-worker/user", "net": "/run/netns/idr-east"},
+  "namespaces": {"user": "/run/east-worker-<role-id>/user", "net": "/run/netns/idr-mesh-east-<role-id>"},
   "ids": {"root": {"uid": 524288, "gid": 524288}}
 }
 ```

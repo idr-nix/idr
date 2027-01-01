@@ -8,15 +8,20 @@ The browser requests it from imgproxy through [Envoy](../envoy/README.md#gateway
 
 Give imgproxy read access to the originals in `photos/catalog/`. In the
 [RustFS role](../rustfs/README.md#applications), add a client with its own
-policy and rotating keys. Use the mesh IDs of imgproxy and the ingress for
-`imagesId` and `ingressId`.
+policy and rotating keys. The images role declares imgproxy's mesh ID in its
+[metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-# In the storage role
-system.services.storage.idr.rustfs = {
+# nix/role/images/flake-module.nix
+idr.meta.roles.images.imagesId = "1a1a1a1a1a1a";
+```
+
+```nix
+# In the storage service
+idr.rustfs = {
   buckets.photos = {};
   clients.images = {
-    meshId = imagesId;
+    meshId = top.self.idr.meta.roles.images.imagesId;
     psk = {sopsFile = ./images.enc.json; key = "psk"; generate.wireguard.psk = true;};
     keys.images-a = {sopsFile = ./images.enc.json; key = "secret"; generate.random = {};};
     rotation.names = ["images-a" "images-b" "images-c"];
@@ -38,8 +43,8 @@ with a certificate on its `https` listener.
 
 ```nix
 # In the images role
-system.services.images = {config, ...}: let
-  storage = top.self.nixosConfigurations.storage1.config.system.services.storage;
+system.services."images-${meta.id}" = {config, ...}: let
+  storage = top.self.nixosConfigurations.storage1.config.system.services."storage-${top.self.idr.meta.roles.storage.id}";
   s3 = config.idr.rustfs-client.images;
 in {
   imports = [
@@ -47,12 +52,12 @@ in {
     storage.idr.rustfs.clients.images.module
   ];
   idr.mesh = {
-    id = imagesId;
-    peers.${imagesId}.psk = {sopsFile = ./replicas.enc.json; key = "psk"; generate.wireguard.psk = true;};
+    id = meta.imagesId;
+    peers.${meta.imagesId}.psk = {sopsFile = ./replicas.enc.json; key = "psk"; generate.wireguard.psk = true;};
     rolling.enable = true;
   };
   idr.envoy.gateways.public = {
-    id = ingressId;
+    id = top.self.idr.meta.roles.ingress.ingressId;
     psk = {sopsFile = ./ingress.enc.json; key = "psk"; generate.wireguard.psk = true;};
     ingress.tlsListeners = ["https"];
   };
@@ -82,9 +87,9 @@ in {
   };
 };
 
-# In the ingress role
-system.services.ingress.imports = [
-  top.self.nixosConfigurations.images1.config.system.services.images.idr.envoy.gateways.public.module
+# In the ingress service
+imports = [
+  top.self.nixosConfigurations.images1.config.system.services."images-${top.self.idr.meta.roles.images.id}".idr.envoy.gateways.public.module
 ];
 ```
 
@@ -112,8 +117,8 @@ source the imgproxy instance allows.
 
 ```nix
 # In the catalog role
-system.services.catalog = {config, ...}: let
-  images = top.self.nixosConfigurations.images1.config.system.services.images;
+system.services."catalog-${meta.id}" = {config, ...}: let
+  images = top.self.nixosConfigurations.images1.config.system.services."images-${top.self.idr.meta.roles.images.id}";
   signer = config.idr.imgproxy-signer.catalog;
 in {
   imports = [images.idr.imgproxy.signers.catalog.module];
@@ -166,8 +171,8 @@ to retire it without another deployment.
 For permanent links, use a fixed pair in place of `signingPairs.shop.rotation`.
 
 ```nix
-# In the images role
-system.services.images.idr.imgproxy.signingPairs.shop = let
+# In the images service
+idr.imgproxy.signingPairs.shop = let
   part = key: {
     sopsFile = ./shop-fixed.enc.json;
     inherit key;

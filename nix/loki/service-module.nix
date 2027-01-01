@@ -20,10 +20,10 @@ top: {
   unit = config.systemd.unitName or (baseNameOf (dirOf config.configData.rules.path));
   # The dynamic user and state directory, of at most 31 characters, as user
   # names are.
-  instance =
-    if builtins.match "[A-Za-z0-9_-]{1,26}" unit != null
-    then "loki-${unit}"
-    else "loki-${builtins.substring 0 16 (builtins.hashString "sha256" unit)}";
+  instance = top.idr-lib.boundedName {
+    prefix = "loki-";
+    name = unit;
+  };
   state = "/var/lib/${instance}";
   configFile = "/run/${instance}/config.json";
   # Loki's internal server: readiness, metrics and profiles, without its API.

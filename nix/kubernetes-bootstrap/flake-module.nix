@@ -1,4 +1,6 @@
 top: {lib, ...}: {
+  imports = top.idr-lib.importModules ./checks top;
+
   flake.modules.service.kubernetes-bootstrap = lib.modules.importApply ./service-module.nix top;
   flake.modules.nixos.kubernetes-bootstrap = {
     config,

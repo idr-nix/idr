@@ -9,22 +9,37 @@ its own.
 
 Declare the [authorities](../kubernetes-pki/README.md#authorities) first and run
 step-ca on the same hosts. It issues the certificates below. Then enable the same
-role on each host. Only the advertised address differs.
+role on each host. Only the advertised address differs. Each role declares its
+services' mesh IDs in its [metadata](../../docs/mk-role.md#role-metadata), here
+also the etcd cluster in the role `kube-etcd`.
+
+```nix
+# nix/role/control/flake-module.nix
+idr.meta.roles.control.apiId = "aaaaaaaaaaaa";
+idr.meta.roles.control.caId = "777777777777";
+
+# nix/role/kube-etcd/flake-module.nix
+idr.meta.roles.kube-etcd.etcdId = "bbbbbbbbbbbb";
+
+# nix/role/workers/flake-module.nix
+idr.meta.roles.workers.poolId = "222222222222";
+```
 
 ```nix
 # nix/role/control/nixos-module.nix
 top: {config, lib, pkgs, ...}: let
-  roleName = "control-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
+  meta = top.self.idr.meta.roles.control;
+  cfg = config.idr.roles.${meta.name};
+  inherit (top.self.idr.meta.roles) kube-ca kube-etcd workers;
   inherit (top.inputs.idr.modules) nixos service;
   authority = name: top.config.idr.secrets.${name}.certificate;
   psk = key: {sopsFile = ./control.enc.json; inherit key; generate.wireguard.psk = true;};
-  root = (authority "kube-<id>").caBundle;
+  root = (authority "kube-${kube-ca.id}").caBundle;
   # What the API server's service asks for, also for the others in its network
-  inherit (config.system.services.api.idr.certificates.cluster) issue;
+  inherit (config.system.services."api-${meta.id}".idr.certificates.cluster) issue;
   api = client: {
     server = "https://[::1]:6443";
-    tlsServerName = "aaaaaaaaaaaa.mesh";
+    tlsServerName = "${meta.apiId}.mesh";
     caFile = root;
     inherit client;
   };
@@ -32,7 +47,7 @@ top: {config, lib, pkgs, ...}: let
 in {
   key = toString ./nixos-module.nix;
   imports = with nixos; [certificates kubernetes-control-plane];
-  options.idr.roles.${roleName} = {
+  options.idr.roles.${meta.name} = {
     enable = lib.mkEnableOption "the Kubernetes control plane";
     advertiseAddress = lib.mkOption {
       type = lib.types.str;
@@ -42,22 +57,22 @@ in {
 
   config = lib.mkIf cfg.enable {
     system.services = {
-      api = {
+      "api-${meta.id}" = {
         imports = [service.kube-apiserver service.certificates];
         idr.certificates.cluster = {
-          id = "777777777777";
+          id = meta.caId;
           psk = psk "ca-peer";
           rootCertificate = root;
           issue = top.idr-lib.kubernetes.controlPlaneCertificates {
-            meshId = "aaaaaaaaaaaa";
+            meshId = meta.apiId;
             serviceAddresses = ["10.96.0.1"];
             kubeletUser = "blue:kubelet-caller";
           };
         };
         idr.mesh = {
-          id = "aaaaaaaaaaaa";
-          peers."bbbbbbbbbbbb".psk = psk "etcd-peer";
-          peers."222222222222" = {
+          id = meta.apiId;
+          peers.${kube-etcd.etcdId}.psk = psk "etcd-peer";
+          peers.${workers.poolId} = {
             psk = {sopsFile = ./workers.enc.json; key = "api-peer"; generate.wireguard.psk = true;};
             inbound.api = {proto = "tcp"; port = 6443;};
           };
@@ -66,8 +81,8 @@ in {
             "${pkgs.curl}/bin/curl" "--fail" "--silent" "--output" "/dev/null"
             "--cacert" "${root}"
             "--cert" issue.kubelet.cert.path "--key" issue.kubelet.certKey.path
-            "--resolve" "aaaaaaaaaaaa.mesh:6443:[::1]"
-            "https://aaaaaaaaaaaa.mesh:6443/readyz"
+            "--resolve" "${meta.apiId}.mesh:6443:[::1]"
+            "https://${meta.apiId}.mesh:6443/readyz"
           ];
         };
         idr.kube-apiserver = {
@@ -77,29 +92,29 @@ in {
           serving = issue.api;
           clientCAFile = root;
           nodeAuthorities = {
-            client = (authority "kube-node-client-<id>").caBundle;
-            serving = (authority "kube-node-serving-<id>").caBundle;
+            client = (authority "kube-node-client-${meta.id}").caBundle;
+            serving = (authority "kube-node-serving-${meta.id}").caBundle;
             grace = 300;
           };
-          etcd.servers = ["http://bbbbbbbbbbbb.mesh:2379"];
+          etcd.servers = ["http://${kube-etcd.etcdId}.mesh:2379"];
           etcd.existingVersion = null; # "1.36" when adopting a 1.36 cluster
           serviceAccount = {
             issuers = ["https://kubernetes.default.svc"];
             audiences = ["https://kubernetes.default.svc"];
-            signingKey = (authority "kube-service-accounts-<id>").caKey;
-            keyFiles = [(authority "kube-service-accounts-<id>").caBundle];
+            signingKey = (authority "kube-service-accounts-${meta.id}").caKey;
+            keyFiles = [(authority "kube-service-accounts-${meta.id}").caBundle];
           };
           kubelet.client = issue.kubelet;
         };
       };
-      manager = {
+      "manager-${meta.id}" = {
         imports = [service.kube-controller-manager];
-        idr.network.join = "api";
+        idr.network.join = "api-${meta.id}";
         idr.kube-controller-manager = {
           api = api issue.manager;
           signers = {
-            client = authority "kube-node-client-<id>";
-            serving = authority "kube-node-serving-<id>";
+            client = authority "kube-node-client-${meta.id}";
+            serving = authority "kube-node-serving-${meta.id}";
           };
           flags = {
             allocate-node-cidrs = true;
@@ -110,9 +125,9 @@ in {
           };
         };
       };
-      scheduler = {
+      "scheduler-${meta.id}" = {
         imports = [service.kube-scheduler];
-        idr.network.join = "api";
+        idr.network.join = "api-${meta.id}";
         idr.kube-scheduler.api = api issue.scheduler;
       };
     };
@@ -122,16 +137,16 @@ in {
 
 ```nix
 # In the first machine's configuration
-idr.roles."control-<id>" = {
+idr.roles.${top.self.idr.meta.roles.control.name} = {
   enable = true;
   advertiseAddress = "10.200.0.1";
 };
 ```
 
-Clients reach a ready API server at `https://aaaaaaaaaaaa.mesh:6443`. The
-controller manager and scheduler use the API server of their own host. One
-of each is active in the cluster, and another normally takes over within
-half a minute when it stops.
+Clients reach a ready API server at `https://<id>.mesh:6443`, with the API's
+mesh ID. The controller manager and scheduler use the API server of their own
+host. One of each is active in the cluster, and another normally takes over
+within half a minute when it stops.
 
 - **Address ranges.** Keep the Pod, Service, machine and mesh ranges apart.
   They are hard to change later. The Pod range here has room for 256 workers.
@@ -150,8 +165,7 @@ half a minute when it stops.
   [publisher](../kubernetes-state/README.md#apply-from-a-machine) and every
   other service that calls the API. Both sides of a connection name the same
   field of one SOPS file as their PSK.
-- **etcd.** It has the mesh ID `bbbbbbbbbbbb` here. Grant its client port to the
-  API's mesh ID `aaaaaaaaaaaa` alone. Access to etcd
+- **etcd.** Grant its client port to the API's mesh ID alone. Access to etcd
   is access to every Secret in the cluster. If its endpoints use HTTPS, set
   `etcd.caFile` and, for client authentication, `etcd.client`. With etcd roles,
   include read and write access to `/idr/kubernetes/versions/` for the API
@@ -170,12 +184,12 @@ Declare the key that signs ServiceAccount tokens as an authority of its own,
 beside the [others](../kubernetes-pki/README.md#authorities):
 
 ```nix
-# nix/role/control/flake-module.nix, in idr.secrets
-"kube-service-accounts-<id>" = {
+# nix/role/control/flake-module.nix, in idr.secrets. Here s is config.idr.secrets.
+"kube-service-accounts-${meta.id}" = {
   sopsFile = ./authorities.enc.json;
   generate.ca = {commonName = "blue tokens"; crossCertificates = 0;};
 };
-"kube-service-accounts-next-<id>".nextOf = s."kube-service-accounts-<id>";
+"kube-service-accounts-next-${meta.id}".nextOf = s."kube-service-accounts-${meta.id}";
 ```
 
 With `nextOf`, every API server accepts the next key before one signs with
@@ -199,9 +213,10 @@ worker pool. Use the names of your own services and worker issuer.
 
 ```nix
 top: {config, lib, ...}: let
-  inherit (config.system.services.api.idr.certificates.cluster) issue;
-  root = top.config.idr.secrets."kube-<id>".certificate.caBundle;
-  workers = top.config.idr.secrets."kube-node-serving-<id>".certificate.caBundle;
+  roles = top.self.idr.meta.roles;
+  inherit (config.system.services."api-${roles.control.id}".idr.certificates.cluster) issue;
+  root = top.config.idr.secrets."kube-${roles.kube-ca.id}".certificate.caBundle;
+  workers = top.config.idr.secrets."kube-node-serving-${roles.control.id}".certificate.caBundle;
   scrape = serverName: caFile: port: path: {
     format = "prometheus";
     tcp = {
@@ -212,31 +227,31 @@ top: {config, lib, ...}: let
       };
     };
   };
-  control = port: scrape "aaaaaaaaaaaa.mesh" root port "/metrics";
-  worker = scrape "*.222222222222.mesh" workers 10250;
+  control = port: scrape "${roles.control.apiId}.mesh" root port "/metrics";
+  worker = scrape "*.${roles.workers.poolId}.mesh" workers 10250;
 in {
   config = lib.mkIf config.idr.telemetry.collecting {
     system.services = {
-      api.idr = {
+      "api-${roles.control.id}".idr = {
         certificates.cluster.issue = {
           monitor.client = {
             commonName = "blue:monitor";
             organizations = ["system:monitoring"];
           };
-          manager-https.domains = ["aaaaaaaaaaaa.mesh"];
-          scheduler-https.domains = ["aaaaaaaaaaaa.mesh"];
+          manager-https.domains = ["${roles.control.apiId}.mesh"];
+          scheduler-https.domains = ["${roles.control.apiId}.mesh"];
         };
         telemetry.metrics.kubernetes = control 6443;
       };
-      manager.idr = {
+      "manager-${roles.control.id}".idr = {
         kube-controller-manager.serving = issue.manager-https;
         telemetry.metrics.kubernetes = control 10257;
       };
-      scheduler.idr = {
+      "scheduler-${roles.control.id}".idr = {
         kube-scheduler.serving = issue.scheduler-https;
         telemetry.metrics.kubernetes = control 10259;
       };
-      pool.services.kubelet.idr.telemetry.metrics = {
+      "pool-${roles.workers.id}".services.kubelet.idr.telemetry.metrics = {
         kubernetes = worker "/metrics";
         resource = worker "/metrics/resource";
         cadvisor = worker "/metrics/cadvisor";
@@ -272,19 +287,29 @@ certificate](../kubernetes-pki/README.md#administrator-access) available
 independently of the hosts.
 
 ```nix
+# In the api service, in its idr.certificates.cluster
+issue =
+  top.idr-lib.kubernetes.controlPlaneCertificates {
+    # ... as above
+  }
+  // {
+    admin.client = {
+      commonName = "blue:local-admin";
+      organizations = ["system:masters"];
+    };
+  };
+```
+
+```nix
 # In config of the role above
-system.services.api.idr.certificates.cluster.issue.admin.client = {
-  commonName = "blue:local-admin";
-  organizations = ["system:masters"];
-};
 environment.systemPackages = [pkgs.kubectl];
-environment.etc."kubernetes/admin".source =
+environment.etc."kubernetes/admin-${meta.id}".source =
   top.idr-lib.kubernetes.kubeconfigFile pkgs (api issue.admin);
 ```
 
 ```sh
-nsenter --net=/run/idr-mesh-netns/api/namespace \
-  kubectl --kubeconfig=/etc/kubernetes/admin get nodes
+nsenter --net=/run/idr-mesh-netns/api-<role-id>/namespace \
+  kubectl --kubeconfig=/etc/kubernetes/admin-<role-id> get nodes
 ```
 
 ### Webhooks and aggregated APIs
@@ -294,7 +319,8 @@ servers can call webhooks and aggregated APIs in Pods. An aggregated API,
 such as KubeVirt's, also needs an identity for the API server.
 
 ```nix
-system.services.api.idr.kube-apiserver.flags = {
+# In the api service
+idr.kube-apiserver.flags = {
   requestheader-client-ca-file = root;
   requestheader-allowed-names = "blue:front-proxy";
   requestheader-username-headers = "X-Remote-User";
@@ -316,7 +342,8 @@ default, and [KubeVirt](../kubevirt/README.md) run privileged containers,
 which the API server refuses by default. Allow them on every API server.
 
 ```nix
-system.services.api.idr.kube-apiserver.flags.allow-privileged = true;
+# In the api service
+idr.kube-apiserver.flags.allow-privileged = true;
 ```
 
 The switch applies to the whole cluster. First enforce the
@@ -374,7 +401,7 @@ After a leak of the ServiceAccount key,
 deploy to all machines together:
 
 ```sh
-idr-update-certs --force "kube-service-accounts-<id>"
+idr-update-certs --force "kube-service-accounts-<role-id>"
 ```
 
 The API servers then refuse tokens of the leaked key. Kubelets replace those

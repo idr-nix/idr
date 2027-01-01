@@ -9,37 +9,46 @@ Give separate applications or trust groups their own caches.
 In the cache role, grant each application access to the TCP port.
 The [mesh](../mesh/README.md) authenticates the clients and encrypts the
 traffic. Keep each preshared key in its own SOPS file, accessible to
-the cache and the client.
+the cache and the client. The roles declare their services' mesh IDs in
+their [metadata](../../docs/mk-role.md#role-metadata).
+
+```nix
+# nix/role/cache/flake-module.nix
+idr.meta.roles.cache.cacheId = "ca0000000001";
+
+# nix/role/shop/flake-module.nix
+idr.meta.roles.shop.shopId = "aaaaaaaaaaaa";
+```
 
 ```nix
 # In the cache role on cache-1
-system.services.cache = {
+system.services."cache-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.memcached];
-  idr.mesh.id = "ca0000000001";
+  idr.mesh.id = meta.cacheId;
   idr.memcached = {
     memoryMiB = 512;
     port = 11211;
     extraArgs = ["-I" "2m" "-c" "2048"];
     clients.shop = {
-      meshId = "aaaaaaaaaaaa";
+      meshId = top.self.idr.meta.roles.shop.shopId;
       psk = {sopsFile = ./shop-cache.enc.json; key = "psk"; generate.wireguard.psk = true;};
     };
   };
 };
 
 # In the shop role
-system.services.shop = {config, ...}: let
-  cache = top.self.nixosConfigurations.cache-1.config.system.services.cache;
+system.services."shop-${meta.id}" = {config, ...}: let
+  cache = top.self.nixosConfigurations.cache-1.config.system.services."cache-${top.self.idr.meta.roles.cache.id}";
 in {
   imports = [cache.idr.memcached.clients.shop.module];
-  idr.mesh.id = "aaaaaaaaaaaa";
+  idr.mesh.id = meta.shopId;
   systemd.service.environment.MEMCACHED_ADDRESS = config.idr.memcached-client.shop.address;
 };
 ```
 
-The application gets `ca0000000001.mesh:11211`. Use the client's `host`
-and `port` for software taking separate values. Use distinct client names
-when one workload connects to several caches.
+The application gets `<id>.mesh:11211` with the cache's mesh ID. Use the
+client's `host` and `port` for software taking separate values. Use distinct
+client names when one workload connects to several caches.
 
 The example allows items up to 2 MiB and 2048 simultaneous connections.
 Reserve memory for connections and other overhead in addition to the
@@ -66,19 +75,19 @@ For trusted applications on one machine, use a
 Each cache in the same namespace needs its own TCP and exporter ports.
 
 ```nix
-# In the application role
-idr.network.namespaces.shop = {};
+# In the shop role, in place of the service above
+idr.network.namespaces."shop-${meta.id}" = {};
 system.services = {
-  cache = {
+  "cache-${meta.id}" = {
     imports = [top.inputs.idr.modules.service.memcached];
-    idr.network.join = "shop";
+    idr.network.join = "shop-${meta.id}";
     idr.memcached = {
       memoryMiB = 128;
       metrics.port = 9150;
     };
   };
-  shop = {
-    idr.network.join = "shop";
+  "shop-${meta.id}" = {
+    idr.network.join = "shop-${meta.id}";
     systemd.service.environment.MEMCACHED_ADDRESS = "127.0.0.1:11211";
   };
 };

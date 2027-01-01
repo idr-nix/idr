@@ -15,29 +15,37 @@ once it can serve.
 Enable the same role on three machines, each with its own
 [data directory](../systemd/README.md#data-directories-of-modular-services).
 Give members a shared PSK and a password for replication. Declare each
-application that uses the service as a client.
+application that uses the service as a client. The roles declare their
+services' mesh IDs in their [metadata](../../docs/mk-role.md#role-metadata).
+
+```nix
+# nix/role/orders/flake-module.nix
+idr.meta.roles.orders.ordersId = "aaaaaaaaaaaa";
+
+# nix/role/shop/flake-module.nix
+idr.meta.roles.shop.shopId = "bbbbbbbbbbbb";
+```
 
 ```nix
 # nix/role/orders/nixos-module.nix
 top: {config, lib, pkgs, ...}: let
-  inherit (lib.importJSON ./meta.json) id;
-  roleName = "orders-${id}";
-  cfg = config.idr.roles.${roleName};
-  shopId = top.self.nixosConfigurations.shop-1.config.system.services.shop.idr.mesh.id;
+  meta = top.self.idr.meta.roles.orders;
+  cfg = config.idr.roles.${meta.name};
+  shop = top.self.idr.meta.roles.shop;
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the orders store";
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the orders store";
 
   config = lib.mkIf cfg.enable {
-    disko.devices.zpool.p1.datasets.orders.type = "zfs_fs";
+    disko.devices.zpool.p1.datasets."orders-${meta.id}".type = "zfs_fs";
     # Valkey forks to save its data, which may then need its memory twice.
     boot.kernel.sysctl."vm.overcommit_memory" = 1;
 
-    system.services.orders = {
+    system.services."orders-${meta.id}" = {
       imports = [top.inputs.idr.modules.service.valkey];
-      idr.mesh.id = id;
-      idr.mesh.peers.${id}.psk = {sopsFile = ./members.enc.json; key = "psk"; generate.wireguard.psk = true;};
-      idr.dataDirs.default = {path = "/p1/orders"; requiredMount = true;};
+      idr.mesh.id = meta.ordersId;
+      idr.mesh.peers.${meta.ordersId}.psk = {sopsFile = ./members.enc.json; key = "psk"; generate.wireguard.psk = true;};
+      idr.dataDirs.default = {path = "/p1/orders-${meta.id}"; requiredMount = true;};
       idr.valkey = {
         memberPasswords = [{sopsFile = ./members.enc.json; key = "password"; generate.password = {};}];
         sentinel = {
@@ -51,7 +59,7 @@ in {
           maxmemory-policy = "noeviction";
         };
         clients.shop = {
-          meshId = shopId;
+          meshId = shop.shopId;
           psk = {sopsFile = ./shop.enc.json; key = "psk"; generate.wireguard.psk = true;};
           passwords = [{sopsFile = ./shop.enc.json; key = "password"; generate.password = {};}];
         };
@@ -63,14 +71,15 @@ in {
 
 ```nix
 # nix/machine/db1/configuration.nix, likewise db2 and db3
-idr.roles."orders-<id>".enable = true;
+idr.roles.${top.self.idr.meta.roles.orders.name}.enable = true;
 ```
 
 Valkey listens on port 6379 and Sentinel on 26379 in the mesh namespace.
 The shop reaches the members as the user `shop` with access to every key
 and command. Keep the shop's PSK and password in a SOPS file of their own.
 The shop's machines read it too. Keep each member's data in
-`/p1/orders/data` with its generated name in `/p1/orders/instance-name.json`.
+`/p1/orders-<role-id>/data` with its generated name in
+`/p1/orders-<role-id>/instance-name.json`.
 
 ### Applications
 
@@ -81,22 +90,21 @@ then in `config.idr.valkey-client.<name>`.
 ```nix
 # nix/role/shop/nixos-module.nix
 top: {config, lib, pkgs, ...}: let
-  inherit (lib.importJSON ./meta.json) id;
-  roleName = "shop-${id}";
-  cfg = config.idr.roles.${roleName};
-  orders = top.self.nixosConfigurations.db1.config.system.services.orders;
+  meta = top.self.idr.meta.roles.shop;
+  cfg = config.idr.roles.${meta.name};
+  orders = top.self.nixosConfigurations.db1.config.system.services."orders-${top.self.idr.meta.roles.orders.id}";
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the shop";
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the shop";
 
   config = lib.mkIf cfg.enable {
-    system.services.shop = {config, ...}: let
+    system.services."shop-${meta.id}" = {config, ...}: let
       valkey = config.idr.valkey-client.shop;
     in {
       imports = [
         orders.idr.valkey.clients.shop.module
       ];
-      idr.mesh.id = id;
+      idr.mesh.id = meta.shopId;
       # ... the shop's process
       idr.valkey-client.shop.onChange = "reload";
       systemd.service.serviceConfig.ExecReload = "${pkgs.coreutils}/bin/kill -HUP $MAINPID";
@@ -142,16 +150,10 @@ It needs the server's plaintext port and permission to run `ROLE`. The
 Cluster clients follow redirects and use the client module directly.
 
 ```nix
-# In the application's role, orders is the database service as above.
-system.services.shop = {config, ...}: let
-  client = config.idr.valkey-client.shop;
-in {
-  imports = [orders.idr.valkey.clients.shop.module];
-  idr.mesh.id = id;
-  idr.valkey-client.shop.primaryProxy.enable = true;
-  systemd.service.environment.REDIS_SOCKET_PATH = client.primaryProxy.socketPath;
-  # ... the shop's process
-};
+# nix/role/shop/nixos-module.nix, in the shop service, with this
+# environment in place of the one above
+idr.valkey-client.shop.primaryProxy.enable = true;
+systemd.service.environment.REDIS_SOCKET_PATH = valkey.primaryProxy.socketPath;
 ```
 
 Each instance gets a Unix socket in a private directory shared with its
@@ -194,17 +196,19 @@ client PSK. To retain a mesh ID, set `idr.mesh.enable = false` on that
 service.
 
 ```nix
-# In the role, config is the machine configuration.
-idr.network.namespaces.cache = {};
-system.services.cache = {
+# nix/role/shop/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+# The role runs both services, in place of the two roles above. Here
+# config is the machine's.
+idr.network.namespaces."cache-${meta.id}" = {};
+system.services."cache-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.valkey];
-  idr.network.join = "cache";
-  idr.dataDirs.default.path = "/persist/cache";
+  idr.network.join = "cache-${meta.id}";
+  idr.dataDirs.default.path = "/persist/cache-${meta.id}";
   idr.valkey.clients.shop.passwords = [{sopsFile = ./shop.enc.json; key = "password"; generate.password = {};}];
 };
-system.services.shop = {
-  imports = [config.system.services.cache.idr.valkey.clients.shop.module];
-  idr.network.join = "cache";
+system.services."shop-${meta.id}" = {
+  imports = [config.system.services."cache-${meta.id}".idr.valkey.clients.shop.module];
+  idr.network.join = "cache-${meta.id}";
   # ... process and client settings from idr.valkey-client.shop
 };
 ```
@@ -226,8 +230,8 @@ such as `databases` or `loadmodule`, restart the server.
 A cache keeps no snapshots and evicts the keys that it uses least:
 
 ```nix
-# nix/role/sessions/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
-system.services.sessions.idr.valkey.settings = {
+# nix/role/sessions/nixos-module.nix, in the sessions service
+idr.valkey.settings = {
   save = "";
   maxmemory = "2gb";
   maxmemory-policy = "allkeys-lru";
@@ -240,18 +244,17 @@ directives at it. Applications that import a client's module trust it.
 Valkey reads the renewed certificate every 60 seconds.
 
 ```nix
-# nix/role/orders/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
-system.services.orders = {config, ...}: {
-  idr.mesh.tls = {
-    caSecret = {sopsFile = ./orders-ca.enc.json; key = "passphrase"; generate.random = {};};
-    certificates.valkey.names = ["${id}.mesh"];
-  };
-  idr.valkey.settings = {
-    tls-port = 6380;
-    tls-cert-file = config.idr.mesh.tls.certificates.valkey.cert;
-    tls-key-file = config.idr.mesh.tls.certificates.valkey.key;
-    tls-auth-clients = "no";
-  };
+# nix/role/orders/nixos-module.nix, in the orders service, written as
+# {config, ...}: { ... }
+idr.mesh.tls = {
+  caSecret = {sopsFile = ./orders-ca.enc.json; key = "passphrase"; generate.random = {};};
+  certificates.valkey.names = ["${meta.ordersId}.mesh"];
+};
+idr.valkey.settings = {
+  tls-port = 6380;
+  tls-cert-file = config.idr.mesh.tls.certificates.valkey.cert;
+  tls-key-file = config.idr.mesh.tls.certificates.valkey.key;
+  tls-auth-clients = "no";
 };
 ```
 
@@ -262,32 +265,28 @@ TLS serves only connections made straight to `tlsPort`.
 
 To issue the server certificate in the checkout, declare the root and
 server in the role's flake module as in [private PKI](../idr/certs/README.md#certificate-authorities).
-Use `subjectAltNames.dns = ["${id}.mesh"];` on the server certificate.
+Use `subjectAltNames.dns = ["${meta.ordersId}.mesh"];` on the server certificate.
 Replace the mesh TLS settings above with the following.
 
 ```nix
-# nix/role/orders/nixos-module.nix
-system.services.orders.idr.valkey.settings = {
+# nix/role/orders/nixos-module.nix, in the orders service
+idr.valkey.settings = {
   tls-port = 6380;
-  tls-cert-file = top.config.idr.secrets."server-chain-${id}";
-  tls-key-file = top.config.idr.secrets."server-${id}";
+  tls-cert-file = top.config.idr.secrets."server-chain-${meta.id}";
+  tls-key-file = top.config.idr.secrets."server-${meta.id}";
   tls-auth-clients = "no";
 };
 ```
 
-Give the application the public `trustBundleOf` output. Here `ordersId`
-is the orders role's mesh ID. Configure the client library to read the CA
-file from its systemd credentials.
+Give the application the public `trustBundleOf` output, which the orders
+role names by its ID. Configure the client library to read the CA file from
+its systemd credentials.
 
 ```nix
-# nix/role/shop/nixos-module.nix
-system.services.shop = {config, ...}: let
-  roots = config.idr.secrets.orders-roots;
-in {
-  idr.secrets.orders-roots = top.config.idr.secrets."roots-${ordersId}";
-  idr.secrets-restarts = [roots.restartTarget];
-  systemd.service.serviceConfig.LoadCredential = "orders-ca.pem:${roots.path}";
-};
+# nix/role/shop/nixos-module.nix, in the shop service
+idr.secrets.orders-roots = top.config.idr.secrets."roots-${top.self.idr.meta.roles.orders.id}";
+idr.secrets-restarts = [config.idr.secrets.orders-roots.restartTarget];
+systemd.service.serviceConfig.LoadCredential = "orders-ca.pem:${config.idr.secrets.orders-roots.path}";
 ```
 
 ### Users and passwords
@@ -298,7 +297,7 @@ Sentinel-aware clients check the primary with `ROLE`, which `-@admin` takes
 away:
 
 ```nix
-# nix/role/orders/nixos-module.nix, in system.services.orders
+# nix/role/orders/nixos-module.nix, in the orders service
 idr.valkey.clients.shop.rules = ["on" "~orders:*" "&orders:*" "+@all" "-@admin" "+role"];
 ```
 
@@ -319,7 +318,7 @@ applies passwords and rules without a restart. Connections keep the login
 that they made: close those of a user with `CLIENT KILL USER <name>`.
 
 ```nix
-# nix/role/orders/nixos-module.nix, in system.services.orders
+# nix/role/orders/nixos-module.nix, in the orders service
 idr.valkey.clients.shop.passwords = [
   {sopsFile = ./manual.enc.json; key = "password";}
   {sopsFile = ./manual.enc.json; key = "password-next";}
@@ -336,11 +335,10 @@ ingress passes their TLS through, by its server name, to the primary's
 `tls-port`; applications keep the plaintext port on the mesh.
 
 ```nix
-# nix/role/orders/nixos-module.nix, in system.services.orders
-idr.valkey = let
-  # Declared in the role's flake-module.nix.
-  certificate = top.config.idr.secrets."valkey-${(lib.importJSON ./meta.json).id}".certificate;
-in {
+# nix/role/orders/nixos-module.nix, in the orders service
+# Here certificate is top.config.idr.secrets."valkey-${meta.id}".certificate,
+# declared in the role's flake-module.nix.
+idr.valkey = {
   settings = {
     tls-port = 6380;
     tls-cert-file = certificate.cert;
@@ -354,7 +352,7 @@ in {
   gateways.public = ["valkey.example.com"];
 };
 idr.envoy.gateways.public = {
-  id = "b2b2b2b2b2b2";
+  id = top.self.idr.meta.roles.ingress.ingressId;
   psk = {sopsFile = ./ingress-psk.enc.json; key = "psk";};
 };
 ```
@@ -409,7 +407,7 @@ machine, or after a member rejoins without its old state, run
 30 seconds apart:
 
 ```console
-# idr-valkey-cli orders --sentinel SENTINEL RESET valkey
+# idr-valkey-cli orders-<role-id> --sentinel SENTINEL RESET valkey
 ```
 
 To give a running service without Sentinel its replicas, enable Sentinel on
@@ -432,12 +430,15 @@ own machine ID. The first six members form three shards, each with a
 primary and one replica. They wait for all six before taking slots.
 
 ```nix
+# nix/role/sessions/flake-module.nix
+idr.meta.roles.sessions.sessionsId = "cccccccccccc";
+
 # nix/role/sessions/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
-system.services.sessions = {
+system.services."sessions-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.valkey];
-  idr.mesh.id = id;
-  idr.mesh.peers.${id}.psk = {sopsFile = ./members.enc.json; key = "psk"; generate.wireguard.psk = true;};
-  idr.dataDirs.default = {path = "/persist/sessions"; requiredMount = "/persist";};
+  idr.mesh.id = meta.sessionsId;
+  idr.mesh.peers.${meta.sessionsId}.psk = {sopsFile = ./members.enc.json; key = "psk"; generate.wireguard.psk = true;};
+  idr.dataDirs.default = {path = "/persist/sessions-${meta.id}"; requiredMount = "/persist";};
   idr.valkey = {
     memberPasswords = [{sopsFile = ./members.enc.json; key = "password"; generate.password = {};}];
     cluster = {
@@ -458,12 +459,12 @@ replacement the original's name before it first starts the service: under
 a fresh name it is a new member, and enough new members form another shard,
 which stays. The name is the one in the groups of `valkey-shards`, apart
 from retired shards, that no other member has in its
-`/persist/sessions/instance-name.json`. Deploy the replacement with the
-role disabled, write the name as root, then enable the role and deploy:
+`/persist/sessions-<role-id>/instance-name.json`. Deploy the replacement with
+the role disabled, write the name as root, then enable the role and deploy:
 
 ```console
-# mkdir -p -m 0700 /persist/sessions
-# echo '{"version":1,"state":"<name>"}' | install -m 0600 /dev/stdin /persist/sessions/instance-name.json
+# mkdir -p -m 0700 /persist/sessions-<role-id>
+# echo '{"version":1,"state":"<name>"}' | install -m 0600 /dev/stdin /persist/sessions-<role-id>/instance-name.json
 ```
 
 Give each of several replacements a name of its own. Then forget the former
@@ -484,7 +485,7 @@ Once the new shard appears in `valkey-shards`, its `rebalance` field is
 present only while transfers are pending. Check from a member host:
 
 ```console
-# nsenter --target "$(systemctl show -P MainPID sessions.service)" --mount cat /run/idr-mesh/shared/<id>/valkey-shards.json
+# nsenter --target "$(systemctl show -P MainPID sessions-<role-id>.service)" --mount cat /run/idr-mesh/shared/<id>/valkey-shards.json
 ```
 
 #### Explicit placement
@@ -497,15 +498,14 @@ one machine leaves a majority.
 ```nix
 # nix/role/sessions/nixos-module.nix
 top: {config, lib, ...}: let
-  inherit (lib.importJSON ./meta.json) id;
-  roleName = "sessions-${id}";
-  cfg = config.idr.roles.${roleName};
+  meta = top.self.idr.meta.roles.sessions;
+  cfg = config.idr.roles.${meta.name};
   member = shard: primary: {
     imports = [top.inputs.idr.modules.service.valkey];
-    idr.mesh.id = id;
+    idr.mesh.id = meta.sessionsId;
     # The members' connections to each other: replication and the cluster bus.
-    idr.mesh.peers.${id}.psk = {sopsFile = ./members.enc.json; key = "psk"; generate.wireguard.psk = true;};
-    idr.dataDirs.default = {path = "/p1/sessions-${shard}"; requiredMount = true;};
+    idr.mesh.peers.${meta.sessionsId}.psk = {sopsFile = ./members.enc.json; key = "psk"; generate.wireguard.psk = true;};
+    idr.dataDirs.default = {path = "/p1/sessions-${shard}-${meta.id}"; requiredMount = true;};
     idr.valkey = {
       # ... settings and clients as above
       memberPasswords = [{sopsFile = ./members.enc.json; key = "password"; generate.password = {};}];
@@ -518,7 +518,7 @@ top: {config, lib, ...}: let
   };
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName} = {
+  options.idr.roles.${meta.name} = {
     enable = lib.mkEnableOption "the sessions store";
     shards = lib.mkOption {
       type = lib.types.attrsOf lib.types.bool;
@@ -528,14 +528,14 @@ in {
 
   config = lib.mkIf cfg.enable {
     # ... a dataset for each shard, and the sysctl, as above
-    system.services = lib.mapAttrs' (shard: primary: lib.nameValuePair "sessions-${shard}" (member shard primary)) cfg.shards;
+    system.services = lib.mapAttrs' (shard: primary: lib.nameValuePair "sessions-${shard}-${meta.id}" (member shard primary)) cfg.shards;
   };
 }
 ```
 
 ```nix
 # nix/machine/db1/configuration.nix
-idr.roles."sessions-<id>" = {enable = true; shards = {a = true; c = false;};};
+idr.roles.${top.self.idr.meta.roles.sessions.name} = {enable = true; shards = {a = true; c = false;};};
 ```
 
 Give `db2` the shards `{b = true; a = false;}` and `db3` `{c = true; b = false;}`.
@@ -559,7 +559,8 @@ Applications connect with a cluster client, from `host` and `port`, and
 follow its redirects to the members' mesh addresses:
 
 ```nix
-# nix/role/shop/nixos-module.nix, in system.services.shop
+# nix/role/shop/nixos-module.nix, in the shop service, which imports the
+# module of its client in sessions in place of that in orders
 systemd.service.environment.VALKEY_CLUSTER = "${valkey.host}:${toString valkey.port}";
 ```
 
@@ -568,7 +569,7 @@ manager](https://valkey.io/topics/cluster-tutorial/) in the service's
 workload as the members' user, for changes of the shards:
 
 ```console
-# idr-valkey-cli sessions-a --cluster check <id>.mesh:6379
+# idr-valkey-cli sessions-a-<role-id> --cluster check <id>.mesh:6379
 ```
 
 - With explicit placement, add a shard to `shards` with its members and
@@ -611,10 +612,10 @@ the data directory. Valkey loads the files of a snapshot as after a crash.
 Exclude a cache's dataset with `syncoid:sync=false`.
 
 To restore a service without Sentinel, stop it, delete `dump.rdb` and
-`appendonlydir` in `/p1/orders/data/`, copy those of
-`/p1/orders/.zfs/snapshot/<snapshot>/data/` there with `cp -a`, which keeps
-their owner, and start it. With Sentinel, restore on the primary, the
-member on which `idr-valkey-cli orders ROLE` answers `master`: stop the
+`appendonlydir` in `/p1/orders-<role-id>/data/`, copy those of
+`/p1/orders-<role-id>/.zfs/snapshot/<snapshot>/data/` there with `cp -a`,
+which keeps their owner, and start it. With Sentinel, restore on the primary, the
+member on which `idr-valkey-cli orders-<role-id> ROLE` answers `master`: stop the
 replicas, then the primary, restore its files, start it, and then the
 replicas, which copy its data.
 
@@ -632,9 +633,9 @@ On a machine that runs the service, `idr-valkey-cli <service> ...` runs
 administrator; `--sentinel` connects to its Sentinel instead:
 
 ```console
-# idr-valkey-cli orders INFO replication
-# idr-valkey-cli orders --sentinel SENTINEL PRIMARY valkey
-# idr-valkey-cli orders --sentinel SENTINEL FAILOVER valkey COORDINATED
+# idr-valkey-cli orders-<role-id> INFO replication
+# idr-valkey-cli orders-<role-id> --sentinel SENTINEL PRIMARY valkey
+# idr-valkey-cli orders-<role-id> --sentinel SENTINEL FAILOVER valkey COORDINATED
 ```
 
 The last moves the primary to a replica without losing writes. A new

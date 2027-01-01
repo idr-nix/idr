@@ -12,13 +12,10 @@ top: {
   cfg = config.idr.forgejo;
   mesh = config.idr.mesh;
   unit = config.systemd.unitName;
-  instance =
-    "forgejo-"
-    + (
-      if lib.stringLength unit <= 22
-      then unit
-      else builtins.substring 0 16 (builtins.hashString "sha256" unit)
-    );
+  instance = top.idr-lib.boundedName {
+    prefix = "forgejo-";
+    name = unit;
+  };
   shared = cfg.ha != null;
   mount = "/srv/${instance}";
   state =

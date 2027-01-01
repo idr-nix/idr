@@ -25,15 +25,21 @@ only the token in the [SOPS file](../secrets/README.md#read-a-sops-secret).
 | `scope.global = true;` | Site administrator | `write:admin` |
 
 Here the [Envoy ingress](../envoy/README.md#gateways) serves
-`git.example.com` over HTTPS. Give the dispatcher its own mesh ID and
-allow it to reach the ingress.
+`git.example.com` over HTTPS. Give the dispatcher its own mesh ID in the
+role's [metadata](../../docs/mk-role.md#role-metadata) and allow it to
+reach the ingress.
 
 ```nix
-# In the CI role on ci1
-system.services.builds = {
+# nix/role/ci/flake-module.nix
+idr.meta.roles.ci.buildsId = "b0b0b0b0b0b0";
+```
+
+```nix
+# In the ci role on ci1
+system.services."builds-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.forgejo-runner];
-  idr.mesh.id = runnerId;
-  idr.mesh.peers.${ingressId} = {
+  idr.mesh.id = meta.buildsId;
+  idr.mesh.peers.${top.self.idr.meta.roles.ingress.ingressId} = {
     names = ["git.example.com"];
     psk = {sopsFile = ./ci-ingress.enc.json; key = "psk"; generate.wireguard.psk = true;};
   };
@@ -54,13 +60,11 @@ system.services.builds = {
   };
 };
 
-# In the ingress role
-system.services.ingress = {
-  imports = [
-    top.self.nixosConfigurations.ci1.config.system.services.builds.idr.mesh.peers.${ingressId}.module
-  ];
-  idr.mesh.peers.${runnerId}.inbound.https = {proto = "tcp"; port = 443;};
-};
+# In the ingress service, ci is top.self.idr.meta.roles.ci.
+imports = [
+  top.self.nixosConfigurations.ci1.config.system.services."builds-${ci.id}".idr.mesh.peers.${meta.ingressId}.module
+];
+idr.mesh.peers.${ci.buildsId}.inbound.https = {proto = "tcp"; port = 443;};
 ```
 
 Outside the mesh, put the dispatcher in a
@@ -97,27 +101,23 @@ let Forgejo send [job events](https://forgejo.org/2026-10-release-v17-0/#webhook
 to the dispatcher over the mesh.
 
 ```nix
-# In the CI role, alongside the configuration above
-system.services.builds = {config, ...}: {
-  idr.forgejo-runner.webhook = {
-    address = "::";
-    port = 9700;
-    secrets = [{sopsFile = ./webhook.enc.json; key = "hook";}];
-    idleInterval = 300;
-  };
-  idr.mesh.peers.${forgeId} = {
-    psk = {sopsFile = ./ci-forge.enc.json; key = "psk"; generate.wireguard.psk = true;};
-    inbound.webhook = {proto = "tcp"; inherit (config.idr.forgejo-runner.webhook) port;};
-  };
+# In the builds service, written as {config, ...}: { ... }
+idr.forgejo-runner.webhook = {
+  address = "::";
+  port = 9700;
+  secrets = [{sopsFile = ./webhook.enc.json; key = "hook";}];
+  idleInterval = 300;
+};
+idr.mesh.peers.${top.self.idr.meta.roles.forge.forgeId} = {
+  psk = {sopsFile = ./ci-forge.enc.json; key = "psk"; generate.wireguard.psk = true;};
+  inbound.webhook = {proto = "tcp"; inherit (config.idr.forgejo-runner.webhook) port;};
 };
 
-# In the Forgejo role
-system.services.forge = {
-  imports = [
-    top.self.nixosConfigurations.ci1.config.system.services.builds.idr.mesh.peers.${forgeId}.module
-  ];
-  idr.forgejo.settings.webhook.ALLOWED_HOST_LIST = "${runnerId}.mesh";
-};
+# In the forge service, ci is top.self.idr.meta.roles.ci.
+imports = [
+  top.self.nixosConfigurations.ci1.config.system.services."builds-${ci.id}".idr.mesh.peers.${meta.forgeId}.module
+];
+idr.forgejo.settings.webhook.ALLOWED_HOST_LIST = "${ci.buildsId}.mesh";
 ```
 
 Keep other allowed webhook destinations in the comma-separated list. If
@@ -129,7 +129,7 @@ allow list and the webhook URL.
 
 As a repository administrator, add an active **Forgejo** webhook under
 **Settings → Webhooks**. Use `POST`, `application/json` and
-`http://<runnerId>.mesh:9700/webhook` with the dispatcher's actual mesh ID.
+`http://<id>.mesh:9700/webhook` with the dispatcher's mesh ID.
 Set **Secret** to the value of `hook` in the SOPS file. Under **Custom
 events → Workflow job events**, select **Waiting** (`workflow_job_waiting`)
 and **Cancelled** (`workflow_job_cancelled`).
@@ -150,8 +150,8 @@ The executor receives the command for a whole job. This example lowers
 the scheduling priority of local builds.
 
 ```nix
-# In the CI role
-system.services.builds.idr.forgejo-runner.executor = {argv, ...}:
+# In the builds service. The role module takes pkgs as an argument.
+idr.forgejo-runner.executor = {argv, ...}:
   ["${pkgs.coreutils}/bin/nice" "-n" "10"] ++ argv;
 ```
 
@@ -211,10 +211,10 @@ A dispatcher restart stops new submissions, withdraws queued work and
 waits for running jobs. Allow for that wait in the
 [deployment timeout](../../docs/deployment.md#connection-settings-and-timeouts)
 and in `systemd.service.serviceConfig.TimeoutStopSec` (three hours by default).
-Stop `builds.service` before retiring it.
+Stop `builds-<role-id>.service` before retiring it.
 
-Check `journalctl -u builds.service -u 'builds-job@*.service'` for
-submissions and executor output. Check the Actions page for workflow
+Check `journalctl -u builds-<role-id>.service -u 'builds-<role-id>-job@*.service'`
+for submissions and executor output. Check the Actions page for workflow
 results. With [monitoring](../../docs/monitoring.md), alerts cover
 stalled or slow polling, long queue waits, dispatcher CPU usage and
 repeated executor errors.

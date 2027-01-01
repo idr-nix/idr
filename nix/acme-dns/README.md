@@ -12,14 +12,23 @@ for both `app.example.com` and `*.app.example.com`.
 In this example the parent zone delegates `validation.example.com` to
 `ns.example.com`, which points at the challenge server. Publish only
 UDP and TCP port 53 on its public address. Registration and updates use
-a private API over the mesh.
+a private API over the mesh. The roles declare the mesh IDs of the server
+and of the issuing job in their [metadata](../../docs/mk-role.md#role-metadata).
+
+```nix
+# nix/role/challenge/flake-module.nix
+idr.meta.roles.challenge.validationId = "acde00000001";
+
+# nix/role/issuer/flake-module.nix
+idr.meta.roles.issuer.issuerId = "acde00000002";
+```
 
 ```nix
 # In the challenge role on dns1
-system.services.validation = {
+system.services."validation-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.acme-dns];
-  idr.mesh.id = "acde00000001";
-  idr.dataDirs.default = {path = "/p1/validation"; requiredMount = true;};
+  idr.mesh.id = meta.validationId;
+  idr.dataDirs.default = {path = "/p1/validation-${meta.id}"; requiredMount = true;};
   idr.network.links.physical.publish = lib.genAttrs ["udp" "tcp"] (proto: {
     inherit proto;
     port = 53;
@@ -35,14 +44,14 @@ system.services.validation = {
       api.disable_registration = false;
     };
     clients.issuer = {
-      meshId = "acde00000002";
+      meshId = top.self.idr.meta.roles.issuer.issuerId;
       psk = {sopsFile = ./issuer-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
     };
   };
 };
 
-# In the role serving example.com with PowerDNS
-system.services.dns.idr.pdns.provision.zones."example.com.".rrsets = {
+# In the dns service, which serves example.com with PowerDNS
+idr.pdns.provision.zones."example.com.".rrsets = {
   "validation.example.com.".NS.records = ["ns.example.com."];
   "ns.example.com.".A.records = ["192.0.2.53"];
 };
@@ -66,22 +75,28 @@ grant and access to the ACME authority through its usual egress gateway.
 
 ```nix
 # In the issuer role
-system.services.issuer = {config, ...}: {
+system.services."issuer-${meta.id}" = {config, ...}: {
   imports = [
-    top.self.nixosConfigurations.dns1.config.system.services.validation.idr.acme-dns.clients.issuer.module
+    top.self.nixosConfigurations.dns1.config.system.services."validation-${top.self.idr.meta.roles.challenge.id}".idr.acme-dns.clients.issuer.module
   ];
-  idr.mesh.id = "acde00000002";
+  idr.mesh.id = meta.issuerId;
   systemd.service.environment = {
     ACME_DNS_API_BASE = config.idr.acme-dns-client.issuer.url;
-    APP_DNS_ACCOUNTS = "/srv/issuer/app-dns.json";
+    APP_DNS_ACCOUNTS = "/srv/issuer-${meta.id}/app-dns.json";
     APP_DNS_NO_CNAME = "true";
   };
   # ... the issuer process
 };
+```
 
-# In the application role's flake-module.nix
-top: {...}: {
-  idr.secrets.app = {
+```nix
+# nix/role/app/flake-module.nix
+top: {lib, ...}: let
+  meta = top.self.idr.meta.roles.app;
+in {
+  # ... generated metadata and module
+
+  idr.secrets."app-${meta.id}" = {
     sopsFile = ./certs.enc.json;
     generate.acme = {
       email = "ops@example.com";
@@ -99,15 +114,15 @@ Disable its CNAME lookup for this provider. Looking up a CNAME at the
 target can cache an NXDOMAIN response that hides the new TXT answer from
 a CA using the same resolver. The CA still follows the public CNAME.
 
-The first `idr-update-certs app` registers the name, saves
+The first `idr-update-certs "app-<role-id>"` registers the name, saves
 [Lego's account file](https://go-acme.github.io/lego/dns/acmedns/) and
 stops to request the CNAME. Copy only the public `subdomain` label from
 the target into the challenge role. Disable registration again once all
 issuers have their accounts.
 
 ```nix
-# In the challenge role, alongside settings.general and clients
-system.services.validation.idr.acme-dns = {
+# In the validation service, alongside settings.general and clients
+idr.acme-dns = {
   settings.api.disable_registration = true;
   delegations."app.example.com" = {
     subdomain = "b47b59ba-1c9a-46df-8f16-f86704632ce7";
@@ -115,15 +130,15 @@ system.services.validation.idr.acme-dns = {
   };
 };
 
-# In the parent zone role
-system.services.dns.idr.pdns.provision.zones."example.com.".imports = [
-  top.self.nixosConfigurations.dns1.config.system.services.validation.idr.dns.records."app.example.com"
+# In the dns service
+idr.pdns.provision.zones."example.com.".imports = [
+  top.self.nixosConfigurations.dns1.config.system.services."validation-${top.self.idr.meta.roles.challenge.id}".idr.dns.records."app.example.com"
 ];
 ```
 
 Deploy the roles together. Once the CNAME resolves to the registered
-name, run `idr-update-certs app` again, commit the encrypted certificate
-and deploy its consumers. Later renewals use the same account.
+name, run `idr-update-certs "app-<role-id>"` again, commit the encrypted
+certificate and deploy its consumers. Later renewals use the same account.
 
 ### Operation
 
@@ -138,15 +153,14 @@ An [IDR PostgreSQL client](../postgresql/README.md#a-database-for-an-application
 supplies a loopback endpoint. The mesh encrypts traffic between machines.
 
 ```nix
-# In the challenge role, alongside the acme-dns import and zone
-system.services.validation = {config, ...}: {
-  imports = [
-    top.self.nixosConfigurations.db1.config.system.services.db.idr.postgresql.clients.validation.module
-  ];
-  idr.acme-dns.settings.database = {
-    engine = "postgres";
-    connection = config.idr.postgresql-client.validation.url + "?sslmode=disable";
-  };
+# In the validation service, written as {config, ...}: { ... }
+imports = [
+  top.inputs.idr.modules.service.acme-dns
+  top.self.nixosConfigurations.db1.config.system.services."db-${top.self.idr.meta.roles.db.id}".idr.postgresql.clients.validation.module
+];
+idr.acme-dns.settings.database = {
+  engine = "postgres";
+  connection = config.idr.postgresql-client.validation.url + "?sslmode=disable";
 };
 ```
 
@@ -168,17 +182,19 @@ errors in the service journal.
 To rotate an account, enable registration again and point
 `APP_DNS_ACCOUNTS` at a new private file. Use a fresh `LEGO_PATH` for
 this certificate so the CA requests a new challenge. Run
-`idr-update-certs --force app` to register the replacement. Keep the old
-registration and certificate. Set the new subdomain, close registration
-and replace the additive import in the DNS role with an
+`idr-update-certs --force "app-<role-id>"` to register the replacement.
+Keep the old registration and certificate. Set the new subdomain, close
+registration and replace the additive import in the DNS role with an
 [authoritative record set](../pdns/README.md#record-ownership).
 
 ```nix
-# In the parent zone role
-system.services.dns.idr.pdns.provision.zones."example.com.".rrsets = let
-  record = top.self.nixosConfigurations.dns1.config.system.services.validation.idr.dns.records."app.example.com";
-in {
-  ${record.name}.CNAME = {inherit (record) ttl records; mode = "authoritative";};
+# In the let of the dns role
+record = top.self.nixosConfigurations.dns1.config.system.services."validation-${top.self.idr.meta.roles.challenge.id}".idr.dns.records."app.example.com";
+
+# In the dns service, in place of the import
+idr.pdns.provision.zones."example.com.".rrsets.${record.name}.CNAME = {
+  inherit (record) ttl records;
+  mode = "authoritative";
 };
 ```
 

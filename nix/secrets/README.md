@@ -7,8 +7,10 @@ or read a value you already have. At deployment
 On the machine, `template` and `exec` can
 [derive more files](#generate-files-from-secrets) from these inputs.
 
-The examples below belong in a role or machine's NixOS configuration, with
-`config` and `pkgs` available as module arguments.
+Unless they say otherwise, the examples below belong in a role's NixOS
+module, with `config`, `pkgs` and the role's
+[`meta`](../../docs/mk-role.md#role-metadata) available. A secret that a
+machine declares for itself needs no ID in its name.
 
 ### Read a SOPS secret
 
@@ -18,7 +20,7 @@ First, create an encrypted file and grant access as described in
 For example, to read `api_token` from an adjacent `secrets.enc.json`:
 
 ```nix
-idr.secrets.api-token = {
+idr.secrets."api-token-${meta.id}" = {
   sopsFile = ./secrets.enc.json;
   key = "api_token";
 };
@@ -126,26 +128,25 @@ Here `vendor-cli` stands for a provider tool that reads `VENDOR_API_TOKEN`
 from the environment and can issue a second token while the first works.
 
 ```nix
-top: {config, ...}: {
-  idr.secrets = {
-    vendorToken = {
-      sopsFile = ./vendor.enc.json;
-      key = "token";
-      generate.public = true;
-      generate.script = ''
-        : "''${VENDOR_API_TOKEN:?VENDOR_API_TOKEN is required}"
-        vendor-cli issue --request-id "$IDR_REQUEST_ID" --id-out "$publicOut" > "$out"
-      '';
-    };
-    vendorId.publicKeyOf = config.idr.secrets.vendorToken;
-    nextToken.nextOf = config.idr.secrets.vendorToken;
+# nix/role/web/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+idr.secrets = {
+  "vendorToken-${meta.id}" = {
+    sopsFile = ./vendor.enc.json;
+    key = "token";
+    generate.public = true;
+    generate.script = ''
+      : "''${VENDOR_API_TOKEN:?VENDOR_API_TOKEN is required}"
+      vendor-cli issue --request-id "$IDR_REQUEST_ID" --id-out "$publicOut" > "$out"
+    '';
   };
-}
+  "vendorId-${meta.id}".publicKeyOf = config.idr.secrets."vendorToken-${meta.id}";
+  "nextToken-${meta.id}".nextOf = config.idr.secrets."vendorToken-${meta.id}";
+};
 ```
 
 Run the [rotation command](../../docs/key-rotation.md#generated-secrets)
 in a trusted checkout with only the credentials needed for that job.
-For this example in `nix/role/web`, run
+For this example, run
 `idr-rotate-keys --only 'nix/role/web/vendor.enc.json#token'`.
 The script runs at the project root. It inherits the runner's environment
 with `SOPS_*`, `IDR_*` and SSH agent settings removed before IDR supplies
@@ -159,9 +160,9 @@ status on failure.
 
 For a provider with a public identifier, set `generate.public = true` and
 write the identifier alone to `$publicOut`. In the example the public
-field is `token_pub_unencrypted`. Use `vendorToken.publicKey` in Nix or
-`vendorId` as a runtime file. IDR promotes the identifier together with
-the secret. Omit the setting and `$publicOut` for a secret alone.
+field is `token_pub_unencrypted`. Use the `publicKey` of the token in Nix or
+`vendorId-<role-id>` as a runtime file. IDR promotes the identifier together
+with the secret. Omit the setting and `$publicOut` for a secret alone.
 
 The generator receives `IDR_SLOT` (`current` or `next`) and `IDR_REQUEST_ID`.
 Retry with the same command and unchanged input. Have the provider recover
@@ -182,7 +183,8 @@ and a second secret with `previousOf`. This modular service reads two
 systemd credentials.
 
 ```nix
-system.services.gateway = {config, ...}: let
+# nix/role/gateway/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+system.services."gateway-${meta.id}" = {config, ...}: let
   inherit (config.idr.secrets) password previous;
 in {
   idr.secrets = {
@@ -236,11 +238,11 @@ how many files each phase handles and its elapsed and CPU time. The
 To generate a file, list its input secrets under `secrets`. They can
 be read from SOPS or generated themselves.
 
-For example, expose `api-token` as `TOKEN` and use it in a template:
+For example, expose the API token as `TOKEN` and use it in a template:
 
 ```nix
-idr.secrets.auth-header = {
-  secrets.TOKEN = config.idr.secrets.api-token;
+idr.secrets."auth-header-${meta.id}" = {
+  secrets.TOKEN = config.idr.secrets."api-token-${meta.id}";
   template = "Authorization: Bearer $TOKEN";
 };
 ```
@@ -251,8 +253,8 @@ Inputs are text: a NUL byte in one is lost.
 For example, this Nushell script creates a JSON file:
 
 ```nix
-idr.secrets.app-config = {
-  secrets.TOKEN = config.idr.secrets.api-token;
+idr.secrets."app-config-${meta.id}" = {
+  secrets.TOKEN = config.idr.secrets."api-token-${meta.id}";
   exec = pkgs.writers.writeNu "app-config" ''
     {token: $env.TOKEN} | to json
   '';
@@ -267,7 +269,7 @@ If the application reads secrets from environment variables, omit both
 `template` and `exec` to generate a systemd `EnvironmentFile`:
 
 ```nix
-idr.secrets.app-env.secrets.API_TOKEN = config.idr.secrets.api-token;
+idr.secrets."app-env-${meta.id}".secrets.API_TOKEN = config.idr.secrets."api-token-${meta.id}";
 ```
 
 ### Use a file of the machine
@@ -278,8 +280,8 @@ copied to the store, for a public file such as a CA certificate:
 
 ```nix
 idr.secrets = {
-  carrier-key.path = "/var/lib/carrier/tls/key.pem";
-  carrier-ca.path = ./carrier-ca.pem;
+  "carrier-key-${meta.id}".path = "/var/lib/carrier-${meta.id}/tls/key.pem";
+  "carrier-ca-${meta.id}".path = ./carrier-ca.pem;
 };
 ```
 
@@ -297,7 +299,7 @@ A file on a filesystem that mounts later is not waited for.
 a group that another application reads the file with:
 
 ```nix
-idr.secrets.site-cert = {
+idr.secrets."site-cert-${meta.id}" = {
   path = "/var/lib/acme/example.com/cert.pem";
   group = "acme";
 };
@@ -345,7 +347,7 @@ secret's group.
 A module option that takes a secret accepts a declared one:
 
 ```nix
-my-module.password = config.idr.secrets.my-password;
+my-module.password = config.idr.secrets."my-password-${meta.id}";
 ```
 
 or a source written in its place, like an `idr.secrets` entry:
@@ -360,10 +362,10 @@ my-module.password = {
 The inputs of a generated secret take both forms too, as in the
 [template example](#generate-files-from-secrets).
 
-A machine that provides a secret becomes a recipient of its SOPS file in the
-generated `.sops.yaml`, even when the file is in another machine's or role's
-directory of the same project; a file elsewhere needs a rule of its own in
-`idr.sops.creation_rules`. List machines of other projects in the source's
+Keep every SOPS file in the directory of a machine or of a role. A machine
+that provides a secret becomes a recipient of its SOPS file in the generated
+`.sops.yaml`, even when the file is in another machine's or role's directory
+of the same project. List machines of other projects in the source's
 `recipientMachines`. Recipients can decrypt the whole file, so keep a shared
 secret in a file of its own; a machine's default SOPS file is refused.
 
@@ -414,7 +416,8 @@ declares its secrets in its own `idr.secrets` and reads them from its own
 `idr.secrets`, as a machine does:
 
 ```nix
-system.services.my-app = {config, ...}: {
+# nix/role/my-app/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+system.services."my-app-${meta.id}" = {config, ...}: {
   idr.secrets.api-token = {
     sopsFile = ./my-app.enc.json;
     key = "api_token";
@@ -425,26 +428,28 @@ system.services.my-app = {config, ...}: {
 ```
 
 The machine provides each one as `svc-<service>--<name>`, here
-`svc-my-app--api-token`. A nested service's name is joined with its parents' by
-`-`, so `services.worker` of `my-app` provides `svc-my-app-worker--<name>`. All
-units of a service share its secrets. A module the service imports can declare
-an option of type `top.idr-lib.types.secret` and list its value in the service's
+`svc-my-app-<role-id>--api-token`. A nested service's name is joined with its
+parents' by `-`, so `services.worker` of `my-app` provides
+`svc-my-app-<role-id>-worker--<name>`. All units of a service share its
+secrets. A module the service imports can declare an option of type
+`top.idr-lib.types.secret` and list its value in the service's
 `idr.secrets-used`.
 
 ### Connect a service
 
-For example, extend an existing `my-app` service to read the generated `app-env`
-file and restart when its input secrets change:
+For example, this service reads the generated environment file and restarts
+when its input secrets change:
 
 ```nix
-systemd.services.my-app = let
-  secret = config.idr.secrets.app-env;
+systemd.services."my-app-${meta.id}" = let
+  secret = config.idr.secrets."app-env-${meta.id}";
 in {
+  # ... process and other settings
   wants = [secret.restartTarget];
   after = [secret.restartTarget];
   serviceConfig.EnvironmentFile = secret.path;
 };
-idr.secrets-restarts = [{service = "my-app"; target = config.idr.secrets.app-env.restartTarget;}];
+idr.secrets-restarts = [{service = "my-app-${meta.id}"; target = config.idr.secrets."app-env-${meta.id}".restartTarget;}];
 ```
 
 An `EnvironmentFile` change requires a restart. A deployment that changes the
@@ -456,20 +461,20 @@ in `idr.secrets-restarts` and reloads its reload target, as the renewal of a
 certificate by ACME does here:
 
 ```nix
-idr.secrets.site-key = {
+idr.secrets."site-key-${meta.id}" = {
   path = "/var/lib/acme/example.com/key.pem";
   group = "acme";
 };
-idr.secrets-restarts = [{service = "my-app"; target = config.idr.secrets.site-key.restartTarget;}];
+idr.secrets-restarts = [{service = "my-app-${meta.id}"; target = config.idr.secrets."site-key-${meta.id}".restartTarget;}];
 security.acme.certs."example.com" = {
-  postRun = "systemctl --no-block try-restart my-app.service";
-  reloadServices = [config.idr.secrets.site-key.reloadTarget];
+  postRun = "systemctl --no-block try-restart my-app-${meta.id}.service";
+  reloadServices = [config.idr.secrets."site-key-${meta.id}".reloadTarget];
 };
 ```
 
 The reload also generates anew the secrets made from the file, as an
-`app-env` with the key among its `secrets`, and the machine then restarts the
-services listed for them.
+environment file with the key among its `secrets`, and the machine then
+restarts the services listed for them.
 
 If the application reads the file itself, give it read access by adding
 `secret.group` to its `serviceConfig.SupplementaryGroups`. If it can reread the
@@ -477,9 +482,10 @@ file on reload, leave it out of `idr.secrets-restarts` and follow the
 secret's reload target:
 
 ```nix
-systemd.services.my-app = let
-  secret = config.idr.secrets.app-env;
+systemd.services."my-app-${meta.id}" = let
+  secret = config.idr.secrets."app-env-${meta.id}";
 in {
+  # ... process and other settings
   wants = [secret.reloadTarget];
   after = [secret.reloadTarget];
   partOf = [secret.reloadTarget];
@@ -501,11 +507,8 @@ by the units' names. Its instances can
 [restart by turns](../mesh/README.md#health-checks-and-rolling-restarts):
 
 ```nix
-system.services.my-app = {config, ...}: {
-  idr.secrets.token = {sopsFile = ./my-app.enc.json; key = "token";};
-  idr.secrets-restarts = [config.idr.secrets.token.restartTarget];
-  systemd.service.serviceConfig.LoadCredential = "token:${config.idr.secrets.token.path}";
-};
+# nix/role/my-app/nixos-module.nix, in the my-app service
+idr.secrets-restarts = [config.idr.secrets.api-token.restartTarget];
 ```
 
 For both lists, a secret of a JSON SOPS file has changed when its encrypted

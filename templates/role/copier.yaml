@@ -1,5 +1,8 @@
 name:
   type: str
+name_nix:
+  type: str
+  when: false
 id:
   type: str
   default: >-
@@ -9,7 +12,6 @@ _skip_if_exists:
   - flake-module.nix
   - "{{ name }}/flake-module.nix"
   - "{{ name }}/nixos-module.nix"
-  - "{{ name }}/meta.json"
 _tasks:
-  - [chmod, u+rw, flake-module.nix, "{{ name }}/flake-module.nix", "{{ name }}/nixos-module.nix", "{{ name }}/meta.json"]
-  - [git, add, --, flake-module.nix, "{{ name }}/flake-module.nix", "{{ name }}/nixos-module.nix", "{{ name }}/meta.json"]
+  - [chmod, u+rw, flake-module.nix, "{{ name }}/flake-module.nix", "{{ name }}/nixos-module.nix"]
+  - [git, add, --, flake-module.nix, "{{ name }}/flake-module.nix", "{{ name }}/nixos-module.nix"]

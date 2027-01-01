@@ -1,4 +1,6 @@
 top: {lib, ...}: {
+  imports = top.idr-lib.importApplyAll top [./checks/streams.nix ./checks/whip.nix];
+
   flake.modules.service.livekit-ingress = lib.modules.importApply ./service-module.nix top;
 
   perSystem = {pkgs, ...}: {

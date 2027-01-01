@@ -16,29 +16,36 @@ It runs IDR's `yugabyte_2026_1` package, and the role installs
 Define the cluster's service in a role of its own. Set its mesh ID and a PSK
 shared by its nodes, and give each node a data directory on a ZFS dataset,
 as [data directories](../systemd/README.md#data-directories-of-modular-services)
-describe.
+describe. The roles declare their services' mesh IDs in their
+[metadata](../../docs/mk-role.md#role-metadata).
+
+```nix
+# nix/role/orders-db/flake-module.nix
+idr.meta.roles.orders-db.ordersDbId = "aaaaaaaaaaaa";
+
+# nix/role/shop/flake-module.nix
+idr.meta.roles.shop.shopId = "bbbbbbbbbbbb";
+```
 
 ```nix
 # nix/role/orders-db/nixos-module.nix
 top: {config, lib, pkgs, ...}: let
-  inherit (lib.importJSON ./meta.json) id;
-  roleName = "orders-db-${id}";
-  cfg = config.idr.roles.${roleName};
-  shopId = top.self.nixosConfigurations.shop-1.config.system.services.shop.idr.mesh.id;
+  meta = top.self.idr.meta.roles.orders-db;
+  cfg = config.idr.roles.${meta.name};
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the orders database";
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the orders database";
 
   config = lib.mkIf cfg.enable {
     environment.systemPackages = [top.inputs.idr.packages.${pkgs.stdenv.hostPlatform.system}.idr-yugabytedb];
-    disko.devices.zpool.p1.datasets.orders-db.type = "zfs_fs";
+    disko.devices.zpool.p1.datasets."orders-db-${meta.id}".type = "zfs_fs";
 
-    system.services.orders-db = {
+    system.services."orders-db-${meta.id}" = {
       imports = [top.inputs.idr.modules.service.yugabytedb];
-      idr.mesh.id = id;
-      idr.mesh.peers.${id}.psk = {sopsFile = ./cluster-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+      idr.mesh.id = meta.ordersDbId;
+      idr.mesh.peers.${meta.ordersDbId}.psk = {sopsFile = ./cluster-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       idr.dataDirs.default = {
-        path = "/p1/orders-db";
+        path = "/p1/orders-db-${meta.id}";
         requiredMount = true;
       };
       idr.yugabytedb = {
@@ -46,7 +53,7 @@ in {
         quorumCheckTimeoutSeconds = 10;
         replicaCatchUpSeconds = 120;
         clients.shop = {
-          meshId = shopId;
+          meshId = top.self.idr.meta.roles.shop.shopId;
           psk = {sopsFile = ./shop-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         };
         backup.schedule = "daily";
@@ -58,7 +65,7 @@ in {
 
 ```nix
 # nix/machine/db/configuration.nix
-idr.roles."orders-db-<id>".enable = true;
+idr.roles.${top.self.idr.meta.roles.orders-db.name}.enable = true;
 ```
 
 Keep each [generated PSK](../secrets/README.md#generate-a-sops-value) in a SOPS file of its own.
@@ -74,8 +81,8 @@ The mesh keeps the selected names in the
 even when every VM stops. Each node also saves them with its data and
 restores a lost record, as after the mesh's etcd was rebuilt. Keep the same
 master count. When moving a database to another VM, move
-`instance-name.json` with it, here in `/p1/orders-db`. The mesh address can
-change.
+`instance-name.json` with it, here in `/p1/orders-db-<role-id>`. The mesh
+address can change.
 
 To add tablet servers, deploy more VMs with the same configuration and
 empty disks. A fresh VM gets a new identity. To [replace a master](#machines),
@@ -92,31 +99,34 @@ access, so share only YSQL with the application through a
 [socket proxy](../network/README.md#proxy-individual-sockets).
 
 ```nix
-# In the role
+# In the orders-db role, in place of the service above
 {
   idr.network.namespaces = {
-    orders-db = {};
-    shop.links.orders-db.proxies.ysql = {
+    "orders-db-${meta.id}" = {};
+    "shop-${top.self.idr.meta.roles.shop.id}".links."orders-db-${meta.id}".proxies.ysql = {
       listen = "[::1]:5433";
       target = "[::1]:5433";
     };
   };
-  system.services.orders-db = {
+  system.services."orders-db-${meta.id}" = {
     imports = [top.inputs.idr.modules.service.yugabytedb];
-    idr.network.join = "orders-db";
-    idr.dataDirs.default.path = "/persist/orders-db";
-    idr.yugabytedb.ysql = {
-      roles.shop.password = {sopsFile = ./shop.enc.json; key = "password";};
-      databases.shop = {};
+    idr.network.join = "orders-db-${meta.id}";
+    idr.dataDirs.default.path = "/persist/orders-db-${meta.id}";
+    idr.yugabytedb = {
+      ysql = {
+        roles.shop.password = {sopsFile = ./shop.enc.json; key = "password";};
+        databases.shop = {};
+      };
+      backup.schedule = "daily";
     };
   };
 }
 ```
 
-The application in `shop` connects to `::1` on port 5433 with the role
-and database `shop` and the password from the secret. The node runs one
-master and takes its own scheduled backups. The `clients` and `gateways`
-options use mesh addresses and require the mesh.
+The application in the `shop` role's namespace connects to `::1` on port 5433
+with the role and database `shop` and the password from the secret. The node
+runs one master and takes its own scheduled backups. The `clients` and
+`gateways` options use mesh addresses and require the mesh.
 
 ### Replica placement
 
@@ -125,7 +135,8 @@ Set it to `dc.eu.a`, `dc.eu.b` and `dc.eu.c` on the three machines and use
 these settings in the role.
 
 ```nix
-system.services.orders-db.idr.yugabytedb = {
+# nix/role/orders-db/nixos-module.nix, in the orders-db service
+idr.yugabytedb = {
   masters = 3;
   inherit (cfg) location;
   placement = "dc.eu.a,dc.eu.b,dc.eu.c";
@@ -148,20 +159,19 @@ client, from any machine that runs the cluster:
 ```nix
 # nix/role/shop/nixos-module.nix
 top: {config, lib, pkgs, ...}: let
-  inherit (lib.importJSON ./meta.json) id;
-  roleName = "shop-${id}";
-  cfg = config.idr.roles.${roleName};
-  ordersDb = top.self.nixosConfigurations.db-1.config.system.services.orders-db;
+  meta = top.self.idr.meta.roles.shop;
+  cfg = config.idr.roles.${meta.name};
+  ordersDb = top.self.nixosConfigurations.db.config.system.services."orders-db-${top.self.idr.meta.roles.orders-db.id}";
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the shop";
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the shop";
 
   config = lib.mkIf cfg.enable {
-    system.services.shop = {
+    system.services."shop-${meta.id}" = {
       imports = [
         ordersDb.idr.yugabytedb.clients.shop.module
       ];
-      idr.mesh.id = id;
+      idr.mesh.id = meta.shopId;
       process.argv = [(lib.getExe top.self.packages.${pkgs.stdenv.hostPlatform.system}.shop)];
       systemd.service.serviceConfig.DynamicUser = true;
     };
@@ -189,28 +199,29 @@ another form, read `config.idr.yugabytedb-client.shop`: `host`, `port`,
 cluster when it runs in the service's workload:
 
 ```nix
-# nix/role/shop/nixos-module.nix
-system.services.shop = {config, ...}: {
-  # ... imports, mesh ID and process as above
-  idr.mesh.units = ["migrate"];
-  systemd.services.migrate.environment = config.idr.yugabytedb-client.shop.environment;
-};
+# In the shop service, written as {config, ...}: { ... }
+idr.mesh.units = ["migrate"];
+systemd.services.migrate.environment = config.idr.yugabytedb-client.shop.environment;
 ```
 
 Set `ycql = true` on a client that also uses YCQL. YCQL keeps upstream's
 default of no authentication, so such a client has every right there.
 
 ```nix
-# nix/role/orders-db/nixos-module.nix, in system.services.orders-db
+# nix/role/events/flake-module.nix
+idr.meta.roles.events.eventsId = "cccccccccccc";
+
+# nix/role/orders-db/nixos-module.nix, in the orders-db service
 idr.yugabytedb.clients.events = {
-  meshId = top.self.nixosConfigurations.events-1.config.system.services.events.idr.mesh.id;
+  meshId = top.self.idr.meta.roles.events.eventsId;
   psk = {sopsFile = ./events-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
   ycql = true;
 };
 ```
 
-A client in another project imports the module from that project's input,
-and the PSK's source lists its machines in `recipientMachines`.
+A client in another project imports the module from that project's input.
+The cluster's role then declares the client's mesh ID in its own metadata,
+and the PSK's source lists the client's machines in `recipientMachines`.
 
 ### Roles, databases and SQL
 
@@ -218,7 +229,7 @@ Declare further roles and databases, and SQL that sets up a database, in
 the cluster's service:
 
 ```nix
-# nix/role/orders-db/nixos-module.nix, in system.services.orders-db
+# nix/role/orders-db/nixos-module.nix, in the orders-db service
 idr.yugabytedb = {
   ysql.roles.report = {
     password = {sopsFile = ./report.enc.json; key = "password"; generate.password = {}; rotate = null;};
@@ -263,7 +274,7 @@ password. YSQL's `jwt` method checks it against the provider's keys, which
 it fetches at each login, and lets its groups choose the role:
 
 ```nix
-# nix/role/orders-db/nixos-module.nix, in system.services.orders-db
+# nix/role/orders-db/nixos-module.nix, in the orders-db service
 idr.yugabytedb = {
   ysql.roles.analysts.options.LOGIN = true;
   ysql.databases.shop.sql = ''
@@ -275,13 +286,20 @@ idr.yugabytedb = {
   settings.tserver.ysql_ident_conf_csv = ["idp analysts analysts"];
 };
 idr.envoy.gateways.public = {
-  id = "b2b2b2b2b2b2";
+  id = top.self.idr.meta.roles.ingress.ingressId;
   psk = {sopsFile = ./ingress-psk.enc.json; key = "psk";};
   # The role declares ysql.example.com's certificate in its flake-module.nix.
-  ingress.certificates = [top.config.idr.secrets."ysql-${(lib.importJSON ./meta.json).id}".certificate];
+  ingress.certificates = [top.config.idr.secrets."ysql-${meta.id}".certificate];
 };
 # The provider's keys, behind the same ingress.
-idr.mesh.peers."b2b2b2b2b2b2".names = ["auth.example.com"];
+idr.mesh.peers.${top.self.idr.meta.roles.ingress.ingressId}.names = ["auth.example.com"];
+```
+
+The ingress also lets the database reach its HTTPS port, for the provider's keys:
+
+```nix
+# nix/role/ingress/nixos-module.nix, in the ingress service
+idr.mesh.peers.${top.self.idr.meta.roles.orders-db.ordersDbId}.inbound.https = {proto = "tcp"; port = 443;};
 ```
 
 The ingress publishes port 5432 and has a listener `postgresql` on it,
@@ -308,7 +326,7 @@ Sessions last beyond the token; a new login takes a new one.
 yb-tserver, by name:
 
 ```nix
-# nix/role/orders-db/nixos-module.nix, in system.services.orders-db
+# nix/role/orders-db/nixos-module.nix, in the orders-db service
 idr.yugabytedb.settings = {
   master.replication_factor = 5;
   tserver = {
@@ -364,7 +382,7 @@ upgrade, once every node runs it; until then, deploying the previous
 release rolls it back.
 
 ```console
-# idr-yugabytedb orders-db yb-admin finalize_upgrade
+# idr-yugabytedb orders-db-<role-id> yb-admin finalize_upgrade
 ```
 
 The module does not upgrade YSQL to a new major version of PostgreSQL:
@@ -390,14 +408,14 @@ For a dump on demand, as before an upgrade, run `ysql_dump` through
 `idr-yugabytedb`:
 
 ```console
-# idr-yugabytedb orders-db ysql_dump --create --include-yb-metadata -f /p1/orders-db/shop.sql shop
+# idr-yugabytedb orders-db-<role-id> ysql_dump --create --include-yb-metadata -f /p1/orders-db-<role-id>/shop.sql shop
 ```
 
 To restore a database, stop its applications and choose a backup set.
 This example uses the December 9 backup on `db-2`.
 
 ```console
-# ls /p1/orders-db/data/backups/
+# ls /p1/orders-db-<role-id>/data/backups/
 2026-12-08T00:00:00Z  2026-12-09T00:00:00Z
 ```
 
@@ -407,15 +425,15 @@ Check the output for any other errors and resolve them before restoring
 the databases.
 
 ```console
-# idr-yugabytedb orders-db ysqlsh -X -f /p1/orders-db/data/backups/2026-12-09T00:00:00Z/globals.sql
+# idr-yugabytedb orders-db-<role-id> ysqlsh -X -f /p1/orders-db-<role-id>/data/backups/2026-12-09T00:00:00Z/globals.sql
 ```
 
 Drop `shop` if it exists, then restore it from the same backup set. Stop
 on the first error in the database dump.
 
 ```console
-# idr-yugabytedb orders-db ysqlsh -c 'DROP DATABASE IF EXISTS shop'
-# idr-yugabytedb orders-db ysqlsh -v ON_ERROR_STOP=1 -f /p1/orders-db/data/backups/2026-12-09T00:00:00Z/shop.sql
+# idr-yugabytedb orders-db-<role-id> ysqlsh -c 'DROP DATABASE IF EXISTS shop'
+# idr-yugabytedb orders-db-<role-id> ysqlsh -v ON_ERROR_STOP=1 -f /p1/orders-db-<role-id>/data/backups/2026-12-09T00:00:00Z/shop.sql
 ```
 
 The dumps cover YSQL only. They omit YCQL keyspaces. Snapshots of the data
@@ -430,7 +448,7 @@ and cannot start again. On a surviving node, check that a majority of the
 masters are `ALIVE` and one is `LEADER`.
 
 ```console
-# idr-yugabytedb orders-db yb-admin list_all_masters
+# idr-yugabytedb orders-db-<role-id> yb-admin list_all_masters
 ```
 
 The lost master's name is the part before the first dot in its
@@ -439,7 +457,7 @@ empty dataset before its first boot with the database role. If the file
 was lost, recreate it as root with that name in place of `<name>`.
 
 ```console
-# echo '{"version":1,"state":"<name>"}' | install -m 0600 /dev/stdin /p1/orders-db/instance-name.json
+# echo '{"version":1,"state":"<name>"}' | install -m 0600 /dev/stdin /p1/orders-db-<role-id>/instance-name.json
 ```
 
 Start the replacement with the same configuration. It takes the lost
@@ -455,7 +473,7 @@ masters `ALIVE`. On a running node, check replication using the leader's
 full host name from that list in place of `<leader-host>`.
 
 ```console
-# nsenter --target "$(systemctl show -P MainPID orders-db.service)" --mount --net -- \
+# nsenter --target "$(systemctl show -P MainPID orders-db-<role-id>.service)" --mount --net -- \
     curl -fsS --noproxy '*' 'http://<leader-host>:7000/api/v1/health-check'
 ```
 
@@ -469,11 +487,11 @@ appears as `DEAD` in the masters' list a minute later. Remove it there
 and take its address off the blacklist so that another server can use it.
 
 ```console
-# idr-yugabytedb orders-db yb-admin list_all_tablet_servers
-# idr-yugabytedb orders-db yb-admin change_blacklist ADD <address>:9100
-# idr-yugabytedb orders-db yb-admin get_load_move_completion
-# idr-yugabytedb orders-db yb-admin remove_tablet_server <uuid>
-# idr-yugabytedb orders-db yb-admin change_blacklist REMOVE <address>:9100
+# idr-yugabytedb orders-db-<role-id> yb-admin list_all_tablet_servers
+# idr-yugabytedb orders-db-<role-id> yb-admin change_blacklist ADD <address>:9100
+# idr-yugabytedb orders-db-<role-id> yb-admin get_load_move_completion
+# idr-yugabytedb orders-db-<role-id> yb-admin remove_tablet_server <uuid>
+# idr-yugabytedb orders-db-<role-id> yb-admin change_blacklist REMOVE <address>:9100
 ```
 
 ### Administration
@@ -486,6 +504,6 @@ and `ysqlsh`, `ysql_dump` and `ysql_dumpall` as the superuser `yugabyte`
 over the node's socket.
 
 ```console
-# idr-yugabytedb orders-db yb-admin get_universe_config
-# idr-yugabytedb orders-db ysqlsh -c 'SELECT * FROM yb_servers()'
+# idr-yugabytedb orders-db-<role-id> yb-admin get_universe_config
+# idr-yugabytedb orders-db-<role-id> ysqlsh -c 'SELECT * FROM yb_servers()'
 ```

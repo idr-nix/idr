@@ -22,13 +22,15 @@ are configured by default. Declaring an instance enables it unless its `enable`
 option is false.
 
 For a project folder named `my-project`, declare instances from a role or machine
-configuration:
+configuration. A role ends the names in its ID, as it does for
+[every name it claims on the machine](mk-role.md#role-metadata):
 
 ```nix
+# In a role
 idr.project.my-project.some-module = {
-  first = {};
-  second = {};
-  paused.enable = false;
+  "first-${meta.id}" = {};
+  "second-${meta.id}" = {};
+  "paused-${meta.id}".enable = false;
 };
 ```
 

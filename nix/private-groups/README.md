@@ -4,19 +4,18 @@ IDR creates a group for each resource that needs its own permissions, such
 as a secret, a managed shared directory or a Nix daemon's client socket.
 Several services can use the same resource.
 
-A machine or role can also declare a group. Give its owner a descriptive
-name so that a collision reports both resources. Declare the group once
-and refer to it by name wherever it grants access.
+A machine or role can also declare a group, with the NixOS module
+`private-groups`. Give its owner a descriptive name so that a collision
+reports both resources. Declare the group once and refer to it by name
+wherever it grants access.
 
 ```nix
-{inputs, ...}: {
-  imports = [inputs.idr.modules.nixos.private-groups];
-  idr.privateGroups = [{
-    name = "reports-readers";
-    owner = "weekly reports";
-  }];
-  systemd.services.dashboard.serviceConfig.SupplementaryGroups = ["reports-readers"];
-}
+# In the reports role
+idr.privateGroups = [{
+  name = "reports-readers-${meta.id}";
+  owner = "weekly reports";
+}];
+systemd.services."dashboard-${meta.id}".serviceConfig.SupplementaryGroups = ["reports-readers-${meta.id}"];
 ```
 
 For a persistent system user, declare the account in `users.users` on the
@@ -40,9 +39,10 @@ choose another range. For a fixed ID, set `users.users.<name>.uid` or
 `users.groups.<name>.gid` when creating the account.
 
 ```nix
-{
+# nix/machine/<name>/configuration.nix
+top: {...}: {
   idr.privateIdRange = {from = 54000; to = 54999;};
-  users.groups.reports-readers.gid = 53001;
+  users.groups."reports-readers-${top.self.idr.meta.roles.reports.id}".gid = 53001;
 }
 ```
 

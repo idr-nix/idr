@@ -1,5 +1,13 @@
 top: {lib, ...}: {
-  imports = top.idr-lib.importApplyAll top [./lan/flake-module.nix ./server/flake-module.nix];
+  imports = top.idr-lib.importApplyAll top [
+    ./lan/flake-module.nix
+    ./server/flake-module.nix
+    ./checks/relay.nix
+    ./datagram/checks/datagram.nix
+    ./nats/checks/rendezvous.nix
+    ./portmap/check.nix
+    ./turn/check/default.nix
+  ];
   flake.modules.nixos.connectivity = lib.modules.importApply ./nixos-module.nix top;
 
   idr.reminders.libplum-release = {

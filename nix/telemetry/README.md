@@ -21,13 +21,13 @@ Declare the service's endpoints next to it. This example shows a
 ```nix
 # nix/role/orders/nixos-module.nix
 top: {config, lib, ...}: let
-  roleName = "orders-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
+  meta = top.self.idr.meta.roles.orders;
+  cfg = config.idr.roles.${meta.name};
 in {
   # ... generated role declarations
 
   config = lib.mkIf cfg.enable {
-    system.services.orders = {config, ...}: {
+    system.services."orders-${meta.id}" = {config, ...}: {
       # ... process, mesh ID and peers
       idr.telemetry = {
         labels.team = "shop";
@@ -46,12 +46,12 @@ in {
         # A file that the program keeps up to date.
         metrics.queue = {
           format = "prometheus";
-          file = "/run/orders/queue.prom";
+          file = "/run/orders-${meta.id}/queue.prom";
         };
         # A log file that the program writes in place of standard output.
         logs.access = {
           format = "text";
-          file = "/var/log/orders/access.log";
+          file = "/var/log/orders-${meta.id}/access.log";
         };
         # Changes the service's journal entries before any sink gets them.
         journal.stages = [
@@ -139,8 +139,8 @@ their own:
 ```nix
 # nix/role/database/nixos-module.nix
 top: {config, lib, ...}: let
-  roleName = "database-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
+  meta = top.self.idr.meta.roles.database;
+  cfg = config.idr.roles.${meta.name};
 in {
   # ... generated role declarations
 
@@ -150,7 +150,7 @@ in {
       enable = true;
       listenAddress = "127.0.0.1";
     };
-    idr.telemetry.sources.postgresql = {
+    idr.telemetry.sources."postgresql-${meta.id}" = {
       units = ["postgresql.service" "prometheus-postgres-exporter.service"];
       metrics.server = {
         format = "prometheus";
@@ -216,48 +216,45 @@ Declare alerting rules next to what they watch, in groups. A group on a
 modular service, with a unit test:
 
 ```nix
-# nix/role/orders/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.orders = {
-  # ... as above
-  idr.telemetry.alerts.orders = {
-    rules.OrdersFailing = {
-      expr = ''sum by (machine) (rate(orders_failed_total{source="orders"}[5m])) > 1'';
-      for = "10m";
-      labels.severity = "page";
-      annotations.summary = "Orders fail on {{ $labels.machine }}.";
-    };
-    tests = [
-      {
-        interval = "1m";
-        input_series = [
-          {series = ''orders_failed_total{source="orders", machine="m1"}''; values = "0+120x20";}
-        ];
-        alert_rule_test = [
-          {
-            eval_time = "15m";
-            alertname = "OrdersFailing";
-            exp_alerts = [
-              {
-                exp_labels = {machine = "m1"; severity = "page";};
-                exp_annotations.summary = "Orders fail on m1.";
-              }
-            ];
-          }
-        ];
-      }
-    ];
+# nix/role/orders/nixos-module.nix, in the orders service
+idr.telemetry.alerts.orders = {
+  rules.OrdersFailing = {
+    expr = ''sum by (machine) (rate(orders_failed_total{source="orders-${meta.id}"}[5m])) > 1'';
+    for = "10m";
+    labels.severity = "page";
+    annotations.summary = "Orders fail on {{ $labels.machine }}.";
   };
+  tests = [
+    {
+      interval = "1m";
+      input_series = [
+        {series = ''orders_failed_total{source="orders-${meta.id}", machine="m1"}''; values = "0+120x20";}
+      ];
+      alert_rule_test = [
+        {
+          eval_time = "15m";
+          alertname = "OrdersFailing";
+          exp_alerts = [
+            {
+              exp_labels = {machine = "m1"; severity = "page";};
+              exp_annotations.summary = "Orders fail on m1.";
+            }
+          ];
+        }
+      ];
+    }
+  ];
 };
 ```
 
 And one on a host source, in LogQL:
 
 ```nix
-# nix/role/database/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-idr.telemetry.sources.postgresql.alerts.postgresql = {
+# nix/role/database/nixos-module.nix, in idr.telemetry.sources."postgresql-${meta.id}"
+alerts.postgresql = {
   language = "logql";
   rules.PostgresqlPanics.expr =
-    ''sum by (machine) (count_over_time({source="postgresql"} |= "PANIC" [5m])) > 0'';
+    ''sum by (machine) (count_over_time({source="postgresql-${meta.id}"} |= "PANIC" [5m])) > 0'';
 };
 ```
 
@@ -294,16 +291,13 @@ Declare Grafana dashboards next to what they show. Their inputs are the data
 sources that they query, by signal:
 
 ```nix
-# nix/role/orders/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.orders = {
-  # ... as above
-  idr.telemetry.dashboards.overview = {
-    file = ./dashboards/orders.json;
-    folder = "Shop";
-    inputs = {
-      metrics.signal = "metrics";
-      logs = {signal = "logs"; optional = true;};
-    };
+# nix/role/orders/nixos-module.nix, in the orders service
+idr.telemetry.dashboards.overview = {
+  file = ./dashboards/orders.json;
+  folder = "Shop";
+  inputs = {
+    metrics.signal = "metrics";
+    logs = {signal = "logs"; optional = true;};
   };
 };
 ```
@@ -329,10 +323,9 @@ system.services.orders = {
 IDR's modules ship dashboards. `enable = false` leaves one out:
 
 ```nix
-# nix/role/monitoring/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-idr.telemetry.sources = lib.mkIf config.idr.mesh.enable {
-  idr-mesh.dashboards.workloads.enable = false;
-};
+# nix/role/monitoring/nixos-module.nix, in
+# idr.telemetry.sources = lib.mkIf config.idr.mesh.enable { ... }
+idr-mesh.dashboards.workloads.enable = false;
 ```
 
 ### What the collector reaches

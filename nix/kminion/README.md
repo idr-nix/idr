@@ -10,14 +10,20 @@ Run one instance per cluster on a machine with a
 The `lag` service on `monitor1` watches a group named `orders-worker` on
 the [orders topic](../kafka/README.md#clients-topics-and-acls). It reads
 committed offsets through Kafka's Admin API without reading messages.
-Keep the peer key in its own SOPS file.
+Keep the peer key in its own SOPS file. The `kafka-lag` role declares the mesh
+ID of `lag` in its [metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-# In the monitoring role
-system.services.lag = {
+# nix/role/kafka-lag/flake-module.nix
+idr.meta.roles.kafka-lag.lagId = "4b61666b6104";
+```
+
+```nix
+# In the kafka-lag role
+system.services."lag-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.kminion];
-  idr.mesh.id = "4b61666b6104";
-  idr.kafkaClients."4b61666b6101" = {
+  idr.mesh.id = meta.lagId;
+  idr.kafkaClients.${top.self.idr.meta.roles.kafka.kafkaId} = {
     psk = {sopsFile = ./lag-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
     acls = {
       orders = {
@@ -33,9 +39,9 @@ system.services.lag = {
   idr.kminion.maxConsumerLag = 1000;
 };
 
-# In the broker role, alongside the other client imports
-system.services.kafka.imports = [
-  top.self.nixosConfigurations.monitor1.config.system.services.lag.idr.kafkaClients."4b61666b6101".module
+# In the kafka service, alongside the other client imports
+imports = [
+  top.self.nixosConfigurations.monitor1.config.system.services."lag-${top.self.idr.meta.roles.kafka-lag.id}".idr.kafkaClients.${meta.kafkaId}.module
 ];
 ```
 
@@ -63,12 +69,12 @@ With the [standalone Kafka example](../kafka/README.md#monitoring-and-a-local-in
 give KMinion the broker address and join the same private namespace.
 
 ```nix
-# In the role with the local broker
-system.services.lag = {
+# In the orders role, with the local broker
+system.services."lag-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.kminion];
-  idr.network.join = "events";
+  idr.network.join = "events-${meta.id}";
   idr.kminion.settings = {
-    kafka.brokers = [config.system.services.kafka.idr.kafka.bootstrapServers];
+    kafka.brokers = [config.system.services."kafka-${meta.id}".idr.kafka.bootstrapServers];
     minion.consumerGroups.allowedGroups = ["/^orders-/"];
   };
 };
@@ -80,8 +86,8 @@ SASL over TLS, use a [runtime secret](../secrets/README.md#secrets-in-module-opt
 for the password.
 
 ```nix
-# In the role with the egress grant
-system.services.lag.idr.kminion.settings.kafka = {
+# In the lag service, with the egress grant
+idr.kminion.settings.kafka = {
   brokers = ["broker.example.com:9093"];
   tls.enabled = true;
   sasl = {

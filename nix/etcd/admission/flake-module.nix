@@ -1,4 +1,6 @@
 top: _: {
+  imports = top.idr-lib.importApplyAll top [./checks/admission.nix];
+
   perSystem = {
     lib,
     pkgs,

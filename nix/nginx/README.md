@@ -9,43 +9,43 @@ runtime prefix, `/run/idr-nginx-<unit>/`.
 This role serves files and proxies requests to a local application.
 
 ```nix
-top: {...}: {
-  system.services.web = {
-    imports = [top.inputs.idr.modules.service.nginx];
-    idr.nginx.settings = {
-      worker_processes = "auto";
-      events.worker_connections = 2048;
-      http = {
-        gzip = true;
-        upstream.backend.server = {
-          primary = "127.0.0.1:9000";
-          backup = "127.0.0.1:9001 backup";
-        };
-        server.website = {
-          listen = "127.0.0.1:8080";
-          server_name = "example.com";
-          root = ./public;
-          location."/".try_files = "$uri $uri/ =404";
-          location."/api/" = {
-            proxy_pass = "http://backend";
-            proxy_set_header = {
-              host = "Host $host";
-              client = "X-Real-IP $remote_addr";
-            };
-            add_header.cache = {
-              priority = 200;
-              value = "Cache-Control no-store";
-            };
+# nix/role/web/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+system.services."web-${meta.id}" = {
+  imports = [top.inputs.idr.modules.service.nginx];
+  idr.nginx.settings = {
+    worker_processes = "auto";
+    events.worker_connections = 2048;
+    http = {
+      gzip = true;
+      upstream.backend.server = {
+        primary = "127.0.0.1:9000";
+        backup = "127.0.0.1:9001 backup";
+      };
+      server.website = {
+        listen = "127.0.0.1:8080";
+        server_name = "example.com";
+        root = ./public;
+        location."/".try_files = "$uri $uri/ =404";
+        location."/api/" = {
+          proxy_pass = "http://backend";
+          proxy_set_header = {
+            host = "Host $host";
+            client = "X-Real-IP $remote_addr";
+          };
+          add_header.cache = {
+            priority = 200;
+            value = "Cache-Control no-store";
           };
         };
       };
     };
   };
-}
+};
 ```
 
-To share an application's [network namespace](../network/README.md#place-a-service),
-set `system.services.web.idr.network.join = "application"`. The loopback
+To share the [network namespace](../network/README.md#place-a-service) of an
+`application` service in the role, set
+`idr.network.join = "application-${meta.id}"` on `web`. The loopback
 addresses then reach that application's namespace. For an independent
 [mesh workload](../mesh/README.md), set `idr.mesh.id` on `web` and give
 its clients access through `idr.mesh.peers.<id>.inbound`. A gateway can
@@ -80,8 +80,9 @@ Another module can extend a single directive, change the order or remove a
 statement. The following changes apply to the first example.
 
 ```nix
+# A module that the web service imports
 {lib, ...}: {
-  system.services.web.idr.nginx.settings.http = {
+  idr.nginx.settings.http = {
     upstream.backend.server = {
       primary = lib.mkForce "127.0.0.1:9100";
       backup = lib.mkForce null;
@@ -116,45 +117,52 @@ keep `access_log = false` or give Nginx a writable log file.
 
 An application can contribute part of a gateway's configuration. In this
 role the application listens on `[::]:9000`. The application supplies a
-route, and the gateway role chooses the listener and the clients it serves.
+route, and the gateway chooses the listener and the clients it serves.
+The role declares the mesh IDs of both in its
+[metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-top: {config, ...}: {
-  system.services.application = {
-    imports = [
-      top.self.modules.service.application
-      top.inputs.idr.modules.service.nginx-gateways
-    ];
-    idr.mesh.id = "aaaaaaaaaaaa";
-    idr.nginx.gateways.frontend = {
-      mesh = {
-        id = "bbbbbbbbbbbb";
-        psk = {sopsFile = ./nginx-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-        upstreams.application.port = 9000;
-      };
-      settings.http.server.website.location."/api/".proxy_pass =
-        "http://application";
-    };
-  };
+# nix/role/web/flake-module.nix
+idr.meta.roles.web.applicationId = "aaaaaaaaaaaa";
+idr.meta.roles.web.webId = "bbbbbbbbbbbb";
 
-  system.services.web = {
-    imports = [
-      config.system.services.application.idr.nginx.gateways.frontend.module
-    ];
-    idr.mesh.id = "bbbbbbbbbbbb";
-    idr.mesh.peers."aaaaaaaaaaaa".inbound.http = {proto = "tcp"; port = 8080;};
-    idr.nginx.settings.http.server.website = {
-      listen = "[::]:8080";
-      server_name = "example.com";
-      root = ./public;
+# nix/role/web/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+system.services."application-${meta.id}" = {
+  imports = [
+    top.self.modules.service.application
+    top.inputs.idr.modules.service.nginx-gateways
+  ];
+  idr.mesh.id = meta.applicationId;
+  idr.nginx.gateways.frontend = {
+    mesh = {
+      id = meta.webId;
+      psk = {sopsFile = ./nginx-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+      upstreams.application.port = 9000;
     };
+    settings.http.server.website.location."/api/".proxy_pass =
+      "http://application";
   };
-}
+};
+
+# In place of the web service above.
+system.services."web-${meta.id}" = {
+  imports = [
+    config.system.services."application-${meta.id}".idr.nginx.gateways.frontend.module
+  ];
+  idr.mesh.id = meta.webId;
+  idr.mesh.peers.${meta.applicationId}.inbound.http = {proto = "tcp"; port = 8080;};
+  idr.nginx.settings.http.server.website = {
+    listen = "[::]:8080";
+    server_name = "example.com";
+    root = ./public;
+  };
+};
 ```
 
 Each `module` imports Nginx. Several applications can contribute locations
-to the same `server.website`. For another machine, take the application from
-`top.self.nixosConfigurations.app-host.config.system.services.application`.
+to the same `server.website`. For an application that a role of its own runs
+on another machine, take the service from
+`top.self.nixosConfigurations.app-host.config.system.services."application-${top.self.idr.meta.roles.application.id}"`.
 Omit `mesh` to contribute settings alone, for example when Nginx joins the
 application's namespace and proxies to loopback.
 
@@ -173,8 +181,8 @@ on each Nginx service to monitor. Choose different ports for exporters
 sharing a network namespace.
 
 ```nix
-# In the web role
-system.services.web.idr.nginx.exporter = {
+# In the web service
+idr.nginx.exporter = {
   enable = true;
   port = 9113;
 };
@@ -199,18 +207,23 @@ file argument. For example, add TLS to the first server with a certificate
 chain and a private key.
 
 ```nix
-top: {config, lib, ...}: {
-  idr.secrets.web-key = top.config.idr.secrets."tls-${(lib.importJSON ./meta.json).id}";
-  idr.secrets.web-chain.chainOf = config.idr.secrets.web-key;
-  system.services.web.idr.nginx.settings.http.server.website = {
-    listen.tls = "127.0.0.1:8443 ssl";
-    ssl_certificate = config.idr.secrets.web-chain;
-    ssl_certificate_key = config.idr.secrets.web-key;
+# In the web role
+idr.secrets."web-key-${meta.id}" = top.config.idr.secrets."tls-${meta.id}";
+idr.secrets."web-chain-${meta.id}".chainOf = config.idr.secrets."web-key-${meta.id}";
+
+# In the web service. Here config is the machine's.
+idr.nginx.settings.http.server.website = {
+  # In place of the listen above.
+  listen = {
+    default = "127.0.0.1:8080";
+    tls = "127.0.0.1:8443 ssl";
   };
-}
+  ssl_certificate = config.idr.secrets."web-chain-${meta.id}";
+  ssl_certificate_key = config.idr.secrets."web-key-${meta.id}";
+};
 ```
 
-Declare [`tls-<id>`](../idr/certs/README.md) in the role's
+Declare [`tls-<role-id>`](../idr/certs/README.md) in the role's
 `flake-module.nix`. Nginx receives both runtime paths. For a source without `sopsFile`, put it in
 the occurrence's `value`, for example `ssl_certificate_key.default.value`.
 A secret contributed through a gateway needs a source that the gateway's
@@ -222,14 +235,13 @@ modules as follows. IDR loads the package's dynamic modules. Run upstream
 applications such as PHP-FPM in their own services.
 
 ```nix
-{pkgs, ...}: {
-  system.services.web.idr.nginx = {
-    package = pkgs.nginx.override {
-      modules = pkgs.nginx.modules ++ [pkgs.nginxModules.brotli];
-    };
-    settings.http.brotli = true;
+# In the web service. The role module takes pkgs as an argument.
+idr.nginx = {
+  package = pkgs.nginx.override {
+    modules = pkgs.nginx.modules ++ [pkgs.nginxModules.brotli];
   };
-}
+  settings.http.brotli = true;
+};
 ```
 
 IDR runs [`nginx -t`](https://nginx.org/en/docs/switches.html) at build time

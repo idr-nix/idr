@@ -131,14 +131,16 @@ and run a [publisher](#apply-from-a-machine) for each, on one machine or on seve
 A publisher reads and writes nothing in the others' namespaces. Each declaration
 names the drain controller in `maintenance` and imports the
 [add-ons' `state`](../kubernetes-addons/README.md#install) for Cilium. Bootstrap takes
-all declarations, here the one of the service `depot` with limits:
+all declarations, here the one of the service `depot`, in a role of the same name,
+with limits:
 
 ```nix
-# In the administration role
-system.services.initialize.idr.kubernetes-bootstrap.states = {
-  blue.bundle = control.publish.idr.kubernetes-state.bootstrap;
+# In the initialize service, in place of its states, with control as in the
+# bootstrap guide
+idr.kubernetes-bootstrap.states = {
+  blue.bundle = control."publish-${meta.id}".idr.kubernetes-state.bootstrap;
   depot = {
-    bundle = control.depot.idr.kubernetes-state.bootstrap;
+    bundle = control."depot-${top.self.idr.meta.roles.depot.id}".idr.kubernetes-state.bootstrap;
     allowed.namespaces = ["depot" "depot-*"];
   };
 };
@@ -200,20 +202,32 @@ privileged user.
 
 Run the publisher on one machine or on several for availability. Give its
 replicas the same declaration and application secrets and deploy them
-together. Each keeps its own record of the last successful run.
+together. Each keeps its own record of the last successful run. The roles declare
+the mesh IDs of their services in their
+[metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-# In the role of the publishing machine, which imports modules.nixos.certificates
-system.services.publish = {config, ...}: let
-  root = top.config.idr.secrets."kube-<id>".certificate.caBundle;
+# nix/role/administration/flake-module.nix
+idr.meta.roles.administration.publishId = "ffffffffffff";
+
+# nix/role/control/flake-module.nix
+idr.meta.roles.control.apiId = "aaaaaaaaaaaa";
+idr.meta.roles.control.caId = "777777777777";
+```
+
+```nix
+# In the administration role, which imports modules.nixos.certificates
+system.services."publish-${meta.id}" = {config, ...}: let
+  inherit (top.self.idr.meta.roles) control kube-ca;
+  root = top.config.idr.secrets."kube-${kube-ca.id}".certificate.caBundle;
 in {
   imports = with top.inputs.idr.modules.service; [kubernetes-state certificates];
   idr.mesh = {
-    id = "ffffffffffff";
-    peers."aaaaaaaaaaaa".psk = {sopsFile = ./publisher.enc.json; key = "api-psk"; generate.wireguard.psk = true;};
+    id = meta.publishId;
+    peers.${control.apiId}.psk = {sopsFile = ./publisher.enc.json; key = "api-psk"; generate.wireguard.psk = true;};
   };
   idr.certificates.cluster = {
-    id = "777777777777";
+    id = control.caId;
     psk = {sopsFile = ./publisher.enc.json; key = "ca-psk"; generate.wireguard.psk = true;};
     rootCertificate = root;
     issue.publisher.client.commonName = "blue:publisher";
@@ -221,7 +235,7 @@ in {
   idr.kubernetes-state = {...}: {
     imports = [./cluster.nix];
     api = {
-      server = "https://aaaaaaaaaaaa.mesh:6443";
+      server = "https://${control.apiId}.mesh:6443";
       caFile = root;
       client = config.idr.certificates.cluster.issue.publisher;
     };
@@ -251,7 +265,7 @@ same deployment. Deploy them together in any order.
 To apply at once, also after a failed run:
 
 ```sh
-systemctl reload-or-restart publish
+systemctl reload-or-restart publish-<role-id>
 ```
 
 To move the publisher, stop the old one and bring its
@@ -322,9 +336,9 @@ the publisher's user serves.
 
 ```nix
 # In a flake module
-{inputs, ...}: {
+top: {...}: {
   perSystem = {pkgs, ...}: let
-    cluster = inputs.idr.lib.kubernetesState pkgs ({lib, ...}: {
+    cluster = top.inputs.idr.lib.kubernetesState pkgs ({lib, ...}: {
       imports = [./cluster.nix];
       secrets.web-token = lib.mkForce {path = "/run/credentials/web-token";};
       secrets.web-token-previous = lib.mkForce {path = "/run/credentials/web-token-previous";};

@@ -12,33 +12,39 @@ OpenID Connect provider.
 Enable the same role on two machines. A
 [mesh singleton](../mesh/README.md#a-single-active-instance) runs one server.
 All data is in a [PostgreSQL cluster](../postgresql/README.md#high-availability).
-The other machine takes over within seconds, and people stay signed in. Use
-the mesh IDs of the vault and of the [Envoy ingress](../envoy/README.md#gateways)
-for `vaultId` and `edgeId`.
+The other machine takes over within seconds, and people stay signed in. An
+[Envoy ingress](../envoy/README.md#gateways) publishes the vault. The `vault`
+role declares the mesh ID of its service in its
+[metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-# In the database role
-system.services.db.idr.postgresql.clients.vault = {
-  meshId = vaultId;
+# nix/role/vault/flake-module.nix
+idr.meta.roles.vault.vaultId = "aaaaaaaaaaaa";
+```
+
+```nix
+# nix/role/database/nixos-module.nix, in the db service
+idr.postgresql.clients.vault = {
+  meshId = top.self.idr.meta.roles.vault.vaultId;
   psk = {sopsFile = ./vault-db.enc.json; key = "psk"; generate.wireguard.psk = true;};
 };
 ```
 
 ```nix
 # In the vault role
-system.services.vault = let
-  db = top.self.nixosConfigurations.db1.config.system.services.db;
+system.services."vault-${meta.id}" = let
+  db = top.self.nixosConfigurations.db1.config.system.services."db-${top.self.idr.meta.roles.database.id}";
 in {
   imports = [
     top.inputs.idr.modules.service.vaultwarden
     db.idr.postgresql.clients.vault.module
   ];
   idr.mesh = {
-    id = vaultId;
+    id = meta.vaultId;
     singleton.enable = true;
   };
   idr.envoy.gateways.public = {
-    id = edgeId;
+    id = top.self.idr.meta.roles.ingress.ingressId;
     psk = {sopsFile = ./edge.enc.json; key = "psk"; generate.wireguard.psk = true;};
     ingress.tlsListeners = ["https"];
   };
@@ -56,9 +62,9 @@ in {
   };
 };
 
-# In the ingress role, with HTTPS and a certificate for vault.example.com
-system.services.ingress.imports = [
-  top.self.nixosConfigurations.vault1.config.system.services.vault.idr.envoy.gateways.public.module
+# In the ingress service, with HTTPS and a certificate for vault.example.com
+imports = [
+  top.self.nixosConfigurations.vault1.config.system.services."vault-${top.self.idr.meta.roles.vault.id}".idr.envoy.gateways.public.module
 ];
 ```
 
@@ -78,31 +84,29 @@ Let the server reach the provider and register it there. Here
 same ingress as the vault and admits the group `employees`.
 
 ```nix
-# In the vault role
-system.services.vault = {
-  idr.mesh.peers.${edgeId}.names = ["auth.example.com"];
-  idr.vaultwarden.settings = {
-    SSO_ENABLED = true;
-    SSO_AUTHORITY = "https://auth.example.com";
-    SSO_CLIENT_ID = "vault";
-    SSO_CLIENT_SECRET = {
-      sopsFile = ./vault.enc.json;
-      key = "client";
-      generate.password.length = 72;
-      rotate = null;
-    };
+# In the vault service
+idr.mesh.peers.${top.self.idr.meta.roles.ingress.ingressId}.names = ["auth.example.com"];
+idr.vaultwarden.settings = {
+  SSO_ENABLED = true;
+  SSO_AUTHORITY = "https://auth.example.com";
+  SSO_CLIENT_ID = "vault";
+  SSO_CLIENT_SECRET = {
+    sopsFile = ./vault.enc.json;
+    key = "client";
+    generate.password.length = 72;
+    rotate = null;
   };
 };
 
-# In the ingress role
-system.services.ingress.idr.mesh.peers.${vaultId}.inbound.https = {
+# In the ingress service
+idr.mesh.peers.${top.self.idr.meta.roles.vault.vaultId}.inbound.https = {
   proto = "tcp";
   port = 443;
 };
 
-# In the authentication role
-system.services.auth.idr.authelia.settings.identity_providers.oidc = let
-  vault = top.self.nixosConfigurations.vault1.config.system.services.vault;
+# In the auth service
+idr.authelia.settings.identity_providers.oidc = let
+  vault = top.self.nixosConfigurations.vault1.config.system.services."vault-${top.self.idr.meta.roles.vault.id}";
 in {
   authorization_policies.employees = {
     default_policy = "deny";
@@ -167,14 +171,17 @@ Put the three secrets into SOPS and declare the members. The role can run on
 several machines, of which one works at a time.
 
 ```nix
+# nix/role/vault-team/flake-module.nix
+idr.meta.roles.vault-team.vaultTeamId = "bbbbbbbbbbbb";
+
 # In the vault-team role
-system.services.vault-team = let
-  vault = top.self.nixosConfigurations.vault1.config.system.services.vault;
+system.services."vault-team-${meta.id}" = let
+  vault = top.self.nixosConfigurations.vault1.config.system.services."vault-${top.self.idr.meta.roles.vault.id}";
 in {
   imports = [top.inputs.idr.modules.service.vaultwarden-organizations];
   idr.mesh = {
-    id = teamId;
-    peers.${edgeId} = {
+    id = meta.vaultTeamId;
+    peers.${top.self.idr.meta.roles.ingress.ingressId} = {
       psk = {sopsFile = ./edge.enc.json; key = "psk"; generate.wireguard.psk = true;};
       names = ["vault.example.com"];
     };
@@ -201,11 +208,9 @@ in {
   };
 };
 
-# In the ingress role
-system.services.ingress = {
-  imports = [top.self.nixosConfigurations.team1.config.system.services.vault-team.idr.mesh.peers.${edgeId}.module];
-  idr.mesh.peers.${teamId}.inbound.https = {proto = "tcp"; port = 443;};
-};
+# In the ingress service
+imports = [top.self.nixosConfigurations.team1.config.system.services."vault-team-${top.self.idr.meta.roles.vault-team.id}".idr.mesh.peers.${meta.ingressId}.module];
+idr.mesh.peers.${top.self.idr.meta.roles.vault-team.vaultTeamId}.inbound.https = {proto = "tcp"; port = 443;};
 ```
 
 The controller invites the `members` at the `mail` of the team input, creates
@@ -238,26 +243,29 @@ to the controller. If the server sends mail, open the invitation while signed
 in as the account. It can change items in its collection and see nothing else.
 
 ```nix
-# In the staging role
-idr.secrets.staging-login = {
+# nix/role/staging/flake-module.nix
+idr.meta.roles.staging.stagingLoginId = "cccccccccccc";
+
+# In the staging role, whose module takes pkgs as an argument
+idr.secrets."staging-login-${meta.id}" = {
   sopsFile = ./login.enc.json;
   key = "password";
   generate.password.length = 48;
   rotate.interval = "90day";
 };
-system.services.staging-login = let
-  vault = top.self.nixosConfigurations.vault1.config.system.services.vault;
-  team = top.self.nixosConfigurations.team1.config.system.services.vault-team;
+system.services."staging-login-${meta.id}" = let
+  vault = top.self.nixosConfigurations.vault1.config.system.services."vault-${top.self.idr.meta.roles.vault.id}";
+  team = top.self.nixosConfigurations.team1.config.system.services."vault-team-${top.self.idr.meta.roles.vault-team.id}";
 in {
   imports = [top.inputs.idr.modules.service.vaultwarden-publications];
   idr.mesh = {
-    id = publisherId;
-    peers.${edgeId} = {
+    id = meta.stagingLoginId;
+    peers.${top.self.idr.meta.roles.ingress.ingressId} = {
       psk = {sopsFile = ./edge.enc.json; key = "psk"; generate.wireguard.psk = true;};
       names = ["vault.example.com" "staging.example.com"];
     };
   };
-  systemd.service.after = ["staging.service"];
+  systemd.service.after = ["staging-${meta.id}.service"];
   idr.vaultwarden = {
     server = vault.idr.vaultwarden.client;
     account = {
@@ -270,7 +278,7 @@ in {
       login = {
         name = "Staging website";
         username = "tester";
-        password = config.idr.secrets.staging-login;
+        password = config.idr.secrets."staging-login-${meta.id}";
         uris = [{uri = "https://staging.example.com";}];
       };
       verify = [
@@ -342,16 +350,14 @@ TCP port 443. A publisher needs the same settings. The egress role imports
 `idr.envoy.gateways.outbound.module` of each such service.
 
 ```nix
-# In the vault-team role, in place of the ingress and the server's `client`
-system.services.vault-team = {
-  imports = [top.inputs.idr.modules.service.envoy-gateways];
-  idr.envoy.gateways.outbound = {
-    id = egressId;
-    psk = {sopsFile = ./egress.enc.json; key = "psk"; generate.wireguard.psk = true;};
-    egress.hosts = ["vault.partner.example:443"];
-  };
-  idr.vaultwarden.server.url = "https://vault.partner.example";
+# In the vault-team service, in place of the ingress and the server's `client`
+imports = [top.inputs.idr.modules.service.envoy-gateways];
+idr.envoy.gateways.outbound = {
+  id = top.self.idr.meta.roles.egress.egressId;
+  psk = {sopsFile = ./egress.enc.json; key = "psk"; generate.wireguard.psk = true;};
+  egress.hosts = ["vault.partner.example:443"];
 };
+idr.vaultwarden.server.url = "https://vault.partner.example";
 ```
 
 An Owner then confirms new members in the web vault. Set
@@ -385,11 +391,11 @@ in the namespace serves `domain` over HTTPS and forwards to `[::1]:8222`.
 
 ```nix
 # In the standalone role
-idr.network.namespaces.vault = {};
-system.services.vault = {
+idr.network.namespaces."vault-${meta.id}" = {};
+system.services."vault-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.vaultwarden];
-  idr.network.join = "vault";
-  idr.dataDirs.default = {path = "/persist/vault"; requiredMount = "/persist";};
+  idr.network.join = "vault-${meta.id}";
+  idr.dataDirs.default = {path = "/persist/vault-${meta.id}"; requiredMount = "/persist";};
   idr.vaultwarden = {
     domain = "https://vault.example.com";
     settings.ADMIN_TOKEN = {sopsFile = ./vault.enc.json; key = "admin"; generate.password.length = 48;};
@@ -415,37 +421,34 @@ Write [Vaultwarden's settings](https://github.com/dani-garcia/vaultwarden/blob/1
 under their environment names. Supply passwords, tokens and keys as
 [secrets](../secrets/README.md#secrets-in-module-options). This example
 sends invitations through a [KumoMTA gateway](../kumomta/README.md#applications)
-and serves the admin page at an ingress inside the office with the mesh ID
-`officeId`.
+and serves the admin page at an ingress inside the office, which the `office`
+role runs.
 
 ```nix
-# In the mail role
-system.services.mail.idr.kumomta.clients.vault = {
-  meshId = vaultId;
+# In the mail service
+idr.kumomta.clients.vault = {
+  meshId = top.self.idr.meta.roles.vault.vaultId;
   psk = {sopsFile = ./vault-mail.enc.json; key = "psk"; generate.wireguard.psk = true;};
   senders = ["vault@example.com"];
 };
 
-# In the vault role
-system.services.vault = {config, ...}: let
-  mail = top.self.nixosConfigurations.mail1.config.system.services.mail;
-  smtp = config.idr.kumomta-client.vault;
-in {
-  imports = [mail.idr.kumomta.clients.vault.module];
-  idr.envoy.gateways.office = {
-    id = officeId;
-    psk = {sopsFile = ./office.enc.json; key = "psk"; generate.wireguard.psk = true;};
-    ingress.tlsListeners = ["https"];
-  };
-  idr.vaultwarden = {
-    ingress.adminGateways = ["office"];
-    settings = {
-      ADMIN_TOKEN = {sopsFile = ./vault.enc.json; key = "admin"; generate.password.length = 48;};
-      SMTP_HOST = smtp.host;
-      SMTP_PORT = smtp.port;
-      SMTP_SECURITY = "off";
-      SMTP_FROM = "vault@example.com";
-    };
+# In the vault service, written as {config, ...}: let ... in { ... }
+imports = [
+  top.self.nixosConfigurations.mail1.config.system.services."mail-${top.self.idr.meta.roles.mail.id}".idr.kumomta.clients.vault.module
+];
+idr.envoy.gateways.office = {
+  id = top.self.idr.meta.roles.office.officeId;
+  psk = {sopsFile = ./office.enc.json; key = "psk"; generate.wireguard.psk = true;};
+  ingress.tlsListeners = ["https"];
+};
+idr.vaultwarden = {
+  ingress.adminGateways = ["office"];
+  settings = {
+    ADMIN_TOKEN = {sopsFile = ./vault.enc.json; key = "admin"; generate.password.length = 48;};
+    SMTP_HOST = config.idr.kumomta-client.vault.host;
+    SMTP_PORT = config.idr.kumomta-client.vault.port;
+    SMTP_SECURITY = "off";
+    SMTP_FROM = "vault@example.com";
   };
 };
 ```
@@ -468,9 +471,9 @@ address. For icons also set `DISABLE_ICON_DOWNLOAD = false;`.
 ### Operation
 
 To add a candidate, enable the role on another machine. It needs no data. To
-retire one, run `systemctl stop idr-mesh-netns@vault.service` there, check
-`systemctl is-active idr-mesh-active@vault.target` on the other machine and
-disable the role.
+retire one, run `systemctl stop idr-mesh-netns@vault-<role-id>.service` there,
+check `systemctl is-active idr-mesh-active@vault-<role-id>.target` on the other
+machine and disable the role.
 
 [Back up the database](../postgresql/README.md#backups), or the data
 directory of a standalone server. The items in a backup stay encrypted with

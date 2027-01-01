@@ -5,9 +5,10 @@ systemd service. Values can be strings, numbers, booleans, or
 [runtime secret](../secrets/README.md) references:
 
 ```nix
-idr.systemd.services.my-app.environment = {
+# nix/role/my-app/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+idr.systemd.services."my-app-${meta.id}".environment = {
   API_URL = "https://example.com";
-  API_TOKEN = config.idr.secrets.api-token;
+  API_TOKEN = config.idr.secrets."api-token-${meta.id}";
   WORKERS = 4;
   DEBUG = false;
 };
@@ -15,16 +16,19 @@ idr.systemd.services.my-app.environment = {
 
 Inside a modular service, set `idr.systemd.environment` on the service
 itself. It applies to that instance's main unit. A nested service has its
-own environment. For example, this worker uses a secret from its machine.
+own environment. For example, this worker uses a secret that its role
+declares for the machine.
 
 ```nix
-{config, ...}: {
-  system.services.worker.idr.systemd.environment = {
+# nix/role/orders/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+system.services."worker-${meta.id}" = {
+  # ... process and other settings
+  idr.systemd.environment = {
     API_URL = "https://example.com";
-    API_TOKEN = config.idr.secrets.api-token;
+    API_TOKEN = config.idr.secrets."api-token-${meta.id}";
     WORKERS = 4;
   };
-}
+};
 ```
 
 Plain values go into the unit's `Environment`. Secret values are written at runtime
@@ -39,7 +43,8 @@ leaves the running process's environment unchanged. Enable reload only if
 the command applies the new values itself.
 
 ```nix
-idr.systemd.services.my-app.reloadOnEnvironmentChange = true;
+# In idr.systemd.services."my-app-${meta.id}"
+reloadOnEnvironmentChange = true;
 ```
 
 For a modular service, set `idr.systemd.reloadOnEnvironmentChange` inside the
@@ -57,19 +62,27 @@ the preset on the service or set `idr.systemd.preset.enable = true` on
 the machine. A service's own setting takes precedence.
 
 ```nix
-{inputs, ...}: {
-  imports = [inputs.idr.modules.nixos.systemd];
-  system.services.orders = {
-    idr.preset.enable = true;
-    process.argv = ["/path/to/server"];
-    systemd.service.serviceConfig = {
-      AmbientCapabilities = ["CAP_NET_BIND_SERVICE"];
-      MemoryDenyWriteExecute = false; # The server uses a JIT compiler.
-    };
-    systemd.services.backup.serviceConfig.ExecStart = "/path/to/backup";
-    idr.slice.settings = {
-      MemoryMax = "4G";
-      CPUWeight = 200;
+# nix/role/orders/nixos-module.nix
+top: {config, lib, ...}: let
+  meta = top.self.idr.meta.roles.orders;
+  cfg = config.idr.roles.${meta.name};
+in {
+  # ... generated role declarations
+  imports = [top.inputs.idr.modules.nixos.systemd];
+
+  config = lib.mkIf cfg.enable {
+    system.services."orders-${meta.id}" = {
+      idr.preset.enable = true;
+      process.argv = ["/path/to/server"];
+      systemd.service.serviceConfig = {
+        AmbientCapabilities = ["CAP_NET_BIND_SERVICE"];
+        MemoryDenyWriteExecute = false; # The server uses a JIT compiler.
+      };
+      systemd.services.backup.serviceConfig.ExecStart = "/path/to/backup";
+      idr.slice.settings = {
+        MemoryMax = "4G";
+        CPUWeight = 200;
+      };
     };
   };
 }
@@ -100,31 +113,37 @@ unit, including machine overrides. To share a setting with a child, use
 
 ## Service slices
 
-The preset groups `orders.service` and `orders-backup.service` in
-`system-orders.slice`. A nested service `orders.services.database` gets
-`system-orders-database.slice`. A dash inside a service name is escaped.
-Set `idr.slice.enable` independently of the preset to enable or disable
-grouping. Children inherit this setting. Disabled slices ignore their
+The preset groups `orders-<role-id>.service` and
+`orders-<role-id>-backup.service` in `system-orders\x2d<role-id>.slice`. The
+nested service `services.database` gets
+`system-orders\x2d<role-id>-database.slice`. A dash inside a service name is
+escaped. Set `idr.slice.enable` independently of the preset to enable or
+disable grouping. Children inherit this setting. Disabled slices ignore their
 settings. A unit's explicit `serviceConfig.Slice` takes precedence.
 
-To share a slice, set the same full name without the `.slice` suffix.
+To share a slice, set the same full name without the `.slice` suffix, with
+a dash of its own written as `\x2d`: an unescaped dash nests the slice.
 The settings of participants merge with the machine's `systemd.slices`
 using normal Nix priorities.
 
 ```nix
-{config, ...}: {
-  system.services = {
-    orders.idr.slice = {
-      enable = true;
-      name = "system-shop";
-      settings.MemoryMax = "4G";
-    };
-    indexer.idr.slice = {
-      enable = true;
-      name = config.system.services.orders.idr.slice.name;
-    };
+# nix/role/orders/nixos-module.nix, in the orders service
+idr.slice = {
+  enable = true;
+  name = "system-shop\\x2d${meta.id}";
+  settings.MemoryMax = "4G";
+};
+```
+
+```nix
+# nix/role/orders/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+system.services."indexer-${meta.id}" = {
+  # ... process and other settings
+  idr.slice = {
+    enable = true;
+    name = config.system.services."orders-${meta.id}".idr.slice.name;
   };
-}
+};
 ```
 
 Limits on a slice cover all its descendants. Weights divide resources
@@ -141,10 +160,12 @@ the modular service's name as a prefix, and starts the unit that
 `systemd.services` declares under the same name:
 
 ```nix
-system.services.my-app = {
+# nix/role/my-app/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+# The role module takes pkgs as an argument.
+system.services."my-app-${meta.id}" = {
   process.argv = [(lib.getExe pkgs.my-app)];
 
-  # my-app-cleanup.timer starts my-app-cleanup.service daily.
+  # my-app-<role-id>-cleanup.timer starts my-app-<role-id>-cleanup.service daily.
   systemd.timers.cleanup = {
     wantedBy = ["timers.target"];
     timerConfig.OnCalendar = "daily";
@@ -154,19 +175,19 @@ system.services.my-app = {
     ExecStart = "${lib.getExe pkgs.my-app} cleanup";
   };
 
-  # my-app-import.path starts my-app-import.service when the file changes.
+  # my-app-<role-id>-import.path starts my-app-<role-id>-import.service when the file changes.
   systemd.paths.import = {
     wantedBy = ["paths.target"];
-    pathConfig.PathChanged = "/var/lib/my-app/incoming.json";
+    pathConfig.PathChanged = "/var/lib/my-app-${meta.id}/incoming.json";
   };
   systemd.services.import.serviceConfig = {
     Type = "oneshot";
-    ExecStart = "${lib.getExe pkgs.my-app} import /var/lib/my-app/incoming.json";
+    ExecStart = "${lib.getExe pkgs.my-app} import /var/lib/my-app-${meta.id}/incoming.json";
   };
 };
 ```
 
-`my-app.service` itself runs as before.
+`my-app-<role-id>.service` itself runs as before.
 
 ## Data directories of modular services
 
@@ -177,20 +198,19 @@ at `/persist`. Both inherit [POSIX ACL support](../preset/README.md#persistent-d
 from the generated `p1` pool.
 
 ```nix
-# In the role's NixOS module
-config = lib.mkIf cfg.enable {
-  disko.devices.zpool.p1.datasets.my-app.type = "zfs_fs";
-  system.services.my-app = {
-    imports = [top.inputs.application.modules.service.my-app];
-    idr.dataDirs = {
-      default = {
-        path = "/p1/my-app";
-        requiredMount = true;
-      };
-      archive = {
-        path = "/persist/my-app-archive";
-        requiredMount = "/persist";
-      };
+# nix/role/my-app/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+disko.devices.zpool.p1.datasets."my-app-${meta.id}".type = "zfs_fs";
+# The application's own module, in place of the definition above.
+system.services."my-app-${meta.id}" = {
+  imports = [top.inputs.application.modules.service.my-app];
+  idr.dataDirs = {
+    default = {
+      path = "/p1/my-app-${meta.id}";
+      requiredMount = true;
+    };
+    archive = {
+      path = "/persist/my-app-archive-${meta.id}";
+      requiredMount = "/persist";
     };
   };
 };
@@ -199,8 +219,8 @@ config = lib.mkIf cfg.enable {
 Set `requiredMount = true` when the directory itself is a mount point, or give
 the mount point of the containing filesystem. IDR checks it before
 preparing the directory. Use this for native ZFS mounts. If the pool
-mounts at `/p1`, the child dataset above mounts at `/p1/my-app`. For a
-custom location, set the dataset's `options.mountpoint` and use that path.
+mounts at `/p1`, the child dataset above mounts at `/p1/my-app-<role-id>`.
+For a custom location, set the dataset's `options.mountpoint` and use that path.
 If the filesystem is supplied from outside the machine, declare an
 [external mount](#mount-providers) or set `allowExternalMount = true` next
 to `requiredMount` for this consumer alone. IDR still checks the mount at
@@ -209,22 +229,23 @@ startup.
 Give each mapping a dedicated directory. IDR keeps it owned by root with
 mode `0700` and bind-mounts its `data` subdirectory onto the matching
 systemd state directory. Here the archive files live under
-`/persist/my-app-archive/data`. Omit a mapping to keep ordinary systemd
-storage for that directory. Migrate existing files before switching paths
-if you need them at the new location.
+`/persist/my-app-archive-<role-id>/data`. Omit a mapping to keep ordinary
+systemd storage for that directory. Migrate existing files before switching
+paths if you need them at the new location.
 
 In the service module, name each directory and configure the application
 to use it. With `DynamicUser`, declare the private host paths shown below.
 For a static user, use paths under `/var/lib` directly.
 
 ```nix
+# Here unit is config.systemd.unitName.
 idr.stateDirectories = {
-  default = "/var/lib/private/my-app";
-  archive = "/var/lib/private/my-app-archive";
+  default = "/var/lib/private/${unit}";
+  archive = "/var/lib/private/${unit}-archive";
 };
 systemd.service.serviceConfig = {
   DynamicUser = true;
-  StateDirectory = ["my-app" "my-app-archive"];
+  StateDirectory = [unit "${unit}-archive"];
 };
 ```
 
@@ -241,19 +262,21 @@ service, give the helper's name or omit `unit` for the main service.
 The [Ceph client](../ceph/README.md#clients) registers its mounts for you.
 
 ```nix
-{
-  system.services.storage.idr.mountProviders."/srv/storage".unit = "attach";
-  system.services.worker.idr.dataDirs.default = {
-    path = "/srv/storage/worker";
-    requiredMount = "/srv/storage";
-  };
-}
+# nix/role/storage/nixos-module.nix, in the storage service
+idr.mountProviders."/srv/storage-${meta.id}".unit = "attach";
+
+# In the same role's worker service
+idr.dataDirs.default = {
+  path = "/srv/storage-${meta.id}/worker";
+  requiredMount = "/srv/storage-${meta.id}";
+};
 ```
 
 For an ordinary systemd service, register its full unit name on the
 machine. Use `external` for a mount supplied by a parent environment.
 
 ```nix
+# nix/machine/<name>/configuration.nix
 {
   idr.mountProviders = {
     "/srv/archive".unit = "archive.service";
@@ -278,25 +301,29 @@ fall back to the filesystem underneath, even if you remove the provider.
 Give modular services on one machine the same mount name to share a
 directory and the filesystems mounted below it. Each unit has its own
 mount namespace. In this example, a mount made by `worker` below
-`/run/jobs` appears under `/run/input` in `indexer` and its `scan` helper.
+`/run/jobs-<role-id>` appears under `/run/input-<role-id>` in `indexer` and
+its `scan` helper.
 
 ```nix
-{
-  system.services = {
-    worker.idr.sharedMounts.jobs = {
-      source = "/srv/storage/jobs";
-      requiredMount = "/srv/storage";
-      create.enable = true;
-      target = "/run/jobs";
-      propagation = "bidirectional";
-    };
-    indexer.idr.sharedMounts.jobs = {
-      target = "/run/input";
-      units.scan = {};
-      onChange = "reload";
-    };
-  };
-}
+# nix/role/jobs/nixos-module.nix, in the worker service
+idr.sharedMounts."jobs-${meta.id}" = let
+  storage = "/srv/storage-${top.self.idr.meta.roles.storage.id}";
+in {
+  source = "${storage}/jobs-${meta.id}";
+  requiredMount = storage;
+  create.enable = true;
+  target = "/run/jobs-${meta.id}";
+  propagation = "bidirectional";
+};
+```
+
+```nix
+# In the indexer service
+idr.sharedMounts."jobs-${meta.id}" = {
+  target = "/run/input-${meta.id}";
+  units.scan = {};
+  onChange = "reload";
+};
 ```
 
 Declare the source once. The group merges the source, scope, creation
@@ -351,14 +378,14 @@ or accepts new work during deployment. In this example the application
 maintains a marker while admission is closed and all jobs have finished.
 
 ```nix
-{pkgs, ...}: {
-  system.services.jobs.idr.drain = {
-    check = ["${pkgs.coreutils}/bin/test" "-f" "/run/jobs/drained"];
-    timeoutSeconds = 60;
-    triggers = ["/run/jobs/control.sock"];
-    units.import.check = ["${pkgs.coreutils}/bin/test" "-f" "/run/jobs/import-drained"];
-  };
-}
+# nix/role/jobs/nixos-module.nix, in the jobs service
+# The role module takes pkgs as an argument.
+idr.drain = {
+  check = ["${pkgs.coreutils}/bin/test" "-f" "/run/jobs-${meta.id}/drained"];
+  timeoutSeconds = 60;
+  triggers = ["/run/jobs-${meta.id}/control.sock"];
+  units.import.check = ["${pkgs.coreutils}/bin/test" "-f" "/run/jobs-${meta.id}/import-drained"];
+};
 ```
 
 Keep admission closed from before the check until the switch completes.

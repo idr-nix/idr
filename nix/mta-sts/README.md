@@ -13,24 +13,19 @@ Use the recipient domain as the policy name, even if its MX hosts are
 in another domain.
 
 ```nix
-# In the mail role on mail-1, alongside KumoMTA
-system.services.mail = {
-  imports = [top.inputs.idr.modules.service.mta-sts];
-  idr.mta-sts."example.com" = {
-    mx = ["mx1.example.net" "mx2.example.net"];
-    mode = "testing";
-    maxAge = 86400;
-    ttl = 300;
-  };
+# In the mail service on mail-1, alongside KumoMTA
+imports = [top.inputs.idr.modules.service.mta-sts];
+idr.mta-sts."example.com" = {
+  mx = ["mx1.example.net" "mx2.example.net"];
+  mode = "testing";
+  maxAge = 86400;
+  ttl = 300;
 };
 
-# In the ingress role, on the existing HTTPS route table
-system.services.ingress.idr.envoy.resources.routes = let
-  mail = top.self.nixosConfigurations.mail-1.config.system.services.mail;
-in [{
-  name = "https";
-  virtual_hosts = [mail.idr.mta-sts."example.com".virtualHost];
-}];
+# In the ingress service, in the existing HTTPS route table
+virtual_hosts = [
+  top.self.nixosConfigurations.mail-1.config.system.services."mail-${top.self.idr.meta.roles.mail.id}".idr.mta-sts."example.com".virtualHost
+];
 ```
 
 List all MX targets, including backups. Use DNS names without trailing
@@ -53,10 +48,9 @@ Then publish the policy identifier. The DNS role must own the entire
 new identifier replaces the previous one.
 
 ```nix
-# In the DNS role
-system.services.dns.idr.pdns.provision.zones."example.com.".rrsets = let
-  mail = top.self.nixosConfigurations.mail-1.config.system.services.mail;
-in mail.idr.mta-sts."example.com".rrsets;
+# In the dns service
+idr.pdns.provision.zones."example.com.".rrsets."_mta-sts.example.com." =
+  top.self.nixosConfigurations.mail-1.config.system.services."mail-${top.self.idr.meta.roles.mail.id}".idr.mta-sts."example.com".rrsets."_mta-sts.example.com.";
 ```
 
 Check `dig +short TXT _mta-sts.example.com` for a single `v=STSv1`

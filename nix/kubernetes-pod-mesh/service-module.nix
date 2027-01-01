@@ -1,5 +1,6 @@
 top: {
   config,
+  options,
   lib,
   systemdPackage,
   ...
@@ -8,7 +9,23 @@ top: {
   k = top.idr-lib.kubernetes;
   cfg = config.idr.kubernetes-pod-mesh;
   inherit (cfg) api;
-  pkgs = top.inputs.nixpkgs.legacyPackages.${systemdPackage.stdenv.hostPlatform.system};
+  packages = top.inputs.nixpkgs.legacyPackages;
+  pkgs = packages.${systemdPackage.stdenv.hostPlatform.system};
+  option = options.idr.kubernetes-pod-mesh.declaration;
+  declarationWith = pkgs:
+    types.submodule [
+      (import ./declaration.nix {
+        inherit (top) idr-lib;
+        inherit pkgs;
+        evaluateFor = system: (declarationWith packages.${system}).merge option.loc option.definitionsWithLocations;
+      })
+      {
+        options.ipv6Prefix = mkOption {
+          default = config.idr.mesh.ipv6Prefix;
+          defaultText = lib.literalMD "the controller's `idr.mesh.ipv6Prefix`";
+        };
+      }
+    ];
   program = lib.getExe (pkgs.callPackage ./controller {});
   unit = config.systemd.unitName;
   secrets = k.apiSecrets api;
@@ -69,11 +86,8 @@ in {
       description = "Kubernetes HTTPS API with the controller's client certificate, issued to the declaration's `controllerUser`.";
     };
     declaration = mkOption {
-      type = types.submodule (import ./declaration.nix {
-        inherit (top) idr-lib;
-        inherit pkgs;
-      });
-      description = "The cluster's Pods on the mesh, the same that `idr.lib.kubernetesPodMesh` takes. A deployment checks it and waits on the active replica. The controller itself reads what bootstrap installed.";
+      type = declarationWith pkgs;
+      description = "The cluster's Pods on the mesh. The workers, the gateways, bootstrap and the drain controller take their parts from it. A deployment checks it and waits on the active replica. The controller itself reads what bootstrap installed.";
     };
     timeout = mkOption {
       type = types.ints.positive;

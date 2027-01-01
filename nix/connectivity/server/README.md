@@ -15,20 +15,19 @@ name and give each group of machines passwords in a SOPS file of its own.
 ```nix
 # nix/role/connectivity/nixos-module.nix
 top: {config, lib, ...}: let
-  inherit (lib.importJSON ./meta.json) id;
-  roleName = "connectivity-${id}";
-  cfg = config.idr.roles.${roleName};
+  meta = top.self.idr.meta.roles.connectivity;
+  cfg = config.idr.roles.${meta.name};
 in {
   key = toString ./nixos-module.nix;
   imports = [top.inputs.idr.modules.nixos.connectivity-server];
-  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the connectivity server";
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the connectivity server";
 
   config = lib.mkIf cfg.enable {
-    system.services.connectivity = {
+    system.services."connectivity-${meta.id}" = {
       imports = [top.inputs.idr.modules.service.connectivity-server];
       idr.connectivity = {
         domain = "connectivity.example.com";
-        certificate = top.config.idr.secrets."tls-${id}".certificate;
+        certificate = top.config.idr.secrets."tls-${meta.id}".certificate;
         public.sources = top.idr-lib.allNetworks;
         clients = {
           beta = {
@@ -56,7 +55,7 @@ publishes the following ports to `public.sources`.
 | `tlsPort` | 5349, UDP and TCP | STUN and TURN with DTLS and TLS |
 
 For a [private issuer](../../idr/certs/README.md#certificate-authorities),
-set `caFile` to `top.config.idr.secrets."root-${id}".certificate.caBundle`.
+set `caFile` to `top.config.idr.secrets."root-${top.self.idr.meta.roles.pki.id}".certificate.caBundle`.
 Clients receive the public trust bundle through the endpoint.
 
 ### Groups
@@ -77,7 +76,7 @@ It becomes a recipient of the group's SOPS file.
 ```nix
 # Beta
 top: {...}: let
-  server = top.self.nixosConfigurations.public-1.config.system.services.connectivity;
+  server = top.self.nixosConfigurations.public-1.config.system.services."connectivity-${top.self.idr.meta.roles.connectivity.id}";
 in {
   imports = [top.inputs.idr.modules.nixos.connectivity];
   idr.connectivity = {
@@ -114,7 +113,8 @@ server receives it.
 A renewed certificate takes effect with its deployment, without a restart.
 
 To revoke a group's access without the overlap, remove the group. Relays that
-its machines already hold go on until you restart `connectivity-turn.service`.
+its machines already hold go on until you restart
+`connectivity-<role-id>-turn.service`.
 
 ### Limits and settings
 
@@ -123,13 +123,12 @@ one of 10000 ports. Set coturn's own options in the nested service `turn`
 and the NATS server's in `nats.settings`.
 
 ```nix
-system.services.connectivity = {
-  services.turn.idr.coturn.settings = {
-    user-quota = 200;
-    max-bps = 2500000;
-  };
-  idr.connectivity.nats.settings.max_connections = 1000;
+# nix/role/connectivity/nixos-module.nix, in the connectivity service
+services.turn.idr.coturn.settings = {
+  user-quota = 200;
+  max-bps = 2500000;
 };
+idr.connectivity.nats.settings.max_connections = 1000;
 ```
 
 `user-quota` counts the relays of a whole group, whose machines share a user. During

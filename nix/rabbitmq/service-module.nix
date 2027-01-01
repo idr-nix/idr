@@ -17,10 +17,12 @@ top: {
   unit = config.systemd.unitName or (baseNameOf (dirOf config.configData."rabbitmq-cli.json".path));
   # The broker and its definitions unit share the dynamic user, whose name
   # has at most 31 characters.
-  user =
-    if lib.stringLength unit <= 31
-    then unit
-    else "rabbitmq-${builtins.substring 0 16 (builtins.hashString "sha256" unit)}";
+  user = top.idr-lib.boundedName {
+    prefix = "rabbitmq-";
+    name = unit;
+    preferred = unit;
+    valid = "[A-Za-z_][A-Za-z0-9_-]*";
+  };
   runtime = "/run/${unit}";
   credentials = "/run/credentials/${unit}.service";
   secretType = top.idr-lib.types.secret;

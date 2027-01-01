@@ -13,12 +13,22 @@ include the user name in the URL or MySQL connection string. Supply
 The migrator connects to SQL Server on a mesh peer. The peer imports the
 migrator’s [mesh peer module](../mesh/README.md), allows TCP port 1433 and presents a [trusted certificate](../mesh/README.md#trusted-certificates)
 for `sql.example.com`. Run this migrator on one machine because the
-`mssql` driver has no migration lock.
+`mssql` driver has no migration lock. The roles declare their services' mesh
+IDs in their [metadata](../../docs/mk-role.md#role-metadata).
+
+```nix
+# nix/role/shop/flake-module.nix
+idr.meta.roles.shop.migrateShopId = "ffffffffffff";
+
+# nix/role/sql/flake-module.nix
+idr.meta.roles.sql.sqlId = "eeeeeeeeeeee";
+```
 
 ```nix
 # nix/role/shop/nixos-module.nix
 top: {config, lib, pkgs, ...}: let
-  roleName = "shop-${(lib.importJSON ./meta.json).id}";
+  meta = top.self.idr.meta.roles.shop;
+  cfg = config.idr.roles.${meta.name};
   shop = top.self.packages.${pkgs.stdenv.hostPlatform.system}.shop;
   migrate = {
     imports = [top.inputs.idr.modules.service.goose];
@@ -30,17 +40,17 @@ top: {config, lib, pkgs, ...}: let
       migrationsTable = "shop_migrations";
     };
     idr.mesh = {
-      id = "cccccccccccc";
-      peers."eeeeeeeeeeee" = {
+      id = meta.migrateShopId;
+      peers.${top.self.idr.meta.roles.sql.sqlId} = {
         psk = {sopsFile = ./sql-peer.enc.json; key = "psk"; generate.wireguard.psk = true;};
         names = ["sql.example.com"];
       };
     };
   };
 in {
-  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the shop";
-  config = lib.mkIf config.idr.roles.${roleName}.enable {
-    system.services.migrate-shop = migrate;
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the shop";
+  config = lib.mkIf cfg.enable {
+    system.services."migrate-shop-${meta.id}" = migrate;
   };
 }
 ```
@@ -53,7 +63,7 @@ supplies the mesh ID and a passwordless connection. Goose uses the default
 PgBouncer. Replace `migrate` in the `let` above with these two definitions.
 
 ```nix
-  db = top.self.nixosConfigurations.db-1.config.system.services.shop-db.idr.postgresql;
+  db = top.self.nixosConfigurations.db-1.config.system.services."shop-db-${top.self.idr.meta.roles.shop-db.id}".idr.postgresql;
   migrate = {
     imports = [
       top.inputs.idr.modules.service.goose
@@ -71,10 +81,10 @@ Add a client for Goose in the database role. Make it the owner when you
 create the database.
 
 ```nix
-# nix/role/shop-db/nixos-module.nix
-system.services.shop-db.idr.postgresql = {
+# nix/role/shop-db/nixos-module.nix, in the shop-db service
+idr.postgresql = {
   clients.shop_migrate = {
-    meshId = "cccccccccccc";
+    meshId = top.self.idr.meta.roles.shop.migrateShopId;
     psk = {sopsFile = ./migrate.enc.json; key = "psk"; generate.wireguard.psk = true;};
     database = "shop";
   };
@@ -93,9 +103,9 @@ Grant `CREATE`, `SELECT`, `INSERT` and `UPDATE` for the history and lock
 tables, plus the privileges the migrations need.
 
 ```nix
-# In the orders role
-system.services.orders.idr.mariadb.clients.shop_migrate = {
-  meshId = "cccccccccccc";
+# In the orders service
+idr.mariadb.clients.shop_migrate = {
+  meshId = top.self.idr.meta.roles.shop.migrateShopId;
   psk = {sopsFile = ./migrate.enc.json; key = "psk"; generate.wireguard.psk = true;};
   password = {sopsFile = ./migrate.enc.json; key = "password"; generate.password = {};};
   rotation.names = ["shop_migrate" "shop_migrate_b" "shop_migrate_c"];
@@ -114,7 +124,7 @@ password at startup. [Promoting a login](../mariadb/README.md#rotate-a-login)
 restarts Goose. Omit `database` when the client has just one database.
 
 ```nix
-  db = top.self.nixosConfigurations.db1.config.system.services.orders.idr.mariadb;
+  db = top.self.nixosConfigurations.db1.config.system.services."orders-${top.self.idr.meta.roles.orders.id}".idr.mariadb;
   migrate = {
     imports = [
       top.inputs.idr.modules.service.goose
@@ -170,10 +180,10 @@ and YugabyteDB do by default.
 ### Start an application after migrations
 
 To run Goose as a sub-service in the PostgreSQL example, replace
-`system.services.migrate-shop = migrate;` with this definition.
+`system.services."migrate-shop-${meta.id}" = migrate;` with this definition.
 
 ```nix
-system.services.shop = {config, ...}: let
+system.services."shop-${meta.id}" = {config, ...}: let
   migration = "${config.services.migrate.systemd.unitName}.service";
   checkMigration = config.services.migrate.idr.goose.check;
 in {
@@ -219,7 +229,7 @@ deployment can then start Goose while replicas wait for their turn.
 succeeds.
 
 ```nix
-# In system.services.shop above, replace idr.mesh.rolling.enable
+# In the shop service above, replace idr.mesh.rolling.enable
 idr.mesh.rolling = {
   enable = true;
   wait = 0;

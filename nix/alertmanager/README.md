@@ -18,36 +18,44 @@ network namespace. No mesh peer reaches it unless its entry lists the port in
 
 Enable the `alerting` role on three machines in the same mesh. It sends
 alerts with `severity="page"` to a pager and sends other alerts to a chat's
-webhook. Each machine has its own `p1/alertmanager` dataset. Mimir on
-`metrics-1`, Loki on `logs-1` and Grafana on `grafana-1` reach the replicas
-through their modules.
+webhook. Each machine has its own `p1/alertmanager-<role-id>` dataset. Mimir
+on `metrics-1`, Loki on `logs-1` and Grafana on `grafana-1` reach the replicas
+through their modules. The role declares the mesh IDs of Alertmanager and of
+its query gateway for Grafana in its [metadata](../../docs/mk-role.md#role-metadata).
+
+```nix
+# nix/role/alerting/flake-module.nix
+idr.meta.roles.alerting.alertmanagerId = "a1e100000001";
+idr.meta.roles.alerting.alertmanagerQueryGatewayId = "a1e100000002";
+```
 
 ```nix
 # nix/role/alerting/nixos-module.nix
 top: {config, lib, ...}: let
-  roleName = "alerting-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
+  meta = top.self.idr.meta.roles.alerting;
+  cfg = config.idr.roles.${meta.name};
+  inherit (top.self.idr.meta) roles;
   services = machine: top.self.nixosConfigurations.${machine}.config.system.services;
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the alerting role";
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the alerting role";
 
   config = lib.mkIf cfg.enable {
-    system.services.alertmanager = {
+    system.services."alertmanager-${meta.id}" = {
       imports = [
         top.inputs.idr.modules.service.alertmanager
         top.inputs.idr.modules.service.envoy-gateways
-        (services "metrics-1").mimir.idr.mimir.alertmanager.module
-        (services "logs-1").loki.idr.loki.alertmanager.module
-        (services "grafana-1").grafana.idr.grafana.datasources.alerts.module
+        (services "metrics-1")."mimir-${roles.metrics.id}".idr.mimir.alertmanager.module
+        (services "logs-1")."loki-${roles.logs.id}".idr.loki.alertmanager.module
+        (services "grafana-1")."grafana-${roles.grafana.id}".idr.grafana.datasources.alerts.module
       ];
-      idr.mesh.id = "a1e100000001";
+      idr.mesh.id = meta.alertmanagerId;
       idr.dataDirs.default = {
-        path = "/p1/alertmanager";
+        path = "/p1/alertmanager-${meta.id}";
         requiredMount = true;
       };
       idr.envoy.gateways.outbound = {
-        id = "c3c3c3c3c3c3";
+        id = roles.egress.egressId;
         psk = {sopsFile = ./egress-psk.enc.json; key = "egress"; generate.wireguard.psk = true;};
         egress.hosts = ["chat.example.com:443" "pager.example.com:443"];
       };
@@ -80,13 +88,13 @@ in {
       };
     };
 
-    disko.devices.zpool.p1.datasets.alertmanager.type = "zfs_fs";
+    disko.devices.zpool.p1.datasets."alertmanager-${meta.id}".type = "zfs_fs";
   };
 }
 ```
 
 Use the hostname in the chat webhook URL for the first entry in `egress.hosts`.
-Import `alertmanager.idr.envoy.gateways.outbound.module` on the
+Import the service's `idr.envoy.gateways.outbound.module` on the
 [Envoy egress](../envoy/README.md#gateways) and give the gateway a
 [route](../network/README.md#route-traffic) to both hosts on TCP port 443 and a
 [DNS upstream](../network/README.md#resolve-names).
@@ -95,34 +103,25 @@ The rulers connect directly to Alertmanager. Grafana connects through a
 query gateway with its own mesh ID.
 
 ```nix
-# nix/role/metrics/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.mimir = {
-  # ...
-  idr.mimir.alertmanager = {
-    id = "a1e100000001";
-    psk = {sopsFile = ./alerting-psk.enc.json; key = "mimir"; generate.wireguard.psk = true;};
-  };
+# nix/role/metrics/nixos-module.nix, in the mimir service
+idr.mimir.alertmanager = {
+  id = top.self.idr.meta.roles.alerting.alertmanagerId;
+  psk = {sopsFile = ./alerting-psk.enc.json; key = "mimir"; generate.wireguard.psk = true;};
 };
 
-# nix/role/logs/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.loki = {
-  # ...
-  idr.loki.alertmanager = {
-    id = "a1e100000001";
-    psk = {sopsFile = ./alerting-psk.enc.json; key = "loki"; generate.wireguard.psk = true;};
-  };
+# nix/role/logs/nixos-module.nix, in the loki service
+idr.loki.alertmanager = {
+  id = top.self.idr.meta.roles.alerting.alertmanagerId;
+  psk = {sopsFile = ./alerting-psk.enc.json; key = "loki"; generate.wireguard.psk = true;};
 };
 
-# nix/role/grafana/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.grafana = {
-  # ...
-  idr.grafana.datasources.alerts = {
-    kind = "alertmanager";
-    id = "a1e100000001";
-    queryGateway = "a1e100000002";
-    psk = {sopsFile = ./alerting-psk.enc.json; key = "grafana"; generate.wireguard.psk = true;};
-    password = {sopsFile = ./alerting-psk.enc.json; key = "password"; generate.password.length = 64;};
-  };
+# nix/role/grafana/nixos-module.nix, in the grafana service
+idr.grafana.datasources.alerts = {
+  kind = "alertmanager";
+  id = top.self.idr.meta.roles.alerting.alertmanagerId;
+  queryGateway = top.self.idr.meta.roles.alerting.alertmanagerQueryGatewayId;
+  psk = {sopsFile = ./alerting-psk.enc.json; key = "grafana"; generate.wireguard.psk = true;};
+  password = {sopsFile = ./alerting-psk.enc.json; key = "password"; generate.password.length = 64;};
 };
 ```
 
@@ -139,8 +138,8 @@ partition, as upstream's
 describes.
 
 Each replica keeps snapshots of its silences and notification log in
-`/p1/alertmanager/data`, which IDR mounts as its state directory. If all
-replicas crash, changes since their last snapshots can be lost. Without
+`/p1/alertmanager-<role-id>/data`, which IDR mounts as its state directory. If
+all replicas crash, changes since their last snapshots can be lost. Without
 `idr.dataDirs.default.path`, the default machine loses this state at every boot, as
 [Service data directories](../systemd/README.md#data-directories-of-modular-services)
 explains.
@@ -152,8 +151,8 @@ Give Alertmanager its own publishing token. Alice can
 [subscribe](../ntfy/README.md#publish-and-subscribe) with her existing login.
 
 ```nix
-# In the notify role
-system.services.notify.idr.ntfy = {
+# In the notify service
+idr.ntfy = {
   users.alice.access.alerts = "read-only";
   users.alertmanager = {
     access.alerts = "write-only";
@@ -164,7 +163,7 @@ system.services.notify.idr.ntfy = {
     };
   };
   clients.alerts = {
-    meshId = "a1e100000001";
+    meshId = top.self.idr.meta.roles.alerting.alertmanagerId;
     psk = {sopsFile = ./alerts.enc.json; key = "psk"; generate.wireguard.psk = true;};
     user = "alertmanager";
     token = "publish";
@@ -172,14 +171,14 @@ system.services.notify.idr.ntfy = {
 };
 ```
 
-Add a route to the [alerting role](#three-replicas). Keep `alertname` in
-`group_by` for the notification title. Pages still go to the pager and
-alerts matching neither route go to the chat.
+Add a route to the [alerting role](#three-replicas), as an entry in the
+`imports` of its `alertmanager` service. Keep `alertname` in `group_by` for
+the notification title. Pages still go to the pager and alerts matching
+neither route go to the chat.
 
 ```nix
-# In the alerting role
-system.services.alertmanager = {config, ...}: let
-  notify = top.self.nixosConfigurations.notify1.config.system.services.notify;
+({config, lib, ...}: let
+  notify = (services "notify1")."notify-${roles.notify.id}";
   client = config.idr.ntfy-client.alerts;
 in {
   imports = [notify.idr.ntfy.clients.alerts.module];
@@ -194,7 +193,7 @@ in {
       webhook_configs = [(client.alertmanagerWebhook "alerts")];
     }];
   };
-};
+})
 ```
 
 `alertmanagerWebhook` takes a topic name and returns a native webhook
@@ -215,22 +214,22 @@ Give the [alerting role](#three-replicas) one sender address on the
 Alertmanager replicas share the same mesh ID.
 
 ```nix
-# In system.services.mail.idr.kumomta, alongside clients.billing
+# In idr.kumomta of the mail service, alongside clients.billing
 clients.alerts = {
-  meshId = "a1e100000001";
+  meshId = top.self.idr.meta.roles.alerting.alertmanagerId;
   psk = {sopsFile = ./alerts-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
   senders = ["alerts@example.com"];
 };
 ```
 
-Add the following entry to `system.services.alertmanager.imports` in the
+Add the following entry to the `imports` of the `alertmanager` service in the
 [three-replica example](#three-replicas). The pager route still matches
 first. Other alerts with `team="ops"` send email when they fire and when
 they resolve. Unmatched alerts still go to the chat.
 
 ```nix
 ({config, lib, ...}: let
-  grant = (services "mail-1").mail.idr.kumomta.clients.alerts;
+  grant = (services "mail-1")."mail-${roles.mail.id}".idr.kumomta.clients.alerts;
   smtp = config.idr.kumomta-client.alerts;
 in {
   imports = [grant.module];
@@ -268,12 +267,12 @@ rulers. They can reach Alertmanager at `http://127.0.0.1:9093`. Share the
 namespace only with services trusted to manage alerts and silences.
 
 ```nix
-# In the alerting role
-idr.network.namespaces.alerting = {};
-system.services.alertmanager = {
+# In the alerting role, in place of the alertmanager service above
+idr.network.namespaces."alerting-${meta.id}" = {};
+system.services."alertmanager-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.alertmanager];
-  idr.network.join = "alerting";
-  idr.dataDirs.default = {path = "/p1/alertmanager"; requiredMount = true;};
+  idr.network.join = "alerting-${meta.id}";
+  idr.dataDirs.default = {path = "/p1/alertmanager-${meta.id}"; requiredMount = true;};
   idr.alertmanager.settings = {
     route.receiver = "local";
     receivers = [{
@@ -297,13 +296,10 @@ links in its notifications, `http://<host name>:9093` by default. The next
 section explains `--dispatch.start-delay`.
 
 ```nix
-# nix/role/alerting/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.alertmanager = {
-  # ...
-  process.flags = {
-    "--web.external-url" = "https://alerts.example.com/";
-    "--dispatch.start-delay" = "4m";
-  };
+# nix/role/alerting/nixos-module.nix, in the alertmanager service
+process.flags = {
+  "--web.external-url" = "https://alerts.example.com/";
+  "--dispatch.start-delay" = "4m";
 };
 ```
 

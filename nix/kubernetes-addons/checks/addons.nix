@@ -17,12 +17,13 @@ top: {lib, ...}: {
       client = leaf name;
     };
     kubeconfig = name: top.idr-lib.kubernetes.kubeconfigFile pkgs (api name);
-    addonsWith = args:
-      top.idr-lib.kubernetesAddons pkgs ({
+    declare = import ./fixtures/declaration.nix {inherit top lib pkgs;};
+    addonsWith = settings:
+      declare ({
           agentNamespace = null;
           agentUsers = ["agent"];
         }
-        // args);
+        // settings);
     addons = addonsWith {};
     # Both Pods need the worker's user namespace, one under another account.
     patches = {
@@ -66,7 +67,7 @@ top: {lib, ...}: {
         kind = "List";
         items = [(lib.recursiveUpdate bundle.params {data.phase = "enforced";})] ++ bundle.resources;
       });
-    enrolled = top.idr-lib.kubernetesAddons pkgs {};
+    enrolled = declare {};
     waves = release:
       pkgs.linkFarm "waves" (lib.concatLists (lib.imap1 (i: wave:
         [

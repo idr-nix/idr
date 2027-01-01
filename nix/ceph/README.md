@@ -9,7 +9,7 @@ as separate mesh services.
 
 ### Configure the cluster
 
-Configure the mesh on each machine. Define `system.services.ceph` in the
+Configure the mesh on each machine. Define the `ceph` service in the
 storage role. Set the mesh ID and all `idr.ceph` options inside that service,
 including the cluster's FSID, monitor IDs and keys. Generate the FSID once
 with `uuidgen`. IDR generates the WireGuard preshared keys. Run
@@ -17,13 +17,19 @@ with `uuidgen`. IDR generates the WireGuard preshared keys. Run
 the [cephx key generators](../secrets/README.md#run-a-generator-in-ci)
 before deploying. Each cephx key stays fixed until you
 [replace it](#rotate-keys). For kernel RBD maps and CephFS mounts,
-see [Clients](#clients).
+see [Clients](#clients). The role declares the service's mesh ID in its
+[metadata](../../docs/mk-role.md#role-metadata).
+
+```nix
+# nix/role/storage/flake-module.nix
+idr.meta.roles.storage.cephId = "c0c0c0c0c0c0";
+```
 
 ```nix
 # nix/role/storage/nixos-module.nix
 top: {config, lib, pkgs, ...}: let
-  roleName = "storage-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
+  meta = top.self.idr.meta.roles.storage;
+  cfg = config.idr.roles.${meta.name};
   cephxKey = file: {
     sopsFile = file;
     key = "key";
@@ -36,12 +42,17 @@ top: {config, lib, pkgs, ...}: let
 in {
   key = toString ./nixos-module.nix;
 
-  options.idr.roles.${roleName} = {
+  options.idr.roles.${meta.name} = {
     enable = lib.mkEnableOption "the storage role";
     daemons = lib.mkOption {
       type = lib.types.attrsOf lib.types.anything;
       default = {};
       description = "Local Ceph daemon settings.";
+    };
+    dataDir = lib.mkOption {
+      type = lib.types.attrsOf lib.types.anything;
+      default = {};
+      description = "Storage of the machine for the state of Ceph, as idr.dataDirs.default of its service.";
     };
   };
 
@@ -49,9 +60,10 @@ in {
     environment.systemPackages = [
       top.inputs.idr.packages.${pkgs.stdenv.hostPlatform.system}.idr-ceph-admin
     ];
-    system.services.ceph = {
+    system.services."ceph-${meta.id}" = {
       imports = [top.inputs.idr.modules.service.ceph];
-      idr.mesh.id = "c0c0c0c0c0c0";
+      idr.mesh.id = meta.cephId;
+      idr.dataDirs = lib.mkIf (cfg.dataDir != {}) {default = cfg.dataDir;};
       idr.ceph = {
         daemons = cfg.daemons;
         settings.global.fsid = "6f1c2a34-9d0e-4b7a-8c15-2e9f0a1b3c4d";
@@ -82,14 +94,14 @@ Keep each key in a separate SOPS file.
 List machines from other projects in the source's `recipientMachines`.
 See [runtime secrets](../secrets/README.md#secrets-in-module-options).
 
-Enable the storage role on each storage machine. Use the ID from the role's
-`meta.json`. List only the local daemons in the role's `daemons` option.
-Managers, OSDs and metadata servers get default cephx capabilities for their
-roles. Set `cluster.auth."<entity>".caps` to supply your own.
+Enable the storage role on each storage machine. List only the local daemons
+in the role's `daemons` option. Managers, OSDs and metadata servers get
+default cephx capabilities for their roles. Set `cluster.auth."<entity>".caps`
+to supply your own.
 
 ```nix
 # nix/machine/storage-a/configuration.nix
-idr.roles."storage-<id>" = {
+idr.roles.${top.self.idr.meta.roles.storage.name} = {
   enable = true;
   daemons = {
     mon.a = {};
@@ -112,9 +124,13 @@ When a monitor moves to another mesh address, the remaining monitors
 must still have quorum to update its address. Move one monitor at a
 time and wait for it to rejoin before moving another.
 
-Monitor stores and OSD directories live under `/var/lib/private/idr-ceph-<service>`.
+Monitor stores and OSD directories live under
+`/var/lib/private/idr-ceph-ceph-<role-id>`.
 Keep this directory across reboots on each storage machine.
-See [persistent data](../preset/README.md#persistent-data).
+See [persistent data](../preset/README.md#persistent-data). To keep it on
+storage of the machine's own, set the role's `dataDir` there, as a
+[data directory](../systemd/README.md#data-directories-of-modular-services)
+of the service.
 A monitor that loses its store rejoins as a new monitor. If all monitors
 lose their stores, the cluster stops. Ceph can rebuild a monitor store
 from the OSDs, with [limits on what it can recover](https://docs.ceph.com/en/tentacle/rados/troubleshooting/troubleshooting-mon/#recovery-using-osds).
@@ -123,13 +139,14 @@ from the OSDs, with [limits on what it can recover](https://docs.ceph.com/en/ten
 
 The storage role installs `idr-ceph-admin`. On a machine with a monitor,
 run `idr-ceph <service> <program> ...` as root. Use the name from
-`system.services` for `<service>`. The wrapper runs the program in that
-service's mesh network with its `ceph.conf` and the `client.admin` keyring.
+`system.services` for `<service>`, here `ceph-<role-id>`. The wrapper runs
+the program in that service's mesh network with its `ceph.conf` and the
+`client.admin` keyring.
 
 ```console
-# idr-ceph ceph ceph status
-# idr-ceph ceph ceph quorum_status
-# idr-ceph ceph rbd ls rbd
+# idr-ceph ceph-<role-id> ceph status
+# idr-ceph ceph-<role-id> ceph quorum_status
+# idr-ceph ceph-<role-id> rbd ls rbd
 ```
 
 ### Daemon settings and central configuration
@@ -139,12 +156,13 @@ names. Use `global` for the whole cluster, a section such as `osd` for a
 daemon type, or `"osd.0"` for one daemon. The module supplies addresses,
 daemon data directories, BlueStore device paths and keyrings.
 
-This and later role snippets show settings inside the role's
+This and later role snippets show settings inside the service that their
+first line names, or else inside the role's
 `config = lib.mkIf cfg.enable { … }` block.
 
 ```nix
-# nix/role/storage/nixos-module.nix
-system.services.ceph.idr.ceph.settings = {
+# nix/role/storage/nixos-module.nix, in the ceph service
+idr.ceph.settings = {
   osd.osd_memory_target = 4294967296;
   "osd.0".osd_max_backfills = 1;
   "osd.0".crush_location = "root=default host=storage-a";
@@ -157,8 +175,8 @@ client's `ceph.conf`, or `secretFile` to write the path of the secret's
 file.
 
 ```nix
-# nix/role/storage/nixos-module.nix
-system.services.ceph.idr.ceph.secretSettings."client.rgw.a" = {
+# nix/role/storage/nixos-module.nix, in the ceph service
+idr.ceph.secretSettings."client.rgw.a" = {
   rgw_keystone_barbican_password.secret = {sopsFile = ./rgw.enc.json; key = "barbican";};
   rgw_keystone_admin_password_path.secretFile = {sopsFile = ./rgw.enc.json; key = "keystone";};
 };
@@ -177,7 +195,8 @@ only pools with a `size` no larger than their `min_size` need it, such as
 pools with one copy. Their data on that OSD is unavailable until it is back.
 Managers and metadata servers can restart without a standby.
 For an immediate manual restart, run
-`systemctl restart ceph-osd-0.service` on the machine that runs `osd.0`.
+`systemctl restart ceph-<role-id>-osd-0.service` on the machine that runs
+`osd.0`.
 
 Before a major Ceph upgrade, prepare every filesystem, even one with a
 single active metadata server and a standby. Follow Ceph's
@@ -185,8 +204,8 @@ single active metadata server and a standby. Follow Ceph's
 Under `cluster.fs.<fs>.properties`, reduce `max_mds` to 1 if it is higher
 and set `allow_standby_replay` to `false` if it is enabled. Deploy the
 changes and wait until only one rank is active per filesystem. Use
-`idr-ceph ceph ceph fs status` to identify the standbys. Remove their
-IDs from the role's `daemons.autoMds`, or their entries from each
+`idr-ceph ceph-<role-id> ceph fs status` to identify the standbys. Remove
+their IDs from the role's `daemons.autoMds`, or their entries from each
 machine's `daemons.mds` for explicit placement. Keep the keys in
 `cluster.auth` and deploy before upgrading. Add the standbys back and
 deploy once each filesystem's active metadata server runs the new release.
@@ -210,11 +229,11 @@ previous filesystem settings and deploy them.
 Use `idr.ceph.cluster.config` for the monitors' central configuration.
 A running daemon picks up options that Ceph can change at runtime. A value
 in its local `ceph.conf` takes precedence. To check an option, run
-`idr-ceph ceph ceph config help <option>`.
+`idr-ceph ceph-<role-id> ceph config help <option>`.
 
 ```nix
-# nix/role/storage/nixos-module.nix
-system.services.ceph.idr.ceph.cluster.config.global.osd_pool_default_size = 3;
+# nix/role/storage/nixos-module.nix, in the ceph service
+idr.ceph.cluster.config.global.osd_pool_default_size = 3;
 ```
 
 ### Declared cluster state
@@ -234,8 +253,8 @@ subvolumes, RBD namespaces, RBD images and their snapshots. Write central
 options with underscores, as in `osd_pool_default_size`.
 
 ```nix
-# nix/role/storage/nixos-module.nix
-system.services.ceph.idr.ceph.cluster = {
+# nix/role/storage/nixos-module.nix, in the ceph service
+idr.ceph.cluster = {
   mgr.modules = ["prometheus"];
   crush.rules.by-host = {root = "default"; failure_domain = "host";};
   erasure_code_profiles.ec21 = {k = 2; m = 1; crush-failure-domain = "host";};
@@ -283,8 +302,8 @@ Set `cluster.osds.<number>.device_class` to override the class Ceph detects
 for an OSD. Here the first replica goes on an SSD and the rest on HDDs.
 
 ```nix
-# nix/role/storage/nixos-module.nix
-system.services.ceph.idr.ceph.cluster = {
+# nix/role/storage/nixos-module.nix, in the ceph service
+idr.ceph.cluster = {
   osds."0".device_class = "ssd";
   crush.rules.coded.erasure_code_profile = "ec21";
   crush.rules.fast-first.steps = [
@@ -316,8 +335,8 @@ properties under `cluster.existing_pool_properties.<pool>`. For example, to
 keep `.mgr` on the devices of one class:
 
 ```nix
-# nix/role/storage/nixos-module.nix
-system.services.ceph.idr.ceph.cluster = {
+# nix/role/storage/nixos-module.nix, in the ceph service
+idr.ceph.cluster = {
   crush.rules.replicated-ssd = {root = "default"; failure_domain = "host"; device_class = "ssd";};
   existing_pool_properties.".mgr".crush_rule = "replicated-ssd";
 };
@@ -356,8 +375,8 @@ the new image. Include `parent.pool` if the source is in another pool and
 `parent.namespace` if it is in a namespace. The parent applies at creation.
 
 ```nix
-# nix/role/storage/nixos-module.nix
-system.services.ceph.idr.ceph.cluster.rbd.rbd.images = {
+# nix/role/storage/nixos-module.nix, in the ceph service
+idr.ceph.cluster.rbd.rbd.images = {
   disk = {size = "20G"; snapshots.base = {};};
   copy = {
     size = "20G";
@@ -373,8 +392,8 @@ List periods in hours (`h`), days (`d`), weeks (`w`), months (`M`) or years
 Declaring a schedule enables the `snap_schedule` manager module.
 
 ```nix
-# nix/role/storage/nixos-module.nix
-system.services.ceph.idr.ceph.cluster.fs.shared.snap_schedules."/projects" = {
+# nix/role/storage/nixos-module.nix, in the ceph service
+idr.ceph.cluster.fs.shared.snap_schedules."/projects" = {
   schedules = ["1h" {repeat = "1d"; start = "2026-01-01T03:00:00";}];
   retention = {h = 24; d = 7;};
 };
@@ -389,8 +408,8 @@ hours (`h`) or minutes (`m`). Use `interval` with `start_time` to set the
 time of day.
 
 ```nix
-# nix/role/storage/nixos-module.nix
-system.services.ceph.idr.ceph.cluster.rbd.rbd.trash_purge_schedules = [
+# nix/role/storage/nixos-module.nix, in the ceph service
+idr.ceph.cluster.rbd.rbd.trash_purge_schedules = [
   {interval = "1d"; start_time = "02:00:00";}
 ];
 ```
@@ -427,7 +446,8 @@ created by hand outside it.
 | A pool, RBD image, RBD namespace or OSD | The cluster keeps the pool, image, namespace or OSD slot. Omitting a pool or image leaves access through existing client capabilities intact. |
 
 Delete retained data explicitly. For example, once a pool is undeclared, you
-can delete it with `idr-ceph ceph ceph osd pool rm old old --yes-i-really-really-mean-it`
+can delete it with
+`idr-ceph ceph-<role-id> ceph osd pool rm old old --yes-i-really-really-mean-it`
 if the monitors allow pool deletion (`mon_allow_pool_delete`).
 
 ### Disks
@@ -441,19 +461,18 @@ placement explicitly. Ceph assigns each disk a number. The VM generates
 its cephx key and keeps it in the service's state directory.
 
 ```nix
-# nix/role/storage/nixos-module.nix, alongside the other cluster.auth entries
-system.services.ceph.idr.ceph.cluster.auth."client.bootstrap-osd".key =
-  cephxKey ./bootstrap-osd.enc.json;
+# nix/role/storage/nixos-module.nix, in the ceph service with the other cluster.auth entries
+idr.ceph.cluster.auth."client.bootstrap-osd".key = cephxKey ./bootstrap-osd.enc.json;
 ```
 
 ```nix
 # nix/machine/storage/configuration.nix on a machine with /persist
-system.services.ceph.idr.dataDirs.default = {
-  path = "/persist/ceph";
-  requiredMount = "/persist";
-};
-idr.roles."storage-<id>" = {
+idr.roles.${top.self.idr.meta.roles.storage.name} = {
   enable = true;
+  dataDir = {
+    path = "/persist/ceph-${top.self.idr.meta.roles.storage.id}";
+    requiredMount = "/persist";
+  };
   daemons.autoOsd.data.device = "/dev/vdb";
 };
 ```
@@ -464,9 +483,10 @@ Keep the slot names, mesh identity, service state and disks together
 across reboots. Leave these OSDs out of `cluster.osds` and `cluster.auth`.
 Use numbered OSDs for LUKS or separate DB and WAL devices.
 
-Retire a VM manually. Find its OSD numbers with `idr-ceph ceph ceph osd tree`
-on a monitor. For each number, mark it out with `idr-ceph ceph ceph osd out <number>`
-and wait for `idr-ceph ceph ceph osd safe-to-destroy <number>` to succeed.
+Retire a VM manually. Find its OSD numbers with
+`idr-ceph ceph-<role-id> ceph osd tree` on a monitor. For each number, mark
+it out with `idr-ceph ceph-<role-id> ceph osd out <number>` and wait for
+`idr-ceph ceph-<role-id> ceph osd safe-to-destroy <number>` to succeed.
 Stop the VM before purging each OSD as below. A temporary outage needs
 no retirement.
 
@@ -497,8 +517,8 @@ The module creates LUKS on a blank `device` and uses that key to reopen it.
 An encrypted OSD must keep its DB and WAL on the main device.
 
 ```nix
-# nix/machine/storage-b/configuration.nix
-idr.roles."storage-<id>".daemons.osd."3" = {
+# nix/machine/storage-b/configuration.nix, in idr.roles.${top.self.idr.meta.roles.storage.name}
+daemons.osd."3" = {
   device = "/dev/disk/by-id/nvme-example-d";
   encryption.key = {
     sopsFile = ./osd-3-luks.enc.json;
@@ -509,8 +529,8 @@ idr.roles."storage-<id>".daemons.osd."3" = {
 };
 ```
 
-To rotate the LUKS key, update `idr.roles."storage-<id>".daemons.osd."3"`
-on `storage-b`. Set `encryption.key` to the new secret and
+To rotate the LUKS key, update the storage role's `daemons.osd."3"` on
+`storage-b`. Set `encryption.key` to the new secret and
 `encryption.previousKey` to the old one. Deploy the change. The OSD
 restarts in its turn and the new key replaces the old one on the volume.
 Remove `encryption.previousKey` after that restart.
@@ -522,14 +542,14 @@ To drain OSD 3, declare it out and deploy the change. The cluster moves
 its data to other OSDs.
 
 ```nix
-# nix/role/storage/nixos-module.nix
-system.services.ceph.idr.ceph.cluster.osds."3".out = true;
+# nix/role/storage/nixos-module.nix, in the ceph service
+idr.ceph.cluster.osds."3".out = true;
 ```
 
 Check whether OSD 3 is safe to remove.
 
 ```console
-# idr-ceph ceph ceph osd safe-to-destroy 3
+# idr-ceph ceph-<role-id> ceph osd safe-to-destroy 3
 ```
 
 When the command succeeds, remove `daemons.osd."3"` on the machine.
@@ -537,20 +557,21 @@ An encrypted OSD closes its LUKS volume when it stops. Once you remove
 its daemon, the disk is free.
 Remove `cluster.auth."osd.3"` and `cluster.osds."3"` in the storage role.
 The slot stays in the cluster until you purge it.
-With the daemon stopped, run `idr-ceph ceph ceph osd purge 3 --yes-i-really-mean-it`.
+With the daemon stopped, run
+`idr-ceph ceph-<role-id> ceph osd purge 3 --yes-i-really-mean-it`.
 
 To replace a failed disk, keep the OSD number, UUID and cephx key. Point
 `device` at the blank replacement, updating the path if its disk ID changed.
 Before the new disk's OSD starts, remove the capacity that the OSD measured
 on the old one, unless `cluster.config` declares it for this OSD:
-`idr-ceph ceph ceph config rm osd.3 osd_mclock_max_capacity_iops_ssd`, or
-`_hdd` for a rotational disk. The OSD then measures the new disk at its start.
+`idr-ceph ceph-<role-id> ceph config rm osd.3 osd_mclock_max_capacity_iops_ssd`,
+or `_hdd` for a rotational disk. The OSD then measures the new disk at its start.
 If you marked the slot as destroyed with `ceph osd destroy`, the OSD
 declared with that number reuses it.
 Any separate `db` and `wal` devices must also be blank when the main device
 is blank. The daemon creates the OSD again and Ceph can recover its data
 from the surviving copies. Check recovery with
-`idr-ceph ceph ceph status`.
+`idr-ceph ceph-<role-id> ceph status`.
 
 ### Monitors
 
@@ -562,8 +583,8 @@ For CephFS, give each metadata server its own key as well. The role
 above already declares `mds.a`.
 
 ```nix
-# nix/role/storage/nixos-module.nix
-system.services.ceph.idr.ceph.cluster.auth = {
+# nix/role/storage/nixos-module.nix, in the ceph service
+idr.ceph.cluster.auth = {
   "mgr.c".key = cephxKey ./mgr-c.enc.json;
   "mds.b".key = cephxKey ./mds-b.enc.json;
   "mds.c".key = cephxKey ./mds-c.enc.json;
@@ -577,12 +598,12 @@ becomes active and the others are standbys.
 
 ```nix
 # nix/machine/control/configuration.nix on a machine with /persist
-system.services.ceph.idr.dataDirs.default = {
-  path = "/persist/ceph";
-  requiredMount = "/persist";
-};
-idr.roles."storage-<id>" = {
+idr.roles.${top.self.idr.meta.roles.storage.name} = {
   enable = true;
+  dataDir = {
+    path = "/persist/ceph-${top.self.idr.meta.roles.storage.id}";
+    requiredMount = "/persist";
+  };
   daemons.autoControl = true;
   daemons.autoMds = ["a" "b" "c"]; # For CephFS
 };
@@ -602,12 +623,12 @@ also set `daemons.autoOsd.data.device` and supply the
 Keep the [mesh instance name](../mesh/README.md#named-instances) and the
 service state together. The assignment survives an outage. To move the
 instance, stop the original before moving both to the new VM.
-`journalctl -u ceph-roll` shows the assigned ID.
+`journalctl -u ceph-<role-id>-roll` shows the assigned ID.
 
 To grow the control group or replace a lost VM, add a fresh ID to
 `mons` and its manager key to `cluster.auth`. Start another copy and
-check `idr-ceph ceph ceph quorum_status` before retiring an old member.
-Follow the [removal procedure](#removing-a-monitor), then disable
+check `idr-ceph ceph-<role-id> ceph quorum_status` before retiring an old
+member. Follow the [removal procedure](#removing-a-monitor), then disable
 `autoControl` on the retired VM or shut it down, and remove its manager
 key from the role. Its ID stays reserved.
 
@@ -631,7 +652,8 @@ down on subsequent starts.
 
 With two monitors, both must be running and in quorum for one to leave the
 map. Stopping either daemon while the map contains both IDs costs the
-cluster quorum. Check membership with `idr-ceph ceph ceph mon dump`.
+cluster quorum. Check membership with
+`idr-ceph ceph-<role-id> ceph mon dump`.
 
 ### Clients
 
@@ -645,9 +667,14 @@ its monitor and daemon ports to its own instances and declared clients
 automatically.
 
 ```nix
-# nix/role/storage/nixos-module.nix
-system.services.ceph.idr.ceph.clients.app = {
-  meshId = "a1a1a1a1a1a1";
+# nix/role/app/flake-module.nix
+idr.meta.roles.app.appId = "a1a1a1a1a1a1";
+```
+
+```nix
+# nix/role/storage/nixos-module.nix, in the ceph service
+idr.ceph.clients.app = {
+  meshId = top.self.idr.meta.roles.app.appId;
   psk = {sopsFile = ./app-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
   key = cephxKey ./app.enc.json;
   caps = {
@@ -665,18 +692,18 @@ enables the storage role. Set `idr.mesh.id` to the client's `meshId`.
 ```nix
 # nix/role/app/nixos-module.nix
 top: {config, lib, pkgs, ...}: let
-  roleName = "app-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
+  meta = top.self.idr.meta.roles.app;
+  cfg = config.idr.roles.${meta.name};
 in {
   # ... generated role declarations
 
   config = lib.mkIf cfg.enable {
-    system.services.app = {
+    system.services."app-${meta.id}" = {
       imports = [
         # ... application imports
-        top.self.nixosConfigurations.storage-a.config.system.services.ceph.idr.ceph.clients.app.module
+        top.self.nixosConfigurations.storage-a.config.system.services."ceph-${top.self.idr.meta.roles.storage.id}".idr.ceph.clients.app.module
       ];
-      idr.mesh.id = "a1a1a1a1a1a1";
+      idr.mesh.id = meta.appId;
     };
   };
 }
@@ -684,7 +711,7 @@ in {
 
 ```nix
 # nix/machine/app-a/configuration.nix
-idr.roles."app-<id>".enable = true;
+idr.roles.${top.self.idr.meta.roles.app.name}.enable = true;
 ```
 
 Ceph libraries and commands in the service's main unit get `CEPH_CONF` for
@@ -699,7 +726,7 @@ Kernel RBD maps (`idr.ceph-client.<name>.rbd.maps`) and CephFS mounts
 later in the 6.18 series, on the machines that run the service. On machines
 with ZFS, choose a kernel that the ZFS package supports.
 `pkgs.linuxPackages_latest` can be too new. Set both packages in the
-application role alongside `system.services.app`.
+application role alongside the `app` service.
 
 ```nix
 # nix/role/app/nixos-module.nix
@@ -707,7 +734,7 @@ boot.kernelPackages = pkgs.linuxPackages_6_18;
 boot.zfs.package = pkgs.zfs_2_4;
 ```
 
-In the app role's `system.services.app`, use `<pool>/<image>` or
+In the app role's `app` service, use `<pool>/<image>` or
 `<pool>/<namespace>/<image>` as the image name in `rbd.maps`.
 Set the map's `options` for kernel RBD options. On one machine, an image
 or a snapshot is mapped by one service: a second one's start is refused.
@@ -727,20 +754,20 @@ Mapping an RBD image or mounting CephFS marks the cluster as a
 by default. The application still starts only with its devices and mounts.
 
 Mount an image's filesystem or a CephFS directory outside any `StateDirectory`
-of a `DynamicUser` service. Use a mount point under `/srv/<name>` or
-`/mnt/<name>`. If the service's sandbox restricts writes there, add the mount
-point to its `ReadWritePaths`.
+of a `DynamicUser` service. Use a mount point under `/srv/<name>-<role-id>`
+or `/mnt/<name>-<role-id>`. If the service's sandbox restricts writes there,
+add the mount point to its `ReadWritePaths`.
 
 ```nix
-# nix/role/app/nixos-module.nix
-system.services.app.idr.ceph-client.app = {
+# nix/role/app/nixos-module.nix, in the app service
+idr.ceph-client.app = {
   rbd.maps."rbd/tenant/volume".options = ["osd_request_timeout=120"];
   rbd.maps."rbd/disk".mount = {
-    path = "/srv/app/disk";
+    path = "/srv/app-${meta.id}/disk";
     fsType = "ext4";
     options = ["noatime"];
   };
-  mounts."/srv/app/shared".fs = "shared";
+  mounts."/srv/app-${meta.id}/shared".fs = "shared";
 };
 ```
 
@@ -752,9 +779,14 @@ mount the image.
 
 ```nix
 # nix/role/app/nixos-module.nix
-systemd.tmpfiles.rules = ["d /srv/app/disk/data 0750 app app -"];
-system.services.app.systemd.service.serviceConfig.ExecStartPre = lib.mkAfter [
-  "+${config.systemd.package}/bin/systemd-tmpfiles --create --prefix=/srv/app/disk/data"
+systemd.tmpfiles.rules = ["d /srv/app-${meta.id}/disk/data 0750 app-${meta.id} app-${meta.id} -"];
+```
+
+```nix
+# nix/role/app/nixos-module.nix, in the app service
+# Here config is the machine's configuration.
+systemd.service.serviceConfig.ExecStartPre = lib.mkAfter [
+  "+${config.systemd.package}/bin/systemd-tmpfiles --create --prefix=/srv/app-${meta.id}/disk/data"
 ];
 ```
 
@@ -777,8 +809,8 @@ change, set the subvolume's `size` in the storage role and mount it with a
 client that lacks `p`.
 
 ```nix
-# nix/role/app/nixos-module.nix
-system.services.app.idr.ceph-client.app.mounts."/srv/app/shared" = {
+# nix/role/app/nixos-module.nix, in the app service
+idr.ceph-client.app.mounts."/srv/app-${meta.id}/shared" = {
   fs = "shared";
   quota = {max_bytes = "100G"; max_files = 100000;};
 };
@@ -801,15 +833,15 @@ and give the client the RBD capabilities above. Leave the individual
 images out of `cluster.rbd`.
 
 ```nix
-# nix/role/storage/nixos-module.nix
-system.services.ceph.idr.ceph.cluster.rbd.rbd.namespaces.replicas = {};
+# nix/role/storage/nixos-module.nix, in the ceph service
+idr.ceph.cluster.rbd.rbd.namespaces.replicas = {};
 ```
 
 ```nix
-# nix/role/app/nixos-module.nix
-system.services.app.idr.ceph-client.app.rbd.maps."rbd/replicas/data" = {
+# nix/role/app/nixos-module.nix, in the app service
+idr.ceph-client.app.rbd.maps."rbd/replicas/data" = {
   perInstanceSize = "20G";
-  mount.path = "/srv/app/disk";
+  mount.path = "/srv/app-${meta.id}/disk";
   mount.fsType = "ext4";
 };
 ```
@@ -836,8 +868,8 @@ to the data pool and namespace. An isolated subvolume in a group uses
 the RADOS namespace `fsvolumens__<group>_<name>`.
 
 ```nix
-# nix/role/storage/nixos-module.nix
-system.services.ceph.idr.ceph.clients.one.caps = {
+# nix/role/storage/nixos-module.nix, in the ceph service
+idr.ceph.clients.one.caps = {
   mon = "allow r";
   mds = "allow rw fsname=shared path=/volumes/tenants/one";
   osd = "allow rw pool=fs_data namespace=fsvolumens__tenants_one";
@@ -851,12 +883,12 @@ data directly at the mount point.
 
 ```nix
 # nix/role/app/nixos-module.nix
-system.services.one = {
+system.services."one-${meta.id}" = {
   imports = [
-    top.self.nixosConfigurations.storage-a.config.system.services.ceph.idr.ceph.clients.one.module
+    top.self.nixosConfigurations.storage-a.config.system.services."ceph-${top.self.idr.meta.roles.storage.id}".idr.ceph.clients.one.module
   ];
   # ... tenant service's mesh ID and application settings
-  idr.ceph-client.one.mounts."/srv/one/shared" = {
+  idr.ceph-client.one.mounts."/srv/one-${meta.id}/shared" = {
     fs = "shared";
     subvolume = {group = "tenants"; name = "one";};
   };
@@ -892,11 +924,16 @@ The gateway enables each declared quota. Set a limit to `"unlimited"` to
 remove it.
 
 ```nix
-# nix/role/storage/nixos-module.nix
-system.services.ceph.idr.ceph = {
+# nix/role/gateway/flake-module.nix
+idr.meta.roles.gateway.s3Id = "b5b5b5b5b5b5";
+```
+
+```nix
+# nix/role/storage/nixos-module.nix, in the ceph service
+idr.ceph = {
   clients.rgw-a = {
     entity = "client.rgw.a";
-    meshId = "b2b2b2b2b2b2";
+    meshId = top.self.idr.meta.roles.gateway.s3Id;
     psk = {sopsFile = ./rgw-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
     key = cephxKey ./rgw-a.enc.json;
     caps = {mon = "allow rw"; osd = "allow rwx";};
@@ -915,8 +952,8 @@ To declare a realm, name both its zone group and its zone. Without
 the `cold` placement target to the zone group and sets its pools in the zone.
 
 ```nix
-# nix/role/storage/nixos-module.nix
-system.services.ceph.idr.ceph.cluster.rgw = {
+# nix/role/storage/nixos-module.nix, in the ceph service
+idr.ceph.cluster.rgw = {
   realm = "storage";
   zonegroup = {
     name = "main";
@@ -985,21 +1022,21 @@ does not restrict the key to it or change any bucket policy.
 ```nix
 # nix/role/gateway/nixos-module.nix
 top: {config, lib, ...}: let
-  roleName = "gateway-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
+  meta = top.self.idr.meta.roles.gateway;
+  cfg = config.idr.roles.${meta.name};
 in {
   # ... generated role declarations
 
   config = lib.mkIf cfg.enable {
-    system.services.s3 = {
+    system.services."s3-${meta.id}" = {
       imports = [
         top.inputs.idr.modules.service.ceph-rgw
-        top.self.nixosConfigurations.storage-a.config.system.services.ceph.idr.ceph.clients.rgw-a.module
+        top.self.nixosConfigurations.storage-a.config.system.services."ceph-${top.self.idr.meta.roles.storage.id}".idr.ceph.clients.rgw-a.module
       ];
-      idr.mesh.id = "b2b2b2b2b2b2";
+      idr.mesh.id = meta.s3Id;
       idr.ceph-rgw.client = "rgw-a";
       idr.ceph-rgw.clients.app = {
-        meshId = "a1a1a1a1a1a1";
+        meshId = top.self.idr.meta.roles.app.appId;
         psk = {sopsFile = ./app-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         user = "acme$example";
         accessKey = "AKIAEXAMPLE000000001";
@@ -1012,7 +1049,7 @@ in {
 
 ```nix
 # nix/machine/gateway-a/configuration.nix
-idr.roles."gateway-<id>".enable = true;
+idr.roles.${top.self.idr.meta.roles.gateway.name}.enable = true;
 ```
 
 Import the client in the application. Include its machines among the
@@ -1023,24 +1060,24 @@ that any ready instance satisfies.
 This application reads the key from `$CREDENTIALS_DIRECTORY/s3-key`.
 
 ```nix
-# nix/role/app/nixos-module.nix, in the role's config
-system.services.app = {config, ...}: let
-  s3 = config.idr.ceph-rgw-client.app;
-in {
-  imports = [
-    top.inputs.idr.modules.service.preset
-    top.inputs.idr.modules.service.mesh
-    top.self.nixosConfigurations.gateway-a.config.system.services.s3.idr.ceph-rgw.clients.app.module
-  ];
-  # ... application's process
-  systemd.service = {
-    environment = {
-      AWS_ENDPOINT_URL = s3.endpoint;
-      AWS_ACCESS_KEY_ID = s3.accessKey;
-      APP_BUCKET = s3.bucket;
-    };
-    serviceConfig.LoadCredential = "s3-key:${s3.secretKey.path}";
+# nix/role/app/nixos-module.nix, in the role's let
+s3 = config.system.services."app-${meta.id}".idr.ceph-rgw-client.app;
+
+# In the app service
+imports = [
+  # ... application imports
+  top.inputs.idr.modules.service.preset
+  top.inputs.idr.modules.service.mesh
+  top.self.nixosConfigurations.gateway-a.config.system.services."s3-${top.self.idr.meta.roles.gateway.id}".idr.ceph-rgw.clients.app.module
+];
+# ... application's process
+systemd.service = {
+  environment = {
+    AWS_ENDPOINT_URL = s3.endpoint;
+    AWS_ACCESS_KEY_ID = s3.accessKey;
+    APP_BUCKET = s3.bucket;
   };
+  serviceConfig.LoadCredential = "s3-key:${s3.secretKey.path}";
 };
 ```
 
@@ -1074,8 +1111,8 @@ root user. Only account users take `managed_policies`. List each policy by
 its ARN.
 
 ```nix
-# nix/role/storage/nixos-module.nix
-system.services.ceph.idr.ceph.cluster.rgw = {
+# nix/role/storage/nixos-module.nix, in the ceph service
+idr.ceph.cluster.rgw = {
   accounts.team = {
     id = "RGW11111111111111111";
     limits.max_users = 10;
@@ -1100,8 +1137,8 @@ The `path` applies at creation (default `/`). Set `max_session_duration`
 in seconds.
 
 ```nix
-# nix/role/storage/nixos-module.nix
-system.services.ceph.idr.ceph.cluster.rgw.roles.reader = {
+# nix/role/storage/nixos-module.nix, in the ceph service
+idr.ceph.cluster.rgw.roles.reader = {
   account = "team";
   assume_role_policy = {
     Version = "2012-10-17";
@@ -1132,9 +1169,9 @@ if you change `owner`. Use 3 to 63 lowercase letters, digits, dots or hyphens
 for the bucket name. Start and end with a letter or digit.
 
 ```nix
-# nix/role/storage/nixos-module.nix
-system.services.ceph.idr.ceph.cluster.rgw = {
-  endpoint = "http://b2b2b2b2b2b2.mesh";
+# nix/role/storage/nixos-module.nix, in the ceph service
+idr.ceph.cluster.rgw = {
+  endpoint = "http://${top.self.idr.meta.roles.gateway.s3Id}.mesh";
   buckets.published = {
     owner = "acme$example";
     versioning = true;
@@ -1172,14 +1209,14 @@ On the master, declare a user with `system = true`. Use that user's S3
 access key and secret as `zone.system_key` in both clusters.
 
 ```nix
-# nix/role/storage/nixos-module.nix
-system.services.ceph.idr.ceph.cluster.rgw = let
+# nix/role/storage/nixos-module.nix, in the ceph service
+idr.ceph.cluster.rgw = let
   secret = {sopsFile = ./sync-s3.enc.json; key = "secret"; generate.random = {}; rotate = null;};
 in {
   realm = "storage";
   zonegroup.name = "main";
   zone.name = "main-a";
-  zone.endpoints = ["http://b2b2b2b2b2b2.mesh"];
+  zone.endpoints = ["http://${top.self.idr.meta.roles.gateway.s3Id}.mesh"];
   zone.system_key = {access_key = "AKIAEXAMPLESYNC00001"; secret_key = secret;};
   users.sync = {
     system = true;
@@ -1193,37 +1230,46 @@ Peer the cluster service with that gateway so it can pull the realm and
 join the zone group.
 
 ```nix
-# nix/role/storage-b/nixos-module.nix
-system.services.ceph-b = {
-  idr.mesh.peers."b2b2b2b2b2b2".psk = {sopsFile = ./sync-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-  idr.ceph.cluster.rgw = {
-    realm = "storage";
-    zonegroup.name = "main";
-    zone.name = "main-b";
-    zone.endpoints = ["http://e5e5e5e5e5e5.mesh"];
-    zone.system_key = {
-      access_key = "AKIAEXAMPLESYNC00001";
-      secret_key =
-        top.self.nixosConfigurations.storage-a.config.system.services.ceph.idr.ceph.cluster.rgw.users.sync.keys.AKIAEXAMPLESYNC00001;
-    };
-    master = "http://b2b2b2b2b2b2.mesh";
+# nix/role/gateway-b/flake-module.nix
+idr.meta.roles.gateway-b.s3Id = "e5e5e5e5e5e5";
+```
+
+```nix
+# nix/role/storage-b/nixos-module.nix, in the ceph-b service
+# Here roles is top.self.idr.meta.roles.
+idr.mesh.peers.${roles.gateway.s3Id}.psk = {sopsFile = ./sync-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+idr.ceph.cluster.rgw = {
+  realm = "storage";
+  zonegroup.name = "main";
+  zone.name = "main-b";
+  zone.endpoints = ["http://${roles.gateway-b.s3Id}.mesh"];
+  zone.system_key = {
+    access_key = "AKIAEXAMPLESYNC00001";
+    secret_key =
+      top.self.nixosConfigurations.storage-a.config.system.services."ceph-${roles.storage.id}".idr.ceph.cluster.rgw.users.sync.keys.AKIAEXAMPLESYNC00001;
   };
+  master = "http://${roles.gateway.s3Id}.mesh";
 };
 ```
 
 Peer the gateways across zones. On each gateway, list its TCP port
 (`config.idr.ceph-rgw.port`) in `inbound` for each gateway in the other
 zone. On the master gateway, also list that port for the other cluster
-service (`d0d0d0d0d0d0` in this example).
+service (`ceph-b` in this example).
 
 ### NFS
 
 Give NFS-Ganesha a client with access to the filesystem it exports.
 
 ```nix
-# nix/role/storage/nixos-module.nix
-system.services.ceph.idr.ceph.clients.nfs-a = {
-  meshId = "d4d4d4d4d4d4";
+# nix/role/nfs/flake-module.nix
+idr.meta.roles.nfs.nfsId = "d4d4d4d4d4d4";
+```
+
+```nix
+# nix/role/storage/nixos-module.nix, in the ceph service
+idr.ceph.clients.nfs-a = {
+  meshId = top.self.idr.meta.roles.nfs.nfsId;
   psk = {sopsFile = ./nfs-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
   key = cephxKey ./nfs-a.enc.json;
   caps = {
@@ -1246,30 +1292,30 @@ peer's `inbound`.
 ```nix
 # nix/role/nfs/nixos-module.nix
 top: {config, lib, ...}: let
-  roleName = "nfs-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
+  meta = top.self.idr.meta.roles.nfs;
+  cfg = config.idr.roles.${meta.name};
 in {
   # ... generated role declarations
 
   config = lib.mkIf cfg.enable {
-    idr.privateGroups = [{name = "exports"; user = "ganesha"; owner = "NFS server";}];
-    users.users.ganesha = {
+    idr.privateGroups = [{name = "exports-${meta.id}"; user = "ganesha-${meta.id}"; owner = "NFS server";}];
+    users.users."ganesha-${meta.id}" = {
       isSystemUser = true;
-      group = "exports";
+      group = "exports-${meta.id}";
     };
-    system.services.nfs = {
+    system.services."nfs-${meta.id}" = {
       imports = [
         top.inputs.idr.modules.service.ceph-nfs
-        top.self.nixosConfigurations.storage-a.config.system.services.ceph.idr.ceph.clients.nfs-a.module
+        top.self.nixosConfigurations.storage-a.config.system.services."ceph-${top.self.idr.meta.roles.storage.id}".idr.ceph.clients.nfs-a.module
       ];
-      idr.mesh.id = "d4d4d4d4d4d4";
-      idr.mesh.peers."a1a1a1a1a1a1" = {
+      idr.mesh.id = meta.nfsId;
+      idr.mesh.peers.${top.self.idr.meta.roles.app.appId} = {
         psk = {sopsFile = ./app-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         inbound.nfs = {proto = "tcp"; port = 2049;};
       };
       idr.ceph-nfs = {
-        user = "ganesha";
-        group = "exports";
+        user = "ganesha-${meta.id}";
+        group = "exports-${meta.id}";
         client = "nfs-a";
         settings.EXPORT = [
           {
@@ -1288,24 +1334,26 @@ in {
 
 ```nix
 # nix/machine/files-a/configuration.nix
-idr.roles."nfs-<id>".enable = true;
+idr.roles.${top.self.idr.meta.roles.nfs.name}.enable = true;
 ```
 
 Give a sensitive parameter in `idr.ceph-nfs.settings` a single-line
 [secret](../secrets/README.md). For example, in the `FSAL` block of an
-RGW export, keep `Access_Key_Id` in Nix and set
-`Secret_Access_Key = {sopsFile = ../storage/example-s3.enc.json; key = "secret";};`.
+RGW export, keep `Access_Key_Id` in Nix and set `Secret_Access_Key` to the
+key that the storage role declares for the S3 user, which is
+`idr.ceph.cluster.rgw.users."acme$example".keys.AKIAEXAMPLE000000001` in
+the configuration of its Ceph service.
 
 The server waits until its client can list the named CephFS filesystems.
 Changes to `idr.ceph-nfs.settings`, including its secrets, restart the
 server. So do changes to its `global`, `client` or entity section in
 `idr.ceph.settings`.
-In this example the peer mounts `d4d4d4d4d4d4.mesh:/shared` over NFSv4.
-To serve other hosts,
+In this example the peer mounts `<id>.mesh:/shared`, with the mesh ID of the
+NFS service, over NFSv4. To serve other hosts,
 [publish the port](../network/README.md#publish-ports).
 
 At startup systemd gives the server's user and group ownership of its
-recovery directory at `/var/lib/idr-ceph-nfs-<service>`.
+recovery directory at `/var/lib/idr-ceph-nfs-nfs-<role-id>`.
 Keep this directory across reboots so clients can reclaim their locks when
 the server's machine restarts.
 See [persistent data](../preset/README.md#persistent-data).
@@ -1327,6 +1375,11 @@ Declare its key in `cluster.auth` as `client.rbd-mirror.a` or
 The examples use `storage-a` and `storage-b` as machines of the two
 clusters. Both roles use `cephxKey` from the [cluster example](#configure-the-cluster).
 
+```nix
+# nix/role/storage-b/flake-module.nix
+idr.meta.roles.storage-b.cephBId = "d0d0d0d0d0d0";
+```
+
 For RBD, declare the pool on both clusters. On the sending cluster,
 enable the pool's `mirroring` and give the receiver a client. In the
 default `image` mode, set `mirroring` to `"snapshot"` or `"journal"` on
@@ -1336,11 +1389,11 @@ mirroring, list periods in days (`d`), hours (`h`) or minutes (`m`) in
 the pool's `mirroring.snapshot_schedules`.
 
 ```nix
-# nix/role/storage/nixos-module.nix
-system.services.ceph.idr.ceph = {
+# nix/role/storage/nixos-module.nix, in the ceph service
+idr.ceph = {
   clients.rbd-peer = {
     entity = "client.rbd-mirror-peer";
-    meshId = "d0d0d0d0d0d0";
+    meshId = top.self.idr.meta.roles.storage-b.cephBId;
     psk = {sopsFile = ./site-b-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
     key = cephxKey ./rbd-peer.enc.json;
     caps = {mon = "profile rbd-mirror-peer"; osd = "profile rbd";};
@@ -1357,13 +1410,14 @@ and set `client` to the peer's cephx entity. Use `direction = "rx-only"`
 to receive images, or keep the default `"rx-tx"` to send images too.
 
 ```nix
-# nix/role/storage-b/nixos-module.nix
-system.services.ceph-b.idr.ceph = let
-  sender = top.self.nixosConfigurations.storage-a.config.system.services.ceph.idr.ceph;
-  client = sender.clients.rbd-peer;
-in {
-  peers.site-a = {
-    meshId = "c0c0c0c0c0c0";
+# nix/role/storage-b/nixos-module.nix, in the ceph-b service
+idr.ceph = {
+  peers.site-a = let
+    storage = top.self.idr.meta.roles.storage;
+    sender = top.self.nixosConfigurations.storage-a.config.system.services."ceph-${storage.id}".idr.ceph;
+    client = sender.clients.rbd-peer;
+  in {
+    meshId = storage.cephId;
     fsid = "6f1c2a34-9d0e-4b7a-8c15-2e9f0a1b3c4d";
     mons = ["a" "b" "c"];
     psk = client.psk;
@@ -1384,12 +1438,13 @@ For CephFS, declare the receiving filesystem and give the sender's
 managers and mirror daemon a client with access to it.
 
 ```nix
-# nix/role/storage-b/nixos-module.nix
-system.services.ceph-b.idr.ceph.clients.fs-peer = let
-  sender = top.self.nixosConfigurations.storage-a.config.system.services.ceph.idr.ceph;
+# nix/role/storage-b/nixos-module.nix, in the ceph-b service
+idr.ceph.clients.fs-peer = let
+  storage = top.self.idr.meta.roles.storage;
+  sender = top.self.nixosConfigurations.storage-a.config.system.services."ceph-${storage.id}".idr.ceph;
 in {
   entity = "client.mirror-remote";
-  meshId = "c0c0c0c0c0c0";
+  meshId = storage.cephId;
   psk = sender.peers.site-b.psk;
   key = cephxKey ./mirror-remote.enc.json;
   caps = {
@@ -1407,16 +1462,16 @@ receiving filesystem. The `mirroring` declaration enables the manager
 module of the same name. Ceph copies snapshots of the paths in `directories`.
 
 ```nix
-# nix/role/storage/nixos-module.nix
-system.services.ceph.idr.ceph = {
+# nix/role/storage/nixos-module.nix, in the ceph service
+idr.ceph = {
   peers.site-b = {
-    meshId = "d0d0d0d0d0d0";
+    meshId = top.self.idr.meta.roles.storage-b.cephBId;
     fsid = "7c2e1d3a-4b5f-4e6a-9d8c-1f2e3d4c5b6a";
     mons = ["x"];
     psk = {sopsFile = ./site-b-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
     entity = "client.mirror-remote";
     key =
-      top.self.nixosConfigurations.storage-b.config.system.services.ceph-b.idr.ceph.clients.fs-peer.key;
+      top.self.nixosConfigurations.storage-b.config.system.services."ceph-b-${top.self.idr.meta.roles.storage-b.id}".idr.ceph.clients.fs-peer.key;
   };
   cluster = {
     auth."client.cephfs-mirror.a".key = cephxKey ./cephfs-mirror-a.enc.json;
@@ -1469,23 +1524,26 @@ For each service that uses the dashboard, list its TCP port (8443 for
 HTTPS or 8080 for HTTP) in the peer's `inbound` on the cluster service.
 
 ```nix
-# nix/role/storage/nixos-module.nix
-system.services.ceph = {
-  idr.mesh.peers."a7a7a7a7a7a7" = {
-    psk = {sopsFile = ./console-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-    inbound.https = {proto = "tcp"; port = 8443;};
+# nix/role/console/flake-module.nix
+idr.meta.roles.console.consoleId = "a7a7a7a7a7a7";
+```
+
+```nix
+# nix/role/storage/nixos-module.nix, in the ceph service
+idr.mesh.peers.${top.self.idr.meta.roles.console.consoleId} = {
+  psk = {sopsFile = ./console-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+  inbound.https = {proto = "tcp"; port = 8443;};
+};
+idr.ceph.cluster.mgr.dashboard = {
+  users.operator = {
+    password_hash = {sopsFile = ./dashboard.enc.json; key = "operator";};
+    roles = ["read-only"];
   };
-  idr.ceph.cluster.mgr.dashboard = {
-    users.operator = {
-      password_hash = {sopsFile = ./dashboard.enc.json; key = "operator";};
-      roles = ["read-only"];
-    };
-    ssl = let
-      tls = top.config.idr.secrets."dashboard-${(lib.importJSON ./meta.json).id}";
-    in {
-      cert = tls.certificate.cert;
-      certKey = tls;
-    };
+  ssl = let
+    tls = top.config.idr.secrets."dashboard-${meta.id}";
+  in {
+    cert = tls.certificate.cert;
+    certKey = tls;
   };
 };
 ```
@@ -1509,4 +1567,4 @@ On the monitor machine applying the declaration, read
 the Unix time when the last pass ended. Check `state.ok` for success. On a
 completed pass, `state.changed` counts the steps attempted. Other monitor
 machines can have an older file or none yet. For the example service, read
-the reason for a failure with `journalctl -u ceph-apply.service`.
+the reason for a failure with `journalctl -u ceph-<role-id>-apply.service`.

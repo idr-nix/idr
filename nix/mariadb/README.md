@@ -7,20 +7,29 @@ can still serve the shop.
 
 ### Database role
 
-Enable the same role on all three machines. Use the role's mesh ID on
-each, and a separate [persistent directory](../systemd/README.md#data-directories-of-modular-services)
-on each machine.
+Enable the same role on all three machines, with a separate
+[persistent directory](../systemd/README.md#data-directories-of-modular-services)
+on each. The roles declare their services' mesh IDs in their
+[metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-# In the orders role, shopId is the shop application's mesh ID.
+# nix/role/orders/flake-module.nix
+idr.meta.roles.orders.ordersId = "aaaaaaaaaaaa";
+
+# nix/role/shop/flake-module.nix
+idr.meta.roles.shop.shopId = "bbbbbbbbbbbb";
+```
+
+```nix
+# In the orders role, whose module takes pkgs as an argument
 config = lib.mkIf cfg.enable {
-  disko.devices.zpool.p1.datasets.orders.type = "zfs_fs";
+  disko.devices.zpool.p1.datasets."orders-${meta.id}".type = "zfs_fs";
   environment.systemPackages = [top.inputs.idr.packages.${pkgs.stdenv.hostPlatform.system}.idr-mariadb];
 
-  system.services.orders = {
+  system.services."orders-${meta.id}" = {
     imports = [top.inputs.idr.modules.service.mariadb];
-    idr.mesh.id = id;
-    idr.dataDirs.default = {path = "/p1/orders"; requiredMount = true;};
+    idr.mesh.id = meta.ordersId;
+    idr.dataDirs.default = {path = "/p1/orders-${meta.id}"; requiredMount = true;};
     idr.mariadb = {
       galera = {
         enable = true;
@@ -30,7 +39,7 @@ config = lib.mkIf cfg.enable {
       telemetry.port = 9104;
       databases.orders.characterSet = "utf8mb4";
       clients.shop = {
-        meshId = shopId;
+        meshId = top.self.idr.meta.roles.shop.shopId;
         psk = {sopsFile = ./shop.enc.json; key = "psk"; generate.wireguard.psk = true;};
         password = {sopsFile = ./shop.enc.json; key = "password"; generate.password = {};};
         rotation.names = ["shop" "shop-b" "shop-c"];
@@ -63,7 +72,8 @@ deployment and checks them every five minutes. Set `adopt = true` on a
 client to take over existing accounts under its login names and replace
 their passwords. Removing a client locks its accounts and revokes its
 managed grants. The databases, data and any grants made outside IDR
-remain. Check `journalctl -u orders-provision` on the members for errors.
+remain. Check `journalctl -u orders-<role-id>-provision` on the members for
+errors.
 
 ### Applications
 
@@ -72,13 +82,13 @@ reads a JSON file containing `user` and `password` on startup and on SIGHUP,
 and runs `DB_INIT_SQL` on each new connection when set.
 
 ```nix
-# In the shop role
-system.services.shop = {config, lib, ...}: let
-  orders = top.self.nixosConfigurations.db1.config.system.services.orders;
+# In the shop role, whose module takes pkgs as an argument
+system.services."shop-${meta.id}" = {config, lib, ...}: let
+  orders = top.self.nixosConfigurations.db1.config.system.services."orders-${top.self.idr.meta.roles.orders.id}";
   db = config.idr.mariadb-client.shop;
 in {
   imports = [orders.idr.mariadb.clients.shop.module];
-  idr.mesh.id = shopId;
+  idr.mesh.id = meta.shopId;
   # ... the shop process
   idr.mariadb-client.shop.onChange = "reload";
   systemd.service = {
@@ -134,16 +144,16 @@ all instances to reconnect before removing the first client.
 
 Use MariaDB option groups under `settings`. Set the SQL port with
 `idr.mariadb.port` (3306 by default). To require TLS in addition to mesh
-encryption, issue the server certificate for `${id}.mesh` as in the
+encryption, issue the server certificate for `${meta.ordersId}.mesh` as in the
 [private CA example](../idr/certs/README.md#certificate-authorities).
 Give the shop the CA trust bundle and enable certificate verification in
 its database driver.
 
 ```nix
-# In the orders role
-system.services.orders.idr.mariadb.settings.mysqld = {
-  ssl_cert = top.config.idr.secrets."server-chain-${id}";
-  ssl_key = top.config.idr.secrets."server-${id}";
+# In the orders service
+idr.mariadb.settings.mysqld = {
+  ssl_cert = top.config.idr.secrets."server-chain-${meta.id}";
+  ssl_key = top.config.idr.secrets."server-${meta.id}";
   require_secure_transport = true;
 };
 ```
@@ -159,7 +169,7 @@ Run `idr-mariadb <service> [arguments]` as root to administer a member
 over its Unix socket. Check [Galera status](https://mariadb.com/docs/galera-cluster/high-availability/monitoring-mariadb-galera-cluster).
 
 ```console
-# idr-mariadb orders -e "SHOW GLOBAL STATUS LIKE 'wsrep_%'"
+# idr-mariadb orders-<role-id> -e "SHOW GLOBAL STATUS LIKE 'wsrep_%'"
 ```
 
 Check for `wsrep_cluster_status = Primary`, `wsrep_ready = ON` and
@@ -168,15 +178,33 @@ Check for `wsrep_cluster_status = Primary`, `wsrep_ready = ON` and
 
 To add a member, start another VM with the same role and a fresh disk.
 The mesh generates a unique [instance name](../mesh/README.md#named-instances).
-To choose a fixed name, set `system.services.orders.idr.mesh.instanceName = "orders-04";`
-on that machine before first start. During a full copy, the donor can
-block writes. Wait until the new member is synced and the cluster size
-has increased before stopping another member.
+To choose a fixed name, give the role an option for it and set that on the
+machine before first start:
+
+```nix
+# In the orders role, in options.idr.roles.${meta.name}
+instanceName = lib.mkOption {
+  type = lib.types.nullOr lib.types.str;
+  default = null;
+  description = "Name of this machine's instance, in place of a generated one.";
+};
+
+# In the orders service
+idr.mesh.instanceName = lib.mkIf (cfg.instanceName != null) cfg.instanceName;
+```
+
+```nix
+# nix/machine/db4/configuration.nix
+idr.roles.${top.self.idr.meta.roles.orders.name}.instanceName = "orders-04";
+```
+
+During a full copy, the donor can block writes. Wait until the new member
+is synced and the cluster size has increased before stopping another member.
 
 To move an existing member, stop the original instance and move the
-whole `/p1/orders` directory, including `instance-name.json` and `data/`,
-to its replacement. To retire a member, stop it cleanly, disable its
-role and verify the remaining members agree on the new cluster size
+whole `/p1/orders-<role-id>` directory, including `instance-name.json` and
+`data/`, to its replacement. To retire a member, stop it cleanly, disable
+its role and verify the remaining members agree on the new cluster size
 before releasing storage. Keep a majority available.
 
 During [rolling restarts](../mesh/README.md#health-checks-and-rolling-restarts),
@@ -197,18 +225,19 @@ After a full stop, start all members. If Galera recovers a primary
 component, let the members rejoin normally. Otherwise, for example after
 an orderly stop of every member, an operator must authorize one bootstrap.
 
-1. Read the latest `Galera position of` entry in `journalctl -u orders`
-   on each member. Compare positions from this start only.
-2. Stop `orders` everywhere. Verify that no other copy is running or can
-   start. Following [Galera's recovery procedure](https://mariadb.com/docs/galera-cluster/high-availability/resetting-the-quorum-cluster-bootstrap),
+1. Read the latest `Galera position of` entry in
+   `journalctl -u orders-<role-id>` on each member. Compare positions from
+   this start only.
+2. Stop `orders-<role-id>` everywhere. Verify that no other copy is running
+   or can start. Following [Galera's recovery procedure](https://mariadb.com/docs/galera-cluster/high-availability/resetting-the-quorum-cluster-bootstrap),
    choose the member with the latest committed state. Compare sequence
    numbers only within the same history UUID.
 3. On that member alone, as root, substitute its exact `UUID:sequence`
    from the journal. IDR consumes the file once.
 
    ```console
-   # printf '%s\n' '<uuid>:<sequence>' | install -m 0644 /dev/stdin /p1/orders/data/.idr-galera-bootstrap
-   # systemctl start orders
+   # printf '%s\n' '<uuid>:<sequence>' | install -m 0644 /dev/stdin /p1/orders-<role-id>/data/.idr-galera-bootstrap
+   # systemctl start orders-<role-id>
    ```
 
 4. Once the chosen member is primary and synced, start the other members
@@ -222,25 +251,25 @@ a private [network namespace](../network/README.md#place-a-service).
 Omit the mesh ID or keep it with `idr.mesh.enable = false`.
 
 ```nix
-# In a role on a machine with /persist
+# In the shop role, on a machine with /persist, in place of the service above
 config = lib.mkIf cfg.enable {
-  idr.network.namespaces.shop = {};
-  system.services.orders = {
+  idr.network.namespaces."shop-${meta.id}" = {};
+  system.services."orders-${meta.id}" = {
     imports = [top.inputs.idr.modules.service.mariadb];
-    idr.network.join = "shop";
-    idr.dataDirs.default = {path = "/persist/orders"; requiredMount = "/persist";};
+    idr.network.join = "shop-${meta.id}";
+    idr.dataDirs.default = {path = "/persist/orders-${meta.id}"; requiredMount = "/persist";};
     idr.mariadb.clients.shop = {
       password = {sopsFile = ./shop.enc.json; key = "password"; generate.password = {};};
       rotation.names = ["shop" "shop-b" "shop-c"];
       databases.orders.privileges = ["SELECT" "INSERT" "UPDATE" "DELETE"];
     };
   };
-  system.services.shop = {
-    imports = [config.system.services.orders.idr.mariadb.clients.shop.module];
-    idr.network.join = "shop";
+  system.services."shop-${meta.id}" = {
+    imports = [config.system.services."orders-${meta.id}".idr.mariadb.clients.shop.module];
+    idr.network.join = "shop-${meta.id}";
     # ... the shop process
     systemd.service.environment = let
-      db = config.system.services.shop.idr.mariadb-client.shop;
+      db = config.system.services."shop-${meta.id}".idr.mariadb-client.shop;
     in {
       DB_HOST = db.host;
       DB_PORT = toString db.port;
@@ -255,7 +284,7 @@ config = lib.mkIf cfg.enable {
 The client module supplies `127.0.0.1`. A database restart interrupts
 service. MariaDB stores the local service account as an administrator.
 Before enabling or disabling the mesh, changing the mesh ID or renaming
-the service, read `systemctl show orders -p User --value` and pin
+the service, read `systemctl show orders-<role-id> -p User --value` and pin
 `idr.mariadb.user` to that name. Keep the entire data directory, including
 the hidden IDR state files.
 

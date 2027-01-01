@@ -173,173 +173,177 @@ top: {lib, ...}: {
         };
       }).systemd.services;
     ports = service: peer: lib.sort lib.lessThan (map (entry: entry.port) service.idr.mesh.peers.${peer}.activeInbound);
+    # A service named as a role names it, with the role's ID.
+    named = (machine {"orders-0a1b2c3d4e5f" = orders {clients.shop = shop;};}).systemd.services;
+    exporterUser = named."orders-0a1b2c3d4e5f-exporter".serviceConfig.User;
   in {
-    checks.valkey-evaluation =
-      # IDR keeps publication ordered after its receiver is ready.
-      assert lib.elem "multi-user.target" startup.orders.wantedBy;
-      assert (startup.orders.serviceConfig.ExecStartPost or []) == [];
-      assert lib.elem "published.service" startup.idr-network-commit.after;
-      assert lib.any (lib.hasInfix " wait /run/idr-mesh-readiness/published/") startup.published.serviceConfig.ExecStartPost;
-      # Settings become lines of arguments; a secret gives a file's path or
-      # its content; the module's defaults apply.
-      assert lib.assertMsg (map (directive: directive.arguments) (lib.filter (directive: directive.name == "save") (declaration standalone).directives)
-        == [[{text = "3600";} {text = "1";}] [{text = "300";} {text = "100";}]]) "save renders a line each.";
-      assert lib.assertMsg (given.appendonly == [{text = "yes";}] && given.protected-mode == [{text = "no";}] && given.tls-auto-reload-interval == [{text = "60";}] && !(given ? notify-keyspace-events)) "Booleans, null and the module's defaults.";
-      assert lib.assertMsg (given.tls-cert-file == [{path = "/run/secrets/cert";}] && given.masterauth == [{content = "/run/secrets/upstream";}]) "A secret gives its path to a -file directive, its content otherwise.";
-      assert lib.assertMsg ((declaration standalone).persistence.appendonly && (declaration standalone).sentinel == null) "Standalone persistence.";
-      assert lib.assertMsg ((declaration standalone).clients.shop.rules == ["on" "~*" "&*" "+@all"] && (declaration standalone).clients.shop.passwords == ["0" "1"]) "A client's default rules are Valkey's default user's, with every password.";
-      # Applications reach the ports that the settings give; members each
-      # other's server and Sentinel.
-      assert lib.assertMsg (ports standalone shopId == [6379 6380] && !(standalone.idr.mesh.peers ? ${id}) && standalone.idr.mesh.units == ["exporter"] && !standalone.idr.mesh.rolling.enable) "A standalone service opens its ports to its clients only.";
-      assert lib.assertMsg (ports replicated shopId == [6379 26379] && ports replicated id == [6379 26379] && replicated.idr.mesh.units == ["sentinel" "exporter" "sentinel-exporter"] && replicated.idr.mesh.rolling.enable) "With Sentinel, clients reach the Sentinels, and members each other.";
-      assert lib.assertMsg ((declaration replicated).sentinel.quorum == 2 && (declaration replicated).members == ["2"]) "Sentinel's defaults.";
-      assert lib.attrNames standalone.idr.telemetry.metrics == ["valkey"];
-      assert lib.attrNames replicated.idr.telemetry.metrics == ["valkey" "valkey-sentinel"];
-      assert lib.attrNames arbiter.idr.telemetry.metrics == ["valkey-sentinel"];
-      assert replicated.idr.telemetry.alerts.idr-valkey.rules ? IdrValkeyNoQuorum;
-      assert failed automatic == [];
-      assert automatic.idr.mesh.instanceName.generate && lib.elem "valkey-shards" automatic.idr.mesh.shared;
-      assert (declaration automatic).automatic.width == 2;
-      assert (declaration automatic).automatic.rebalance && lib.elem "valkey-rebalance" automatic.idr.mesh.leases;
-      assert !(lib.elem "valkey-rebalance" clustered.idr.mesh.leases);
-      assert refuses
+    checks.valkey-evaluation = assert lib.assertMsg (named."orders-0a1b2c3d4e5f".serviceConfig.User == "valkey-orders-0a1b2c3d4e5f") "A unit's user has the unit's name while that fits a user's 31 characters.";
+    assert lib.assertMsg (builtins.match "redis-exporter-orders-[0-9a-f]{8}" exporterUser != null) "A longer name keeps the start of the unit's name, with a hash of the whole: ${exporterUser}.";
+    # IDR keeps publication ordered after its receiver is ready.
+    assert lib.elem "multi-user.target" startup.orders.wantedBy;
+    assert (startup.orders.serviceConfig.ExecStartPost or []) == [];
+    assert lib.elem "published.service" startup.idr-network-commit.after;
+    assert lib.any (lib.hasInfix " wait /run/idr-mesh-readiness/published/") startup.published.serviceConfig.ExecStartPost;
+    # Settings become lines of arguments; a secret gives a file's path or
+    # its content; the module's defaults apply.
+    assert lib.assertMsg (map (directive: directive.arguments) (lib.filter (directive: directive.name == "save") (declaration standalone).directives)
+      == [[{text = "3600";} {text = "1";}] [{text = "300";} {text = "100";}]]) "save renders a line each.";
+    assert lib.assertMsg (given.appendonly == [{text = "yes";}] && given.protected-mode == [{text = "no";}] && given.tls-auto-reload-interval == [{text = "60";}] && !(given ? notify-keyspace-events)) "Booleans, null and the module's defaults.";
+    assert lib.assertMsg (given.tls-cert-file == [{path = "/run/secrets/cert";}] && given.masterauth == [{content = "/run/secrets/upstream";}]) "A secret gives its path to a -file directive, its content otherwise.";
+    assert lib.assertMsg ((declaration standalone).persistence.appendonly && (declaration standalone).sentinel == null) "Standalone persistence.";
+    assert lib.assertMsg ((declaration standalone).clients.shop.rules == ["on" "~*" "&*" "+@all"] && (declaration standalone).clients.shop.passwords == ["0" "1"]) "A client's default rules are Valkey's default user's, with every password.";
+    # Applications reach the ports that the settings give; members each
+    # other's server and Sentinel.
+    assert lib.assertMsg (ports standalone shopId == [6379 6380] && !(standalone.idr.mesh.peers ? ${id}) && standalone.idr.mesh.units == ["exporter"] && !standalone.idr.mesh.rolling.enable) "A standalone service opens its ports to its clients only.";
+    assert lib.assertMsg (ports replicated shopId == [6379 26379] && ports replicated id == [6379 26379] && replicated.idr.mesh.units == ["sentinel" "exporter" "sentinel-exporter"] && replicated.idr.mesh.rolling.enable) "With Sentinel, clients reach the Sentinels, and members each other.";
+    assert lib.assertMsg ((declaration replicated).sentinel.quorum == 2 && (declaration replicated).members == ["2"]) "Sentinel's defaults.";
+    assert lib.attrNames standalone.idr.telemetry.metrics == ["valkey"];
+    assert lib.attrNames replicated.idr.telemetry.metrics == ["valkey" "valkey-sentinel"];
+    assert lib.attrNames arbiter.idr.telemetry.metrics == ["valkey-sentinel"];
+    assert replicated.idr.telemetry.alerts.idr-valkey.rules ? IdrValkeyNoQuorum;
+    assert failed automatic == [];
+    assert automatic.idr.mesh.instanceName.generate && lib.elem "valkey-shards" automatic.idr.mesh.shared;
+    assert (declaration automatic).automatic.width == 2;
+    assert (declaration automatic).automatic.rebalance && lib.elem "valkey-rebalance" automatic.idr.mesh.leases;
+    assert !(lib.elem "valkey-rebalance" clustered.idr.mesh.leases);
+    assert refuses
+    (evaluate {
+      orders = members {
+        cluster = {
+          enable = true;
+          replicasPerShard = 1;
+          shard = "a";
+        };
+      };
+    }).orders ["assigns members automatically" "persistent idr.dataDirs"];
+    assert clustered.idr.telemetry.alerts.idr-valkey.rules ? IdrValkeyClusterDown;
+    assert custom.metrics.valkey.tcp.path == "/stats" && lib.hasPrefix "orders_rdb_last_bgsave_status" custom.alerts.idr-valkey.rules.IdrValkeySnapshotFailed.expr;
+    assert disabled.metrics == {} && disabled.alerts == {};
+    # A cluster's members reach each other's bus, which clients do not; a
+    # shard's share of the slots; a stopping primary hands its shard over.
+    assert lib.assertMsg (ports clustered shopId == [6379] && ports clustered id == [6379 16379] && clustered.idr.mesh.units == ["join" "exporter"] && clustered.idr.mesh.rolling.enable) "A cluster opens its bus to its members only.";
+    assert lib.assertMsg (
+      (declaration clustered).cluster
+      == {
+        shard = "c";
+        primary = true;
+        busPort = 16379;
+        shards = {
+          a = 2;
+          b = 2;
+          c = 2;
+        };
+        share = [10922 16383];
+      }
+      && lib.elem {
+        name = "shutdown-on-sigterm";
+        arguments = [{text = "failover";}];
+      }
+      (declaration clustered).directives
+    ) "A cluster member's declaration.";
+    assert lib.assertMsg (let
+      gathered = replicated.idr.secrets.idr-valkey-passwords;
+    in
+      (declaration replicated).passwords == gathered.path && lib.attrNames gathered.source.secrets == ["VALKEY_PASSWORD_0" "VALKEY_PASSWORD_1" "VALKEY_PASSWORD_2"] && replicated.idr.secrets-reloads == [gathered.reloadTarget]) "Passwords are gathered in one secret, which applies by reload.";
+    # A new value of a directive that Valkey changes while it runs reloads
+    # the server; others restart it.
+    assert lib.assertMsg (lib.sort lib.lessThan (declaration standalone).live == ["masterauth" "maxmemory-policy" "protected-mode" "save" "tls-auto-reload-interval" "tls-ca-cert-file" "tls-cert-file"]) "The live directives.";
+    assert lib.assertMsg (let
+      changed = {maxmemory-policy = "allkeys-lru";};
+    in
+      (triggers changed).restartTriggers == (triggers {}).restartTriggers && (triggers changed).reloadTriggers != (triggers {}).reloadTriggers) "A live value reloads.";
+    assert lib.assertMsg (lib.all (settings: (triggers settings).restartTriggers != (triggers {}).restartTriggers) [{databases = 4;} {"json.max-document-size" = 2048;} {maxmemory = "1gb";} {tls-port = 6381;}]) "Directives that Valkey reads at its start, and a directive added, restart.";
+    assert lib.assertMsg (standalone.idr.secrets-restarts == ["ca-restart.target"] && lib.all (target: lib.elem target standalone.idr.secrets-reloads) ["cert-reload.target" "upstream-reload.target"]) "A secret's content in a live directive and a certificate reload; a secret's other file restarts.";
+    assert lib.assertMsg (!client.primaryProxy.enable && proxy.port == null && proxy.localPassword == null && lib.hasSuffix "/valkey.sock" proxy.socketPath) "The proxy is opt-in and defaults to a Unix socket without local authentication.";
+    assert lib.assertMsg (!(lib.elem proxied.idr.secrets.valkey-shop.group proxiedMachine.systemd.services.shop.serviceConfig.SupplementaryGroups) && !(lib.elem proxied.idr.secrets.valkey-shop.restartTarget proxied.idr.secrets-restarts)) "Only the proxy uses the upstream login, without restarting the application on rotation.";
+    # The application gets its peer, its password and where to connect.
+    assert lib.assertMsg (
+      client.host
+      == "${id}.mesh"
+      && client.port == 6379
+      && client.tlsPort == null
+      && client.sentinel
+      == {
+        port = 26379;
+        primaryName = "valkey";
+      }
+      && !client.cluster
+      && client.user == "shop"
+      && client.password.path == application.idr.secrets.valkey-shop.path
+    ) "The client's options.";
+    assert lib.assertMsg (application.idr.mesh.peers.${id}.psk ? source && application.idr.secrets.valkey-shop.source.exec == "printf %s one") "The application peers with the PSK's source, and provides the first password.";
+    assert lib.assertMsg (lib.elem application.idr.secrets.valkey-shop.restartTarget application.idr.secrets-restarts && application.idr.secrets-reloads == null && lib.elem application.idr.secrets.valkey-shop.group restarting.systemd.services.shop.serviceConfig.SupplementaryGroups) "The application's main unit reads the password and restarts for it.";
+    assert lib.assertMsg (let
+      inherit (reloading.system.services.shop) idr;
+    in
+      idr.secrets-restarts == [] && idr.secrets-reloads == [idr.secrets.valkey-shop.reloadTarget] && lib.elem idr.secrets.valkey-shop.group reloading.systemd.services.shop.serviceConfig.SupplementaryGroups) "With onChange = reload, the main unit reads the password and reloads for it instead.";
+    assert lib.assertMsg (let
+      file = service: {inherit (service.idr.valkey-client.shop.password) path group reloadTarget;};
+      one = localApplication "one";
+    in
+      file one == file (localApplication "two") && one.idr.secrets-restarts == [] && failed one == []) "A local application that reloads keeps its file and group when another password comes first.";
+    assert lib.assertMsg (failed standalone == [] && failed replicated == [] && failed clustered == [] && failed application == []) "Nothing refused: ${builtins.toJSON (failed standalone ++ failed replicated ++ failed clustered ++ failed application)}";
+    # Refusals.
+    assert lib.assertMsg (refuses
       (evaluate {
-        orders = members {
-          cluster = {
-            enable = true;
-            replicasPerShard = 1;
-            shard = "a";
+        orders = orders {
+          settings = {
+            dir = "/srv";
+            requirepass = "x";
+            user = "x on";
+            rename-command = [["CONFIG" ""] ["KEYS" ""]];
+            port = "6380";
+            dbfilename = ["orders.rdb"];
+            Port = 1;
+          };
+          clients.idr = {
+            meshId = shopId;
+            psk = secret "psk";
+          };
+          exporter.flags."redis.addr" = "redis://[::1]:6380";
+        };
+      })
+        .orders ["sets what the module sets: dir, requirepass, user, exporter.flags.redis.addr." "renames config," "single literal value" "are integers" "named in lower case, by a word or a module" "not idr, idr-local or idr-metrics"]) "Owned directives and flags, renamed commands, ports, names.";
+    assert lib.assertMsg (refuses
+      (evaluate {
+        orders = orders {
+          sentinel = sentinel // {settings."sentinel announce-ip" = "::1";};
+          settings = {
+            port = 0;
+            masterauth = "x";
+            tls-replication = true;
+            cluster-enabled = true;
           };
         };
-      }).orders ["assigns members automatically" "persistent idr.dataDirs"];
-      assert clustered.idr.telemetry.alerts.idr-valkey.rules ? IdrValkeyClusterDown;
-      assert custom.metrics.valkey.tcp.path == "/stats" && lib.hasPrefix "orders_rdb_last_bgsave_status" custom.alerts.idr-valkey.rules.IdrValkeySnapshotFailed.expr;
-      assert disabled.metrics == {} && disabled.alerts == {};
-      # A cluster's members reach each other's bus, which clients do not; a
-      # shard's share of the slots; a stopping primary hands its shard over.
-      assert lib.assertMsg (ports clustered shopId == [6379] && ports clustered id == [6379 16379] && clustered.idr.mesh.units == ["join" "exporter"] && clustered.idr.mesh.rolling.enable) "A cluster opens its bus to its members only.";
-      assert lib.assertMsg (
-        (declaration clustered).cluster
-        == {
-          shard = "c";
-          primary = true;
-          busPort = 16379;
-          shards = {
-            a = 2;
-            b = 2;
-            c = 2;
-          };
-          share = [10922 16383];
-        }
-        && lib.elem {
-          name = "shutdown-on-sigterm";
-          arguments = [{text = "failover";}];
-        }
-        (declaration clustered).directives
-      ) "A cluster member's declaration.";
-      assert lib.assertMsg (let
-        gathered = replicated.idr.secrets.idr-valkey-passwords;
-      in
-        (declaration replicated).passwords == gathered.path && lib.attrNames gathered.source.secrets == ["VALKEY_PASSWORD_0" "VALKEY_PASSWORD_1" "VALKEY_PASSWORD_2"] && replicated.idr.secrets-reloads == [gathered.reloadTarget]) "Passwords are gathered in one secret, which applies by reload.";
-      # A new value of a directive that Valkey changes while it runs reloads
-      # the server; others restart it.
-      assert lib.assertMsg (lib.sort lib.lessThan (declaration standalone).live == ["masterauth" "maxmemory-policy" "protected-mode" "save" "tls-auto-reload-interval" "tls-ca-cert-file" "tls-cert-file"]) "The live directives.";
-      assert lib.assertMsg (let
-        changed = {maxmemory-policy = "allkeys-lru";};
-      in
-        (triggers changed).restartTriggers == (triggers {}).restartTriggers && (triggers changed).reloadTriggers != (triggers {}).reloadTriggers) "A live value reloads.";
-      assert lib.assertMsg (lib.all (settings: (triggers settings).restartTriggers != (triggers {}).restartTriggers) [{databases = 4;} {"json.max-document-size" = 2048;} {maxmemory = "1gb";} {tls-port = 6381;}]) "Directives that Valkey reads at its start, and a directive added, restart.";
-      assert lib.assertMsg (standalone.idr.secrets-restarts == ["ca-restart.target"] && lib.all (target: lib.elem target standalone.idr.secrets-reloads) ["cert-reload.target" "upstream-reload.target"]) "A secret's content in a live directive and a certificate reload; a secret's other file restarts.";
-      assert lib.assertMsg (!client.primaryProxy.enable && proxy.port == null && proxy.localPassword == null && lib.hasSuffix "/valkey.sock" proxy.socketPath) "The proxy is opt-in and defaults to a Unix socket without local authentication.";
-      assert lib.assertMsg (!(lib.elem proxied.idr.secrets.valkey-shop.group proxiedMachine.systemd.services.shop.serviceConfig.SupplementaryGroups) && !(lib.elem proxied.idr.secrets.valkey-shop.restartTarget proxied.idr.secrets-restarts)) "Only the proxy uses the upstream login, without restarting the application on rotation.";
-      # The application gets its peer, its password and where to connect.
-      assert lib.assertMsg (
-        client.host
-        == "${id}.mesh"
-        && client.port == 6379
-        && client.tlsPort == null
-        && client.sentinel
-        == {
-          port = 26379;
-          primaryName = "valkey";
-        }
-        && !client.cluster
-        && client.user == "shop"
-        && client.password.path == application.idr.secrets.valkey-shop.path
-      ) "The client's options.";
-      assert lib.assertMsg (application.idr.mesh.peers.${id}.psk ? source && application.idr.secrets.valkey-shop.source.exec == "printf %s one") "The application peers with the PSK's source, and provides the first password.";
-      assert lib.assertMsg (lib.elem application.idr.secrets.valkey-shop.restartTarget application.idr.secrets-restarts && application.idr.secrets-reloads == null && lib.elem application.idr.secrets.valkey-shop.group restarting.systemd.services.shop.serviceConfig.SupplementaryGroups) "The application's main unit reads the password and restarts for it.";
-      assert lib.assertMsg (let
-        inherit (reloading.system.services.shop) idr;
-      in
-        idr.secrets-restarts == [] && idr.secrets-reloads == [idr.secrets.valkey-shop.reloadTarget] && lib.elem idr.secrets.valkey-shop.group reloading.systemd.services.shop.serviceConfig.SupplementaryGroups) "With onChange = reload, the main unit reads the password and reloads for it instead.";
-      assert lib.assertMsg (let
-        file = service: {inherit (service.idr.valkey-client.shop.password) path group reloadTarget;};
-        one = localApplication "one";
-      in
-        file one == file (localApplication "two") && one.idr.secrets-restarts == [] && failed one == []) "A local application that reloads keeps its file and group when another password comes first.";
-      assert lib.assertMsg (failed standalone == [] && failed replicated == [] && failed clustered == [] && failed application == []) "Nothing refused: ${builtins.toJSON (failed standalone ++ failed replicated ++ failed clustered ++ failed application)}";
-      # Refusals.
-      assert lib.assertMsg (refuses
-        (evaluate {
-          orders = orders {
-            settings = {
-              dir = "/srv";
-              requirepass = "x";
-              user = "x on";
-              rename-command = [["CONFIG" ""] ["KEYS" ""]];
-              port = "6380";
-              dbfilename = ["orders.rdb"];
-              Port = 1;
-            };
-            clients.idr = {
-              meshId = shopId;
-              psk = secret "psk";
-            };
-            exporter.flags."redis.addr" = "redis://[::1]:6380";
-          };
-        })
-        .orders ["sets what the module sets: dir, requirepass, user, exporter.flags.redis.addr." "renames config," "single literal value" "are integers" "named in lower case, by a word or a module" "not idr, idr-local or idr-metrics"]) "Owned directives and flags, renamed commands, ports, names.";
-      assert lib.assertMsg (refuses
-        (evaluate {
-          orders = orders {
-            sentinel = sentinel // {settings."sentinel announce-ip" = "::1";};
-            settings = {
-              port = 0;
-              masterauth = "x";
-              tls-replication = true;
-              cluster-enabled = true;
-            };
-          };
-        })
+      })
         .orders ["needs, with Sentinel or a cluster, idr.mesh.peers.${id}.psk" "sets what the module sets: cluster-enabled, masterauth." "must not be 0" "port, which tls-replication, sentinel announce-ip would change" "exporter of service orders connects to the plaintext port"]) "Sentinel's own refusals, and the exporter's.";
-      assert lib.assertMsg (refuses
-        (evaluate {
-          orders = members {
-            sentinel.enable = true;
-            cluster = {
-              enable = true;
-              shards = {a = 1;};
-              shard = "b";
-            };
-            settings = {
-              port = 60000;
-              replicaof = "x 1";
-              tls-cluster = true;
-            };
+    assert lib.assertMsg (refuses
+      (evaluate {
+        orders = members {
+          sentinel.enable = true;
+          cluster = {
+            enable = true;
+            shards = {a = 1;};
+            shard = "b";
           };
-        })
+          settings = {
+            port = 60000;
+            replicaof = "x 1";
+            tls-cluster = true;
+          };
+        };
+      })
         .orders ["exclude each other" "sets what the module sets: replicaof." "the cluster bus on ports of their own" "which tls-cluster would change" "shard is one of them"]) "A cluster's refusals.";
-      assert lib.assertMsg (typeError (evaluate {orders = orders {clients.shop = shop // {rules = ["on" ">secret"];};};}).orders) "A password in clear in rules.";
-      assert lib.assertMsg (refuses
-        (evaluate {
-          shop = {
-            imports = [top.self.modules.service.mesh (evaluate {orders = orders {clients.shop = shop // {passwords = [(secret "local")];};};}).orders.idr.valkey.clients.shop.module];
-            idr.mesh.id = "666666666666";
-            process.argv = ["/bin/shop"];
-          };
-        })
+    assert lib.assertMsg (typeError (evaluate {orders = orders {clients.shop = shop // {rules = ["on" ">secret"];};};}).orders) "A password in clear in rules.";
+    assert lib.assertMsg (refuses
+      (evaluate {
+        shop = {
+          imports = [top.self.modules.service.mesh (evaluate {orders = orders {clients.shop = shop // {passwords = [(secret "local")];};};}).orders.idr.valkey.clients.shop.module];
+          idr.mesh.id = "666666666666";
+          process.argv = ["/bin/shop"];
+        };
+      })
         .shop ["is for the service ${shopId}" "carries its source"]) "A client's module needs its service and the password's source.";
-        pkgs.runCommand "valkey-evaluation" {} "touch $out";
+      pkgs.runCommand "valkey-evaluation" {} "touch $out";
   };
 }

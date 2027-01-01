@@ -1,4 +1,6 @@
 top: {lib, ...}: {
+  imports = top.idr-lib.importApplyAll top [./checks/recording.nix ./checks/web.nix];
+
   flake.modules.service.livekit-egress = lib.modules.importApply ./service-module.nix top;
 
   idr.reminders.livekit-egress-log-urls = {

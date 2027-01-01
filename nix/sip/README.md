@@ -11,23 +11,33 @@ tones, and bridge T.38 and audio fax.
 In the application’s service configuration, import `inputs.idr.modules.service.sip`.
 Give each SIP gateway a name under `idr.sip.gateways`. In each entry,
 set the mesh ID and PSK of the gateway service and list its trunks and client groups.
+The roles declare their services' mesh IDs in their [metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-# nix/machine/voice-1/configuration.nix
-top: {...}: let
-  inherit (top) inputs;
+# nix/role/voice/flake-module.nix
+idr.meta.roles.voice.voiceId = "aaaaaaaaaaaa";
+
+# nix/role/gateway/flake-module.nix
+idr.meta.roles.gateway.gatewayId = "bbbbbbbbbbbb";
+```
+
+```nix
+# nix/role/voice/nixos-module.nix
+top: {config, lib, ...}: let
+  meta = top.self.idr.meta.roles.voice;
+  cfg = config.idr.roles.${meta.name};
 in {
-  # ...
-  config = {
-    # ...
-    system.services.voice = {
-      imports = [inputs.idr.modules.service.sip];
-      idr.mesh.id = "aaaaaaaaaaaa";
+  # ... generated role declarations
+
+  config = lib.mkIf cfg.enable {
+    system.services."voice-${meta.id}" = {
+      imports = [top.inputs.idr.modules.service.sip];
+      idr.mesh.id = meta.voiceId;
       idr.sip.transport = "tcp";
       idr.sip.mediaPorts = {from = 10000; to = 20000;};
 
       idr.sip.gateways.main = {
-        id = "bbbbbbbbbbbb"; # Mesh ID of the gateway service.
+        id = top.self.idr.meta.roles.gateway.gatewayId;
         psk = {sopsFile = ./gateway-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         trunks.provider = {
           host = "sip.provider.example";
@@ -53,27 +63,38 @@ For each application the gateway serves, import that application’s
 this gateway as `main`, so the gateway imports `voice`’s `idr.sip.gateways.main.module`.
 
 ```nix
-# nix/machine/gateway-1/configuration.nix
-top: {...}: {
-  # ...
-  config = {
-    # ...
-    system.services.gateway = {
+# nix/role/gateway/nixos-module.nix
+top: {config, lib, ...}: let
+  meta = top.self.idr.meta.roles.gateway;
+  cfg = config.idr.roles.${meta.name};
+in {
+  # ... generated role declarations
+
+  config = lib.mkIf cfg.enable {
+    system.services."gateway-${meta.id}" = {
       imports = [
-        top.self.nixosConfigurations.voice-1.config.system.services.voice.idr.sip.gateways.main.module
+        top.self.nixosConfigurations.voice-1.config.system.services."voice-${top.self.idr.meta.roles.voice.id}".idr.sip.gateways.main.module
       ];
-      idr.mesh.id = "bbbbbbbbbbbb";
-      idr.dataDirs.default.path = "/persist/sip-gateway";
+      idr.mesh.id = meta.gatewayId;
+      idr.dataDirs.default.path = "/persist/sip-gateway-${meta.id}";
     };
   };
 }
+```
+
+```nix
+# nix/machine/voice-1/configuration.nix
+idr.roles.${top.self.idr.meta.roles.voice.name}.enable = true;
+
+# nix/machine/gateway-1/configuration.nix
+idr.roles.${top.self.idr.meta.roles.gateway.name}.enable = true;
 ```
 
 With `idr.dataDirs.default.path` on persistent storage, the gateway can
 reuse unexpired phone registrations after an orderly reboot. Phones using
 TCP, TLS or WebSocket still need to reconnect. Set the path before the
 gateway first starts: one that already runs uses it only after
-`systemctl restart gateway`, and starts there without registrations.
+`systemctl restart gateway-<role-id>`, and starts there without registrations.
 
 For outbound calls, `voice` uses the provider’s usual SIP URI,
 `sip:<number>@sip.provider.example`. Inside `voice`, the service mesh
@@ -222,27 +243,18 @@ for this group. Once a phone registers, the application can call it at
 Alice’s phone at either `sip:alice@sip.example.com` or `sip:1001@sip.example.com`.
 
 ```nix
-# nix/machine/voice-1/configuration.nix
-top: {...}: {
+# nix/role/voice/nixos-module.nix, in the voice service
+idr.sip.gateways.main = {
   # ...
-  config = {
-    # ...
-    system.services.voice = {
-      # ...
-      idr.sip.gateways.main = {
-        # ...
-        clients.office = {
-          domain = "sip.example.com";
-          sources = ["198.51.100.0/24"];
-          authentication.users.alice = {
-            password = {sopsFile = ./phones.enc.json; key = "alice";};
-            numbers = ["1001"];
-          };
-        };
-      };
+  clients.office = {
+    domain = "sip.example.com";
+    sources = ["198.51.100.0/24"];
+    authentication.users.alice = {
+      password = {sopsFile = ./phones.enc.json; key = "alice";};
+      numbers = ["1001"];
     };
   };
-}
+};
 ```
 
 ### The gateway
@@ -291,7 +303,8 @@ the gateway publishes its UDP media ports to all networks. If you know all
 the media networks, list them on the gateway.
 
 ```nix
-system.services.gateway.idr.network.links.physical.publish.sip-media.sources = [
+# nix/role/gateway/nixos-module.nix, in the gateway service
+idr.network.links.physical.publish.sip-media.sources = [
   "192.0.2.0/24"
   "198.51.100.0/24"
 ];
@@ -324,21 +337,12 @@ timeouts above, in seconds: `timeout` for calls without media and
 call handover depends on, such as interfaces, ports and listeners.
 
 ```nix
-# nix/machine/gateway-1/configuration.nix
-top: {...}: {
-  # ...
-  config = {
-    # ...
-    system.services.gateway = {
-      # ...
-      idr.sip.gateway.dialogTimeout = 86400;
-      idr.sip.gateway.rtpengine.settings.rtpengine = {
-        timeout = 120;
-        silent-timeout = 7200;
-      };
-    };
-  };
-}
+# nix/role/gateway/nixos-module.nix, in the gateway service
+idr.sip.gateway.dialogTimeout = 86400;
+idr.sip.gateway.rtpengine.settings.rtpengine = {
+  timeout = 120;
+  silent-timeout = 7200;
+};
 ```
 
 ### TLS profiles
@@ -349,58 +353,40 @@ Kamailio's
 [TLS parameters](https://www.kamailio.org/docs/modules/6.1.x/modules/tls.html).
 Its files, `certificate`, `private_key`, `ca_list` and `crl`, are
 [secrets](../secrets/README.md#secrets-in-module-options); public ones can
-come from the repository. In the example below, declare `tls-sip` in the
-gateway role with [`generate.acme`](../idr/certs/README.md) for
+come from the repository. In the example below, declare `tls-sip-<role-id>`
+in the gateway role with [`generate.acme`](../idr/certs/README.md) for
 `trunks.example.com`. The carrier supplies the client credential and its
 trusted root. For a private carrier using your own CA, use the
 [client chain, private key and trust bundle](../idr/certs/README.md#certificate-authorities)
 as `certificate`, `private_key` and `ca_list`.
 
 ```nix
-# nix/machine/voice-1/configuration.nix
-top: {...}: {
+# nix/role/voice/nixos-module.nix, in the voice service
+idr.sip.gateways.main = {
   # ...
-  config = {
-    # ...
-    system.services.voice = {
-      # ...
-      idr.sip.gateways.main = {
-        # ...
-        trunks.carrier = {
-          host = "sip.carrier.example";
-          transport = "tls";
-          tlsProfile = "carrier";
-        };
-      };
-    };
+  trunks.carrier = {
+    host = "sip.carrier.example";
+    transport = "tls";
+    tlsProfile = "carrier";
   };
-}
+};
 ```
 
 ```nix
-# nix/machine/gateway-1/configuration.nix
-top: {...}: {
-  # ...
-  config = {
-    # ...
-    system.services.gateway = {
-      # ...
-      idr.sip.gateway.tls = {
-        certificates = [top.config.idr.secrets.tls-sip.certificate];
-        clientProfiles.carrier = {
-          certificate.path = ./carrier-client.pem;
-          private_key = {sopsFile = ./carrier.enc.json; key = "client_key";};
-          ca_list.path = ./carrier-root.pem;
-        };
-        serverProfiles."trunks.example.com" = {
-          verify_certificate = true;
-          require_certificate = true;
-          ca_list.path = ./carrier-root.pem;
-        };
-      };
-    };
+# nix/role/gateway/nixos-module.nix, in the gateway service
+idr.sip.gateway.tls = {
+  certificates = [top.config.idr.secrets."tls-sip-${meta.id}".certificate];
+  clientProfiles.carrier = {
+    certificate.path = ./carrier-client.pem;
+    private_key = {sopsFile = ./carrier.enc.json; key = "client_key";};
+    ca_list.path = ./carrier-root.pem;
   };
-}
+  serverProfiles."trunks.example.com" = {
+    verify_certificate = true;
+    require_certificate = true;
+    ca_list.path = ./carrier-root.pem;
+  };
+};
 ```
 
 The gateway verifies the provider's certificate for the trunk's `host` using
@@ -420,22 +406,28 @@ private SIP service, `sip`.
 [Configure the IPsec gateway](../ipsec/README.md#configure-the-ipsec-gateway)
 
 ```nix
-idr.ipsec.attachments."222222222222" = {
+# nix/role/sip/flake-module.nix
+idr.meta.roles.sip.privateSipId = "222222222222";
+
+# In the IPsec gateway's service
+idr.ipsec.attachments.${top.self.idr.meta.roles.sip.privateSipId} = {
   addresses = ["100.64.10.1"];
   inherit (sip.idr.sip.gateway.ipsecRules) inbound outbound outboundLocal;
 };
 ```
 
-In the voice application, declare `idr.sip.gateways.customer` with that mesh ID.
-Set the trunk's `host` to the carrier's private IP or a name the gateway can
-resolve. Set its `domain` and permitted `sources` as for a public trunk.
+In the voice application, declare `idr.sip.gateways.customer` with the
+private gateway's mesh ID. Set the trunk's `host` to the carrier's private IP
+or a name the gateway can resolve. Set its `domain` and permitted `sources`
+as for a public trunk.
 On the SIP gateway, import the IPsec attachment alongside the application's
 module. Here `ipsec` and `voice` are the IPsec gateway and application services.
 
 ```nix
-system.services.private-sip = {config, ...}: {
+# In the sip role
+system.services."private-sip-${meta.id}" = {config, ...}: {
   imports = [
-    ipsec.idr.ipsec.attachments."222222222222".module
+    ipsec.idr.ipsec.attachments.${meta.privateSipId}.module
     voice.idr.sip.gateways.customer.module
   ];
   idr.sip.gateway.privateAddresses = config.idr.ipsecAttachment.addresses;
@@ -468,41 +460,32 @@ S3 bucket with an access key, and audio recordings to the same bucket with
 the machine's AWS role. SIP packet captures stay on `gateway-1`.
 
 ```nix
-# nix/machine/gateway-1/configuration.nix
-top: {...}: {
-  # ...
-  config = {
-    # ...
-    system.services.gateway = {
-      # ...
-      idr.sip.gateway = {
-        cdrs = {
-          enable = true;
-          s3 = {
-            endpoint = "https://s3.eu-central-1.amazonaws.com";
-            region = "eu-central-1";
-            bucket = "voice-records";
-            prefix = "cdrs/";
-            accessKeyId = "AKIAIOSFODNN7EXAMPLE";
-            secretAccessKey = {sopsFile = ./s3.enc.json; key = "secret";};
-          };
-        };
-        captures.enable = true;
-        recordings.upload = {
-          remote = {
-            type = "s3";
-            provider = "AWS";
-            region = "eu-central-1";
-            env_auth = true;
-            # The bucket exists; the role need not create buckets.
-            no_check_bucket = true;
-          };
-          path = "voice-records/recordings";
-        };
-      };
+# nix/role/gateway/nixos-module.nix, in the gateway service
+idr.sip.gateway = {
+  cdrs = {
+    enable = true;
+    s3 = {
+      endpoint = "https://s3.eu-central-1.amazonaws.com";
+      region = "eu-central-1";
+      bucket = "voice-records";
+      prefix = "cdrs/";
+      accessKeyId = "AKIAIOSFODNN7EXAMPLE";
+      secretAccessKey = {sopsFile = ./s3.enc.json; key = "secret";};
     };
   };
-}
+  captures.enable = true;
+  recordings.upload = {
+    remote = {
+      type = "s3";
+      provider = "AWS";
+      region = "eu-central-1";
+      env_auth = true;
+      # The bucket exists; the role need not create buckets.
+      no_check_bucket = true;
+    };
+    path = "voice-records/recordings";
+  };
+};
 ```
 
 | Option | Purpose |
@@ -513,7 +496,7 @@ top: {...}: {
 | `recordings.fileName` | Path template for audio recordings, relative to `recordings/ready/` and without the file extension. Defaults to `%Y-%m-%d/%H%M%S-%{party}-%c-%t`. |
 | `recordings.format` | Audio file format. Defaults to `"wav"`. Set to `"mp3"` for MP3 recordings. |
 | `cdrs.upload`, `captures.upload`, `recordings.upload` | Upload completed files of this kind through an [rclone remote](https://rclone.org/docs/): `remote` takes the backend's `type` and its options, where an option that is a secret, such as `secret_access_key`, takes a [secret](../secrets/README.md#secrets-in-module-options); `path` is the destination in the remote, such as a bucket. |
-| `cdrs.s3`, `captures.s3`, `recordings.s3` | The short form for S3: upload completed files of this kind to an existing S3 bucket. Set `endpoint`, `bucket`, `accessKeyId` (a string), and `secretAccessKey` (a [secret reference or source](../secrets/README.md#secrets-in-module-options)). `region` defaults to `"us-east-1"` and `prefix` to `""`. The example above stores CDR files under `cdrs/gateway-1/gateway/` in the `voice-records` bucket. |
+| `cdrs.s3`, `captures.s3`, `recordings.s3` | The short form for S3: upload completed files of this kind to an existing S3 bucket. Set `endpoint`, `bucket`, `accessKeyId` (a string), and `secretAccessKey` (a [secret reference or source](../secrets/README.md#secrets-in-module-options)). `region` defaults to `"us-east-1"` and `prefix` to `""`. The example above stores CDR files under `cdrs/gateway-1/gateway-<role-id>/` in the `voice-records` bucket. |
 
 Each configured uploader runs as a separate user on the host’s network.
 It receives only the directory and credentials for its kind of record.
@@ -571,9 +554,9 @@ the file's format, 1 now.
 
 The gateway writes its Prometheus metrics to `/run/idr-sip-<unit>/metrics.prom`.
 On a machine with a [telemetry collector](../telemetry/README.md), these are
-metrics of the service’s source. For `system.services.gateway` on `gateway-1`,
-each series has the labels `gateway="gateway"`, `source="gateway"` and
-`machine="gateway-1"`.
+metrics of the service’s source. For the `gateway` service on `gateway-1`,
+each series has the labels `gateway="gateway-<role-id>"`,
+`source="gateway-<role-id>"` and `machine="gateway-1"`.
 
 The `idr-sip` alert group includes two alerts for records. When
 `IdrSipRecordsWaiting` fires, the `kind` label identifies the CDRs, captures
@@ -626,7 +609,10 @@ add the recovery configuration to the private gateway. Generate one shared
 key for both candidates and a separate WireGuard PSK for the store.
 
 ```nix
-# In system.services.private-sip on both candidates
+# nix/role/sip-calls/flake-module.nix
+idr.meta.roles.sip-calls.sipCallsId = "c01157a7e001";
+
+# In the private-sip service on both candidates
 idr.sip.gateway.recovery = {
   key = {
     sopsFile = ./sip-recovery.enc.json;
@@ -635,7 +621,7 @@ idr.sip.gateway.recovery = {
     rotate = null;
   };
   store = {
-    id = "c01157a7e001";
+    id = top.self.idr.meta.roles.sip-calls.sipCallsId;
     psk = {sopsFile = ./store-peer.enc.json; key = "psk"; generate.wireguard.psk = true;};
   };
 };
@@ -651,12 +637,12 @@ keep the store on persistent storage so a reboot preserves the dialogs and
 media sessions the standby needs to take over calls.
 
 ```nix
-# On the call-store machine
-system.services.sip-calls = {
+# In the sip-calls role
+system.services."sip-calls-${meta.id}" = {
   imports = [
-    top.self.nixosConfigurations.gateway-1.config.system.services.private-sip.idr.sip.gateway.recovery.store.module
+    top.self.nixosConfigurations.gateway-1.config.system.services."private-sip-${top.self.idr.meta.roles.sip.id}".idr.sip.gateway.recovery.store.module
   ];
-  idr.dataDirs.default.path = "/persist/sip-calls";
+  idr.dataDirs.default.path = "/persist/sip-calls-${meta.id}";
 };
 ```
 

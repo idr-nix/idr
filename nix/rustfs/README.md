@@ -2,8 +2,8 @@
 
 Run [RustFS](https://docs.rustfs.com/), an S3-compatible object store, as a
 [single member](#a-single-member) or a cluster that grows by pools.
-Applications on the [mesh](../mesh/README.md) reach the S3 API at
-`<id>.mesh`, each with access keys of its own. The module declares
+Applications on the [mesh](../mesh/README.md) reach the S3 API at the
+cluster's `<id>.mesh`, each with access keys of its own. The module declares
 buckets, policies and users from the configuration, and passes every other
 setting to RustFS as the environment variable that RustFS reads.
 
@@ -12,29 +12,37 @@ setting to RustFS as the environment variable that RustFS reads.
 Define the cluster in a role of its own. Every machine that enables the role
 runs one member, and each further member needs no setting of its own: create
 the machines from one configuration, each with its own empty disk and its
-own machine ID.
+own machine ID. The roles declare their services' mesh IDs in their
+[metadata](../../docs/mk-role.md#role-metadata).
+
+```nix
+# nix/role/storage/flake-module.nix
+idr.meta.roles.storage.storageId = "aaaaaaaaaaaa";
+
+# nix/role/shop/flake-module.nix
+idr.meta.roles.shop.shopId = "bbbbbbbbbbbb";
+```
 
 ```nix
 # nix/role/storage/nixos-module.nix
 top: {config, lib, pkgs, ...}: let
-  inherit (lib.importJSON ./meta.json) id;
-  roleName = "storage-${id}";
-  cfg = config.idr.roles.${roleName};
-  shopId = top.self.nixosConfigurations.shop-1.config.system.services.shop.idr.mesh.id;
+  meta = top.self.idr.meta.roles.storage;
+  cfg = config.idr.roles.${meta.name};
+  shop = top.self.idr.meta.roles.shop;
   secret = key: {sopsFile = ./storage.enc.json; inherit key; generate.random = {}; rotate = null;};
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the object storage";
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the object storage";
 
   config = lib.mkIf cfg.enable {
-    disko.devices.zpool.p1.datasets.storage.type = "zfs_fs";
+    disko.devices.zpool.p1.datasets."storage-${meta.id}".type = "zfs_fs";
     environment.systemPackages = [top.inputs.idr.packages.${pkgs.stdenv.hostPlatform.system}.idr-rustfs-cli];
 
-    system.services.storage = {
+    system.services."storage-${meta.id}" = {
       imports = [top.inputs.idr.modules.service.rustfs];
-      idr.mesh.id = id;
-      idr.mesh.peers.${id}.psk = {sopsFile = ./storage.enc.json; key = "members-psk"; generate.wireguard.psk = true;};
-      idr.dataDirs.default = {path = "/p1/storage"; requiredMount = true;};
+      idr.mesh.id = meta.storageId;
+      idr.mesh.peers.${meta.storageId}.psk = {sopsFile = ./storage.enc.json; key = "members-psk"; generate.wireguard.psk = true;};
+      idr.dataDirs.default = {path = "/p1/storage-${meta.id}"; requiredMount = true;};
       idr.rustfs = {
         accessKey = "admin";
         secretKey = secret "root-secret-key";
@@ -44,7 +52,7 @@ in {
         };
         buckets.reports.versioning = true;
         clients.shop = {
-          meshId = shopId;
+          meshId = shop.shopId;
           psk = {sopsFile = ./shop.enc.json; key = "psk"; generate.wireguard.psk = true;};
           keys.shop-a = {sopsFile = ./shop.enc.json; key = "secret-key"; generate.random = {};};
           rotation = {
@@ -68,7 +76,7 @@ in {
 
 ```nix
 # nix/machine/storage-1/configuration.nix, and so in every further machine
-idr.roles."storage-<id>".enable = true;
+idr.roles.${top.self.idr.meta.roles.storage.name}.enable = true;
 ```
 
 The mesh rotates its [generated PSKs](../secrets/README.md#generate-a-sops-value).
@@ -90,11 +98,11 @@ Choose `cluster.members`, `drives` and `port` before the first start: the
 cluster keeps them for good.
 
 Each member keeps its mesh name beside its data, here in
-`/p1/storage/instance-name.json`, and the mesh keeps every member's place in
-the [shared value](../mesh/README.md#shared-values) `rustfs-pools`. Move
-that file with the data when you move a member to another machine. With
-`drives = 2;` or more, a member has several drives: map `default`, `drive2`
-and so on in
+`/p1/storage-<role-id>/instance-name.json`, and the mesh keeps every
+member's place in the [shared value](../mesh/README.md#shared-values)
+`rustfs-pools`. Move that file with the data when you move a member to
+another machine. With `drives = 2;` or more, a member has several drives:
+map `default`, `drive2` and so on in
 [`idr.dataDirs`](../systemd/README.md#data-directories-of-modular-services),
 each to a disk of its own. Outside ZFS, a drive's disk does not hold the
 root filesystem too: RustFS does not fill such a drive again once it was
@@ -108,12 +116,13 @@ running members take it up without a restart. Until then they wait, and the
 cluster serves as before. New objects then go to both pools, and existing
 objects stay where they are. With `cluster.rebalance = true;`, RustFS also
 spreads the existing objects to each pool that joins from then on; for one
-that joined before, run `idr-rustfs-cli storage rc admin rebalance start
-rustfs`. A pool stays for good: its members keep their places, so do not
-decommission one with RustFS's own commands.
+that joined before, run
+`idr-rustfs-cli storage-<role-id> rc admin rebalance start rustfs`. A pool
+stays for good: its members keep their places, so do not decommission one
+with RustFS's own commands.
 
 ```console
-# idr-rustfs-cli storage pools
+# idr-rustfs-cli storage-<role-id> pools
 pool 1, active
   p1n1  i-6e0c5b9e-0c1f-4b7b-9a3e-3d2a51c0e7aa  this machine
   p1n2  i-1d0e7c44-7a3b-4f6e-b2a9-5e8c6f0a9b13  absent
@@ -141,20 +150,19 @@ client, from any machine that runs the cluster:
 ```nix
 # nix/role/shop/nixos-module.nix
 top: {config, lib, pkgs, ...}: let
-  inherit (lib.importJSON ./meta.json) id;
-  roleName = "shop-${id}";
-  cfg = config.idr.roles.${roleName};
-  storage = top.self.nixosConfigurations.storage-1.config.system.services.storage;
+  meta = top.self.idr.meta.roles.shop;
+  cfg = config.idr.roles.${meta.name};
+  storage = top.self.nixosConfigurations.storage-1.config.system.services."storage-${top.self.idr.meta.roles.storage.id}";
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the shop";
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the shop";
 
   config = lib.mkIf cfg.enable {
-    system.services.shop = {config, ...}: let
+    system.services."shop-${meta.id}" = {config, ...}: let
       s3 = config.idr.rustfs-client.shop;
     in {
       imports = [storage.idr.rustfs.clients.shop.module];
-      idr.mesh.id = id;
+      idr.mesh.id = meta.shopId;
       process.argv = [(lib.getExe pkgs.shop)];
       systemd.service = {
         environment = s3.environment;
@@ -205,16 +213,16 @@ The service reloads with a single file containing both keys.
 For manual rotation, omit `rotation` and pin generated keys with `rotate = null`.
 Add the new key to `keys`, keep the old one as
 `activeKey`, and deploy the cluster. Once
-`idr-rustfs-cli storage rc admin user info rustfs <new key>` shows the key,
-name it in `activeKey` and deploy the cluster and the application, in any
-order. Then remove the old key. RustFS refuses a key that an application
-used before the members had it for up to a minute more, which is why the
-key comes first.
+`idr-rustfs-cli storage-<role-id> rc admin user info rustfs <new key>` shows
+the key, name it in `activeKey` and deploy the cluster and the application,
+in any order. Then remove the old key. RustFS refuses a key that an
+application used before the members had it for up to a minute more, which is
+why the key comes first.
 
 ### Buckets, policies and users
 
 ```nix
-# nix/role/storage/nixos-module.nix, in system.services.storage
+# nix/role/storage/nixos-module.nix, in the storage service
 idr.rustfs = {
   buckets.archive = {
     objectLock = true;
@@ -265,7 +273,7 @@ becomes its content, or its path under a name of a file: one that ends in
 `_FILE` or `_JWT_PATH`, or that is of a client's key or of a certificate.
 
 ```nix
-# nix/role/storage/nixos-module.nix, in system.services.storage
+# nix/role/storage/nixos-module.nix, in the storage service
 idr.rustfs.settings = {
   RUSTFS_REGION = "eu-central-1";
   RUSTFS_STORAGE_CLASS_STANDARD = "EC:2";
@@ -291,12 +299,11 @@ Name the [ingress gateways](../envoy/README.md#gateways) that lead to the
 cluster from outside, with the domains of the S3 API and of the web console:
 
 ```nix
-# nix/role/storage/nixos-module.nix, in system.services.storage
-# ingressId = top.self.nixosConfigurations.ingress-1.config.system.services.ingress.idr.mesh.id;
+# nix/role/storage/nixos-module.nix, in the storage service
 idr.envoy.gateways.public = {
-  id = ingressId;
+  id = top.self.idr.meta.roles.ingress.ingressId;
   psk = {sopsFile = ./ingress-psk.enc.json; key = "psk";};
-  ingress.certificates = [top.config.idr.secrets."tls-${id}".certificate];
+  ingress.certificates = [top.config.idr.secrets."tls-${meta.id}".certificate];
 };
 idr.rustfs = {
   console.enable = true;
@@ -320,8 +327,8 @@ root user on a machine that runs a member. The alias `rustfs` is that
 member:
 
 ```console
-# idr-rustfs-cli storage rc admin info cluster rustfs
-# idr-rustfs-cli storage rc bucket list rustfs
+# idr-rustfs-cli storage-<role-id> rc admin info cluster rustfs
+# idr-rustfs-cli storage-<role-id> rc bucket list rustfs
 ```
 
 | Change | Effect |
@@ -344,17 +351,18 @@ machines' `activationTimeout`. A new RustFS version rolls through the
 members like any restart.
 
 When a member is gone for good with its disk, run
-`idr-rustfs-cli storage pools` on another registered member. Wait until
-the place shows as `absent` and retire it there. The next new machine with
-the role takes it, and RustFS fills its drives again.
+`idr-rustfs-cli storage-<role-id> pools` on another registered member. Wait
+until the place shows as `absent` and retire it there. The next new machine
+with the role takes it, and RustFS fills its drives again.
 
 ```console
-# idr-rustfs-cli storage retire p1n3
+# idr-rustfs-cli storage-<role-id> retire p1n3
 ```
 
-Until `idr-rustfs-cli storage rc admin info disk rustfs --healing` lists no
-drive, the objects of the new member are not all there yet: retire no other
-place of the pool meanwhile, and deploy no change that restarts the members.
+Until `idr-rustfs-cli storage-<role-id> rc admin info disk rustfs --healing`
+lists no drive, the objects of the new member are not all there yet: retire
+no other place of the pool meanwhile, and deploy no change that restarts the
+members.
 
 A member whose machine is only down keeps its place. To retire a member
 on a running machine, disable or remove the workload there first. Stopping
@@ -366,7 +374,7 @@ again by itself.
 
 The members accept one `cluster.rpcSecret` at a time, so changing it
 interrupts the cluster: stop the service on every member with
-`systemctl stop <service>`, then deploy all of them at the same time.
+`systemctl stop storage-<role-id>`, then deploy all of them at the same time.
 
 ### Monitoring
 
@@ -393,33 +401,40 @@ private namespace. Omit `idr.mesh.id` on the service and both `meshId`
 and `psk` on each client.
 
 ```nix
-# In the storage role
-top: {config, ...}: let
+# nix/role/storage/nixos-module.nix, in place of the cluster above
+top: {config, lib, ...}: let
+  meta = top.self.idr.meta.roles.storage;
+  cfg = config.idr.roles.${meta.name};
   secret = key: {sopsFile = ./storage.enc.json; inherit key;};
 in {
-  idr.network.namespaces.storage = {};
-  system.services.storage = {
-    imports = [top.inputs.idr.modules.service.rustfs];
-    idr.network.join = "storage";
-    idr.dataDirs.default.path = "/persist/storage";
-    idr.rustfs = {
-      accessKey = "admin";
-      secretKey = secret "root-secret-key";
-      buckets.reports = {};
-      clients.shop = {
-        keys.shop-2026 = secret "shop-secret-key";
-        policies = ["readonly"];
+  # ... generated role declarations
+
+  config = lib.mkIf cfg.enable {
+    idr.network.namespaces."storage-${meta.id}" = {};
+    system.services."storage-${meta.id}" = {
+      imports = [top.inputs.idr.modules.service.rustfs];
+      idr.network.join = "storage-${meta.id}";
+      idr.dataDirs.default.path = "/persist/storage-${meta.id}";
+      idr.rustfs = {
+        accessKey = "admin";
+        secretKey = secret "root-secret-key";
+        buckets.reports = {};
+        clients.shop = {
+          keys.shop-2026 = secret "shop-secret-key";
+          policies = ["readonly"];
+        };
       };
     };
-  };
-  system.services.shop = {
-    imports = [config.system.services.storage.idr.rustfs.clients.shop.module];
-    idr.network.join = "storage";
-    # Application process and credentials as above.
+    system.services."shop-${meta.id}" = {
+      imports = [config.system.services."storage-${meta.id}".idr.rustfs.clients.shop.module];
+      idr.network.join = "storage-${meta.id}";
+      # Application process and credentials as above.
+    };
   };
 }
 ```
 
 The client gets `http://localhost:9000`. Keep
-`/persist/storage/rustfs-applied.json` with the data. RustFS's controller
-uses this record to remove users and policies that leave the configuration.
+`/persist/storage-<role-id>/rustfs-applied.json` with the data. RustFS's
+controller uses this record to remove users and policies that leave the
+configuration.

@@ -18,33 +18,40 @@ The host etcd cluster handles mesh discovery separately.
 The `shop-db` role runs the database and the `shop` role runs the
 application that uses it. Enable `shop-db` on one machine for a single
 instance or on three for a highly available cluster. Set the initial etcd
-member count accordingly before the first deployment.
+member count accordingly before the first deployment. The roles declare their
+services' mesh IDs in their [metadata](../../docs/mk-role.md#role-metadata).
+
+```nix
+# nix/role/shop-db/flake-module.nix
+idr.meta.roles.shop-db.shopStoreId = "aaaaaaaaaaaa";
+idr.meta.roles.shop-db.shopDbId = "cccccccccccc";
+
+# nix/role/shop/flake-module.nix
+idr.meta.roles.shop.shopId = "bbbbbbbbbbbb";
+```
 
 ```nix
 # nix/role/shop-db/nixos-module.nix
 top: {config, lib, pkgs, ...}: let
-  inherit (lib.importJSON ./meta.json) id;
-  roleName = "shop-db-${id}";
-  cfg = config.idr.roles.${roleName};
-  shopId = "bbbbbbbbbbbb"; # The shop role's mesh ID.
-  storeId = "aaaaaaaaaaaa";
+  meta = top.self.idr.meta.roles.shop-db;
+  cfg = config.idr.roles.${meta.name};
   storeKey = {sopsFile = ./store-client.enc.json; key = "psk"; generate.wireguard.psk = true;};
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the shop database";
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the shop database";
 
   config = lib.mkIf cfg.enable {
-    disko.devices.zpool.p1.datasets.shop-db.type = "zfs_fs";
+    disko.devices.zpool.p1.datasets."shop-db-${meta.id}".type = "zfs_fs";
     environment.systemPackages = [top.inputs.idr.packages.${pkgs.stdenv.hostPlatform.system}.idr-postgresql];
 
-    disko.devices.zpool.p1.datasets.shop-store.type = "zfs_fs";
-    system.services.shop-store = {
+    disko.devices.zpool.p1.datasets."shop-store-${meta.id}".type = "zfs_fs";
+    system.services."shop-store-${meta.id}" = {
       imports = [top.inputs.idr.modules.service.etcd];
-      idr.dataDirs.default = {path = "/p1/shop-store"; requiredMount = true;};
+      idr.dataDirs.default = {path = "/p1/shop-store-${meta.id}"; requiredMount = true;};
       idr.mesh = {
-        id = storeId;
-        peers.${storeId}.psk = {sopsFile = ./store-members.enc.json; key = "psk"; generate.wireguard.psk = true;};
-        peers.${id} = {
+        id = meta.shopStoreId;
+        peers.${meta.shopStoreId}.psk = {sopsFile = ./store-members.enc.json; key = "psk"; generate.wireguard.psk = true;};
+        peers.${meta.shopDbId} = {
           psk = storeKey;
           inbound.client = {proto = "tcp"; port = 2379;};
         };
@@ -56,22 +63,22 @@ in {
       };
     };
 
-    system.services.shop-db = {
+    system.services."shop-db-${meta.id}" = {
       imports = [top.inputs.idr.modules.service.postgresql];
-      idr.mesh.id = id;
-      idr.mesh.peers.${storeId}.psk = storeKey;
+      idr.mesh.id = meta.shopDbId;
+      idr.mesh.peers.${meta.shopStoreId}.psk = storeKey;
       # Replication and Patroni's API between database members.
-      idr.mesh.peers.${id}.psk = {sopsFile = ./members.enc.json; key = "psk"; generate.wireguard.psk = true;};
+      idr.mesh.peers.${meta.shopDbId}.psk = {sopsFile = ./members.enc.json; key = "psk"; generate.wireguard.psk = true;};
       idr.dataDirs.default = {
-        path = "/p1/shop-db";
+        path = "/p1/shop-db-${meta.id}";
         requiredMount = true;
       };
       idr.postgresql = {
         package = pkgs.postgresql_18;
-        etcd.meshId = storeId;
+        etcd.meshId = meta.shopStoreId;
         exporter = {enable = true; port = 9187;};
         clients.shop = {
-          meshId = shopId;
+          meshId = top.self.idr.meta.roles.shop.shopId;
           psk = {sopsFile = ./shop.enc.json; key = "psk"; generate.wireguard.psk = true;};
         };
       };
@@ -82,7 +89,7 @@ in {
 
 ```nix
 # nix/machine/db-1/configuration.nix
-idr.roles."shop-db-<id>".enable = true;
+idr.roles.${top.self.idr.meta.roles.shop-db.name}.enable = true;
 ```
 
 The example bootstraps three etcd instances. For a single machine set
@@ -119,10 +126,10 @@ The first member to start creates the cluster. The others copy it. Each
 new VM can use the same configuration with its own empty dataset. Patroni
 uses the [mesh instance name](../mesh/README.md#named-instances) unless
 you set `idr.postgresql.patroni.settings.name` explicitly.
-Keep `/p1/shop-db/instance-name.json` with `/p1/shop-db/data/pgdata` across
-reboots, on a dataset as here or under `/persist` (see
-[persistent data](../preset/README.md#persistent-data)): the default machine
-deletes everything else at boot.
+Keep `/p1/shop-db-<role-id>/instance-name.json` with
+`/p1/shop-db-<role-id>/data/pgdata` across reboots, on a dataset as here or
+under `/persist` (see [persistent data](../preset/README.md#persistent-data)):
+the default machine deletes everything else at boot.
 
 In the application's role, import the module that the database offers for
 it. Take it from any machine that enables the database role:
@@ -130,20 +137,19 @@ it. Take it from any machine that enables the database role:
 ```nix
 # nix/role/shop/nixos-module.nix
 top: {config, lib, pkgs, ...}: let
-  inherit (lib.importJSON ./meta.json) id;
-  roleName = "shop-${id}";
-  cfg = config.idr.roles.${roleName};
-  shopDb = top.self.nixosConfigurations.db-1.config.system.services.shop-db;
+  meta = top.self.idr.meta.roles.shop;
+  cfg = config.idr.roles.${meta.name};
+  shopDb = top.self.nixosConfigurations.db-1.config.system.services."shop-db-${top.self.idr.meta.roles.shop-db.id}";
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the shop";
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the shop";
 
   config = lib.mkIf cfg.enable {
-    system.services.shop = {config, ...}: {
+    system.services."shop-${meta.id}" = {config, ...}: {
       imports = [
         shopDb.idr.postgresql.clients.shop.module
       ];
-      idr.mesh.id = id;
+      idr.mesh.id = meta.shopId;
       idr.postgresql-client.shop.replicas = {
         enable = true;
         port = 5433;
@@ -218,7 +224,8 @@ restarts at once and the application has to reconnect, while a new PgBouncer
 version restarts the application too.
 
 To run the application in another project, take the database's project as an
-input and list the application's machines in the PSK's `recipientMachines`.
+input, declare the application's mesh ID in the database role's metadata and
+list the application's machines in the PSK's `recipientMachines`.
 
 ### High availability
 
@@ -226,7 +233,7 @@ Enable the role on more machines:
 
 ```nix
 # nix/machine/db-2/configuration.nix, and likewise db-3
-idr.roles."shop-db-<id>".enable = true;
+idr.roles.${top.self.idr.meta.roles.shop-db.name}.enable = true;
 ```
 
 Patroni elects one primary; the others replicate it. By default one replica
@@ -235,10 +242,10 @@ acknowledged commit, and without a replica the primary writes alone. In
 failsafe mode the primary also keeps writing while etcd is unreachable, as
 long as it reaches every member.
 
-`<id>.mesh` resolves to the members that are ready: the primary, and replicas
-within 16 MB of it. A client's Envoy asks each of them, through Patroni's
-API, whether it is the primary, and moves the client's new connections
-within seconds of a failover; those to the former primary end.
+The database's `<id>.mesh` resolves to the members that are ready: the
+primary, and replicas within 16 MB of it. A client's Envoy asks each of them,
+through Patroni's API, whether it is the primary, and moves the client's new
+connections within seconds of a failover; those to the former primary end.
 
 A deployment restarts the members one at a time, each once the others are
 ready. A stopping primary hands over to the synchronous replica.
@@ -249,16 +256,17 @@ for etcd or another member.
 of a healthy cluster wait for the restarted member to become ready.
 
 To replace one of the three machines, enable the role on the new one and
-wait until `idr-postgresql shop-db patronictl list` shows it streaming.
-Roles that take the cluster's modules from the old machine, as from
-`db-1` above, must take them from another one before you disable it.
+wait until `idr-postgresql shop-db-<role-id> patronictl list` shows it
+streaming. Roles that take the cluster's modules from the old machine, as
+from `db-1` above, must take them from another one before you disable it.
 
 The role also runs a [mesh etcd member](../etcd/README.md#identical-vms).
 On an authorized client of `shop-store`, set `ETCDCTL_ENDPOINTS` to
-`http://aaaaaaaaaaaa.mesh:2379` in this example. Run `etcdctl member list -w table`
-and match `NAME` to the `state` field of `/p1/shop-store/instance-name.json`
-on the old and new machines. Record the old member's `ID` and wait for the
-new member's `IS LEARNER` to be `false`.
+`http://<id>.mesh:2379` with the store's mesh ID. Run
+`etcdctl member list -w table` and match `NAME` to the `state` field of
+`/p1/shop-store-<role-id>/instance-name.json` on the old and new machines.
+Record the old member's `ID` and wait for the new member's `IS LEARNER` to be
+`false`.
 
 Disable the role on the old machine. Its datasets stay until you destroy
 them. While all three remaining voters are online, retire the stopped
@@ -273,12 +281,12 @@ Use a dedicated persistent directory and connect applications in the same
 namespace to `localhost` with a password:
 
 ```nix
-# In the local role
-idr.network.namespaces.shop = {};
-system.services.shop-db = {
+# In the shop role
+idr.network.namespaces."shop-${meta.id}" = {};
+system.services."shop-db-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.postgresql];
-  idr.network.join = "shop";
-  idr.dataDirs.default.path = "/persist/shop-db";
+  idr.network.join = "shop-${meta.id}";
+  idr.dataDirs.default.path = "/persist/shop-db-${meta.id}";
   idr.postgresql = {
     package = pkgs.postgresql_18;
     roles.shop.password = {sopsFile = ./db.enc.json; key = "shop";};
@@ -293,44 +301,59 @@ system.services.shop-db = {
 
 For no TCP listener set `settings.listen_addresses = ""`. The service's
 own user has local administrative access through its socket, including
-with `idr-postgresql shop-db`. Keep the standalone database in
-`/persist/shop-db/data/standalone`. Move between standalone and clustered
-setups by dump and restore into a fresh directory. For a major upgrade
-stop this one service, run the same `upgrade` command and deploy again.
+with `idr-postgresql shop-db-<role-id>`. Keep the standalone database in
+`/persist/shop-db-<role-id>/data/standalone`. Move between standalone and
+clustered setups by dump and restore into a fresh directory. For a major
+upgrade stop this one service, run the same `upgrade` command and deploy
+again.
 
 ### Roles, databases and settings
 
 ```nix
-# nix/role/shop-db/nixos-module.nix
-config = lib.mkIf cfg.enable {
-  system.services.shop-db.idr.postgresql = {
-    package = pkgs.postgresql_18;
-    extraPlugins = server: [server.pkgs.pgvector];
-    settings = {
-      max_connections = 200;
-      shared_preload_libraries = ["pg_stat_statements"];
-      work_mem = "16MB";
-    };
-    databases.shop = {
-      extensions = ["vector" "pg_stat_statements"];
-      access.reports = "read";
-      sql = ''
-        CREATE SCHEMA IF NOT EXISTS reports AUTHORIZATION reports;
-      '';
-    };
-    clients.reports = {
-      meshId = top.self.nixosConfigurations.reports-1.config.system.services.reports.idr.mesh.id;
-      psk = {sopsFile = ./reports.enc.json; key = "psk"; generate.wireguard.psk = true;};
-      database = "shop";
-    };
-    roles.shop.options."CONNECTION LIMIT" = 50;
+# nix/role/reports/flake-module.nix
+idr.meta.roles.reports.reportsId = "dddddddddddd";
+
+# nix/role/shop-db/nixos-module.nix, in the shop-db service
+idr.postgresql = {
+  package = pkgs.postgresql_18;
+  extraPlugins = server: [server.pkgs.pgvector];
+  settings = {
+    max_connections = 200;
+    shared_preload_libraries = ["pg_stat_statements"];
+    work_mem = "16MB";
   };
+  databases.shop = {
+    extensions = ["vector" "pg_stat_statements"];
+    access.reports = "read";
+    sql = ''
+      CREATE SCHEMA IF NOT EXISTS reports AUTHORIZATION reports;
+    '';
+  };
+  clients.reports = {
+    meshId = top.self.idr.meta.roles.reports.reportsId;
+    psk = {sopsFile = ./reports.enc.json; key = "psk"; generate.wireguard.psk = true;};
+    database = "shop";
+  };
+  roles.shop.options."CONNECTION LIMIT" = 50;
 };
 ```
 
 ```nix
-# nix/machine/db-1/configuration.nix: this member's memory alone
-system.services.shop-db.idr.postgresql.patroni.settings.postgresql.parameters.shared_buffers = "8GB";
+# nix/role/shop-db/nixos-module.nix, in options.idr.roles.${meta.name}: the
+# memory of one member alone
+sharedBuffers = lib.mkOption {
+  type = lib.types.nullOr lib.types.str;
+  default = null;
+  description = "PostgreSQL's shared_buffers on this machine.";
+};
+
+# In the shop-db service
+idr.postgresql.patroni.settings.postgresql.parameters.shared_buffers = lib.mkIf (cfg.sharedBuffers != null) cfg.sharedBuffers;
+```
+
+```nix
+# nix/machine/db-1/configuration.nix
+idr.roles.${top.self.idr.meta.roles.shop-db.name}.sharedBuffers = "8GB";
 ```
 
 The primary applies the roles and databases when it takes over, when a
@@ -360,19 +383,21 @@ Modules can each contribute packages to the same server.
 
 `settings` apply to every member at once, without a restart. A parameter
 that PostgreSQL reads only at start, as `max_connections`, waits: Patroni
-marks the members as pending a restart. Once `idr-postgresql shop-db
-patronictl list` shows the pending restart on each affected member, run
-`idr-postgresql shop-db patronictl restart <id> --pending`, or let the next deployment that
-restarts the members do it. A change through `patronictl edit-config` lasts
-until the primary applies the declaration again. It does so on takeover,
-on a deployment that changes the declaration and on a restart of its
-`shop-db-apply`. Only `pause` stays.
+marks the members as pending a restart. Once
+`idr-postgresql shop-db-<role-id> patronictl list` shows the pending restart
+on each affected member, run
+`idr-postgresql shop-db-<role-id> patronictl restart <id> --pending` with the
+database's mesh ID, or let the next deployment that restarts the members do
+it. A change through `patronictl edit-config` lasts until the primary applies
+the declaration again. It does so on takeover, on a deployment that changes
+the declaration and on a restart of its `shop-db-<role-id>-apply`. Only
+`pause` stays.
 
 A role with a `password` logs in from the cluster's mesh peers, such as a
 client's workload, where a `pg_hba` line lets it authenticate by password:
 
 ```nix
-# nix/role/shop-db/nixos-module.nix, in system.services.shop-db.idr.postgresql
+# nix/role/shop-db/nixos-module.nix, in idr.postgresql of the shop-db service
 roles.analyst.password = {sopsFile = ./analyst.enc.json; key = "password"; generate.password = {}; rotate = null;};
 databases.shop.access.analyst = "read";
 patroni.settings.postgresql.pg_hba = ["host shop analyst all scram-sha-256"];
@@ -387,65 +412,63 @@ members in: `pg_oauth_validator` checks the token's signature, issuer,
 audience and type, and lets its `groups` choose the role.
 
 ```nix
-# nix/role/shop-db/nixos-module.nix
-system.services.shop-db = {config, ...}: {
-  # ... as above
-  idr.postgresql = {
-    oauth.enable = true;
-    settings = {
-      "pg_oauth_validator.audiences" = "postgres";
-      "pg_oauth_validator.role_claim" = "groups";
-    };
-    roles.analysts.options.LOGIN = true;
-    databases.shop.access.analysts = "read";
-    gateways.public.hba = [''shop analysts oauth issuer="https://auth.example.com" scope="openid groups" validator=pg_oauth_validator delegate_ident_mapping=1''];
+# nix/role/shop-db/nixos-module.nix, in the shop-db service
+idr.postgresql = {
+  oauth.enable = true;
+  settings = {
+    "pg_oauth_validator.audiences" = "postgres";
+    "pg_oauth_validator.role_claim" = "groups";
   };
-  idr.envoy.gateways.public = {
-    id = "b2b2b2b2b2b2";
-    psk = {sopsFile = ./ingress-psk.enc.json; key = "psk";};
-    # The role declares db.example.com's certificate in its flake-module.nix.
-    ingress.certificates = [top.config.idr.secrets."db-${(lib.importJSON ./meta.json).id}".certificate];
-  };
-  # The provider's keys, behind the same ingress.
-  idr.mesh.peers.${config.idr.envoy.gateways.public.id}.names = ["auth.example.com"];
+  roles.analysts.options.LOGIN = true;
+  databases.shop.access.analysts = "read";
+  gateways.public.hba = [''shop analysts oauth issuer="https://auth.example.com" scope="openid groups" validator=pg_oauth_validator delegate_ident_mapping=1''];
 };
+idr.envoy.gateways.public = {
+  id = top.self.idr.meta.roles.ingress.ingressId;
+  psk = {sopsFile = ./ingress-psk.enc.json; key = "psk";};
+  # The role declares db.example.com's certificate in its flake-module.nix.
+  ingress.certificates = [top.config.idr.secrets."db-${meta.id}".certificate];
+};
+# The provider's keys, behind the same ingress.
+idr.mesh.peers.${top.self.idr.meta.roles.ingress.ingressId}.names = ["auth.example.com"];
 ```
 
 The ingress publishes port 5432 and has the listener `postgresql`, where the
 database's certificate selects its route:
 
 ```nix
-# nix/role/ingress/nixos-module.nix
-system.services.ingress = {lib, ...}: let
+# nix/role/ingress/nixos-module.nix, in the ingress service
+imports = [top.self.nixosConfigurations.db-1.config.system.services."shop-db-${top.self.idr.meta.roles.shop-db.id}".idr.envoy.gateways.public.module];
+idr.network.links.physical.publish.postgresql = {proto = "tcp"; port = 5432; sources = top.idr-lib.allNetworks;};
+idr.envoy.resources.listeners = let
   typed = type: {"@type" = "type.googleapis.com/envoy.extensions.${type}";};
-in {
-  imports = [top.self.nixosConfigurations.db-1.config.system.services.shop-db.idr.envoy.gateways.public.module];
-  idr.network.links.physical.publish.postgresql = {proto = "tcp"; port = 5432; sources = top.idr-lib.allNetworks;};
-  idr.envoy.resources.listeners = [{
-    name = "postgresql";
-    address.socket_address = {address = "::"; port_value = 5432; ipv4_compat = true;};
-    listener_filters = [{
-      name = "envoy.filters.listener.tls_inspector";
-      typed_config = typed "filters.listener.tls_inspector.v3.TlsInspector";
-    }];
-    filter_chain_matcher.matcher_tree = {
-      input = {
-        name = "server-name";
-        typed_config = typed "matching.common_inputs.network.v3.ServerNameInput";
-      };
-      custom_match = {
-        name = "domains";
-        typed_config."@type" = "type.googleapis.com/xds.type.matcher.v3.ServerNameMatcher";
-      };
-    };
+in [{
+  name = "postgresql";
+  address.socket_address = {address = "::"; port_value = 5432; ipv4_compat = true;};
+  listener_filters = [{
+    name = "envoy.filters.listener.tls_inspector";
+    typed_config = typed "filters.listener.tls_inspector.v3.TlsInspector";
   }];
-};
+  filter_chain_matcher.matcher_tree = {
+    input = {
+      name = "server-name";
+      typed_config = typed "matching.common_inputs.network.v3.ServerNameInput";
+    };
+    custom_match = {
+      name = "domains";
+      typed_config."@type" = "type.googleapis.com/xds.type.matcher.v3.ServerNameMatcher";
+    };
+  };
+}];
 ```
 
 The ingress also lets the database reach its HTTPS port, for the provider's
-keys, with
-`idr.mesh.peers."<database mesh id>".inbound.https = {proto = "tcp"; port = 443;};`
-in `system.services.ingress`.
+keys:
+
+```nix
+# nix/role/ingress/nixos-module.nix, in the ingress service
+idr.mesh.peers.${top.self.idr.meta.roles.shop-db.shopDbId}.inbound.https = {proto = "tcp"; port = 443;};
+```
 
 Authelia's client for PostgreSQL is public, logs in with the device flow and
 issues JWT access tokens for the audience `postgres`, with the groups:
@@ -481,60 +504,59 @@ nixpkgs#postgresql_18.lib)/lib`, where libpq finds its device flow.
 ### Backups
 
 ```nix
-# nix/role/shop-db/nixos-module.nix
-config = lib.mkIf cfg.enable {
-  system.services.shop-db = {config, ...}: let
-    bucket = "example-backups.s3.eu-central-1.amazonaws.com";
-    s3 = "${config.idr.mesh.id}-s3";
-  in {
-    imports = [top.inputs.idr.modules.service.envoy-gateways];
-    idr.envoy.gateways.outbound = {
-      id = "c3c3c3c3c3c3";
-      psk = {sopsFile = ./egress-psk.enc.json; key = "psk";};
-      egress = {
-        domains = [bucket];
-        listeners = ["s3"];
-        envoy.resources = {
-          listeners = [{
-            name = "s3";
-            filter_chains = [{
-              name = s3;
-              filters = [{
-                name = "envoy.filters.network.tcp_proxy";
-                typed_config = {
-                  "@type" = "type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy";
-                  stat_prefix = s3;
-                  cluster = s3;
-                };
-              }];
-            }];
-          }];
-          clusters = [{
-            name = s3;
-            type = "LOGICAL_DNS";
-            load_assignment = {
-              cluster_name = s3;
-              endpoints = [{lb_endpoints = [{endpoint.address.socket_address = {address = bucket; port_value = 443;};}];}];
+# nix/role/shop-db/nixos-module.nix, in the shop-db service
+imports = [
+  top.inputs.idr.modules.service.postgresql
+  top.inputs.idr.modules.service.envoy-gateways
+];
+idr.envoy.gateways.outbound = let
+  bucket = "example-backups.s3.eu-central-1.amazonaws.com";
+  s3 = "${meta.shopDbId}-s3";
+in {
+  id = top.self.idr.meta.roles.egress.egressId;
+  psk = {sopsFile = ./egress-psk.enc.json; key = "psk";};
+  egress = {
+    domains = [bucket];
+    listeners = ["s3"];
+    envoy.resources = {
+      listeners = [{
+        name = "s3";
+        filter_chains = [{
+          name = s3;
+          filters = [{
+            name = "envoy.filters.network.tcp_proxy";
+            typed_config = {
+              "@type" = "type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy";
+              stat_prefix = s3;
+              cluster = s3;
             };
           }];
+        }];
+      }];
+      clusters = [{
+        name = s3;
+        type = "LOGICAL_DNS";
+        load_assignment = {
+          cluster_name = s3;
+          endpoints = [{lb_endpoints = [{endpoint.address.socket_address = {address = bucket; port_value = 443;};}];}];
         };
-      };
+      }];
     };
-    idr.postgresql.pgbackrest = {
-      enable = true;
-      settings.global = {
-        repo1-type = "s3";
-        repo1-path = "/shop-db";
-        repo1-s3-bucket = "example-backups";
-        repo1-s3-endpoint = "s3.eu-central-1.amazonaws.com";
-        repo1-s3-region = "eu-central-1";
-        repo1-s3-key = "AKIAIOSFODNN7EXAMPLE";
-        repo1-s3-key-secret = {sopsFile = ./backup.enc.json; key = "secret";};
-        repo1-cipher-type = "aes-256-cbc";
-        repo1-cipher-pass = {sopsFile = ./backup.enc.json; key = "cipher"; generate.random = {}; rotate = null;};
-        repo1-retention-full = 4;
-      };
-    };
+  };
+};
+idr.postgresql.pgbackrest = {
+  enable = true;
+  settings.global = {
+    repo1-type = "s3";
+    repo1-path = "/shop-db";
+    repo1-s3-bucket = "example-backups";
+    repo1-s3-endpoint = "s3.eu-central-1.amazonaws.com";
+    repo1-s3-region = "eu-central-1";
+    repo1-s3-key = "AKIAIOSFODNN7EXAMPLE";
+    repo1-s3-key-secret = {sopsFile = ./backup.enc.json; key = "secret";};
+    repo1-cipher-type = "aes-256-cbc";
+    repo1-cipher-pass = {sopsFile = ./backup.enc.json; key = "cipher"; generate.random = {}; rotate = null;};
+    repo1-retention-full = 4;
   };
 };
 ```
@@ -548,12 +570,12 @@ defines the listener and lets the egress connect to S3:
 
 ```nix
 # nix/role/egress/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.egress = {
+system.services."egress-${meta.id}" = {
   imports = [
     top.inputs.idr.modules.service.envoy
-    top.self.nixosConfigurations.db-1.config.system.services.shop-db.idr.envoy.gateways.outbound.module
+    top.self.nixosConfigurations.db-1.config.system.services."shop-db-${top.self.idr.meta.roles.shop-db.id}".idr.envoy.gateways.outbound.module
   ];
-  idr.mesh.id = "c3c3c3c3c3c3";
+  idr.mesh.id = meta.egressId;
   idr.network = {
     dns.upstream = "physical";
     links.physical.routes = top.idr-lib.uplinkRoutes {https = {proto = "tcp"; port = 443;};};
@@ -575,31 +597,30 @@ To restore to a point in time, choose Patroni's `pgbackrest` bootstrap
 method. Its keys are options of `pgbackrest restore`:
 
 ```nix
-# nix/role/shop-db/nixos-module.nix
-config = lib.mkIf cfg.enable {
-  system.services.shop-db.idr.postgresql.patroni.settings.bootstrap = {
-    method = "pgbackrest";
-    pgbackrest = {
-      type = "time";
-      target = "2027-03-01 12:00:00+00";
-      target-action = "promote";
-    };
+# nix/role/shop-db/nixos-module.nix, in the shop-db service
+idr.postgresql.patroni.settings.bootstrap = {
+  method = "pgbackrest";
+  pgbackrest = {
+    type = "time";
+    target = "2027-03-01 12:00:00+00";
+    target-action = "promote";
   };
 };
 ```
 
-Deploy, then make the cluster start anew:
+Deploy, then make the cluster start anew, with the database's mesh ID as
+`<id>`:
 
 ```console
-# systemctl stop shop-db                     # on every member
-# idr-postgresql shop-db patronictl remove <id>
-# mv /p1/shop-db/data/pgdata /p1/shop-db/pgdata-before-restore   # on every member
-# systemctl start shop-db                    # on every member
+# systemctl stop shop-db-<role-id>           # on every member
+# idr-postgresql shop-db-<role-id> patronictl remove <id>
+# mv /p1/shop-db-<role-id>/data/pgdata /p1/shop-db-<role-id>/pgdata-before-restore   # on every member
+# systemctl start shop-db-<role-id>          # on every member
 ```
 
 The first member restores; the others copy it. Remove the method in the next
 deployment. To create a new cluster from another cluster's backups, add
-`stanza = "<its id>"` to the method, and give the new cluster the
+`stanza = "<its mesh ID>"` to the method, and give the new cluster the
 repository that holds that stanza.
 
 IDR's [ZFS snapshots](../backup/README.md) of the dataset are crash-consistent
@@ -613,10 +634,10 @@ service's user in the member's network, with its configuration: `psql` as
 It works while the member is stopped too.
 
 ```console
-# idr-postgresql shop-db patronictl list
-# idr-postgresql shop-db patronictl switchover --candidate <member-name-from-list>
-# idr-postgresql shop-db -c 'SELECT * FROM pg_stat_replication'
-# idr-postgresql shop-db pgbackrest info
+# idr-postgresql shop-db-<role-id> patronictl list
+# idr-postgresql shop-db-<role-id> patronictl switchover --candidate <member-name-from-list>
+# idr-postgresql shop-db-<role-id> -c 'SELECT * FROM pg_stat_replication'
+# idr-postgresql shop-db-<role-id> pgbackrest info
 ```
 
 Enable the [PostgreSQL exporter](https://github.com/prometheus-community/postgres_exporter)
@@ -635,12 +656,12 @@ The [telemetry collector](../telemetry/README.md) scrapes Patroni's
 `/metrics` every ten seconds through the local gateway. The apply and
 backup loops write their own metrics to `metrics.prom` and `backup.prom`
 in the member's state directory. All use the member's source, for
-example `source="shop-db"`. The `idr-postgresql` alerts cover failures
-applying the configuration, roles or databases. On the mesh they also
-report a cluster without exactly one primary and replicas that stay
+example `source="shop-db-<role-id>"`. The `idr-postgresql` alerts cover
+failures applying the configuration, roles or databases. On the mesh they
+also report a cluster without exactly one primary and replicas that stay
 more than 256 MiB behind. For backups, consider alerts when
 - `idr_postgresql_archive_failing == 1` or `idr_postgresql_backup_failing == 1`:
-  see the journal of `shop-db` or `shop-db-backup`.
+  see the journal of `shop-db-<role-id>` or `shop-db-<role-id>-backup`.
 - `time() - idr_postgresql_backup_end_seconds{type="full"}` exceeds
   `every.full` by a day.
 
@@ -660,8 +681,8 @@ their size.
 Note the leader, then stop the replicas and the leader last:
 
 ```console
-# idr-postgresql shop-db patronictl list
-# systemctl stop shop-db
+# idr-postgresql shop-db-<role-id> patronictl list
+# systemctl stop shop-db-<role-id>
 ```
 
 Set `package` to the new major with the same extensions, as
@@ -674,7 +695,7 @@ old cluster from etcd. If `initdb` or `pg_upgrade` fails, the command puts
 the old data back in place.
 
 ```console
-# idr-postgresql shop-db upgrade
+# idr-postgresql shop-db-<role-id> upgrade
 ```
 
 Deploy the leader's machine again: the member starts on the new data and
@@ -685,9 +706,9 @@ changed, update the extensions if
 it does not keep:
 
 ```console
-# idr-postgresql shop-db patronictl restart <id> --pending
-# idr-postgresql shop-db -f update_extensions.sql
-# idr-postgresql shop-db vacuumdb --all --analyze-in-stages --missing-stats-only
+# idr-postgresql shop-db-<role-id> patronictl restart <id> --pending
+# idr-postgresql shop-db-<role-id> -f update_extensions.sql
+# idr-postgresql shop-db-<role-id> vacuumdb --all --analyze-in-stages --missing-stats-only
 ```
 
 Once it leads, and not before, since a member without data creates a cluster
@@ -695,8 +716,8 @@ where etcd knows none, remove the data on each replica's machine and deploy
 it again; the member copies the leader:
 
 ```console
-# idr-postgresql shop-db rm -r /var/lib/postgresql-shop-db/pgdata
+# idr-postgresql shop-db-<role-id> rm -r pgdata
 ```
 
-When `patronictl list` shows the replicas streaming, remove
-`/var/lib/postgresql-shop-db/pgdata-18` on the leader's machine.
+When `patronictl list` shows the replicas streaming, remove `pgdata-18` in
+the same way on the leader's machine.

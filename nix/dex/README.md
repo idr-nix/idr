@@ -13,8 +13,9 @@ In this example, anybody with a Google or Microsoft account can sign in.
 Enable the `auth` role on two machines. Both replicas serve sign-ins
 and share a database in a [PostgreSQL cluster](../postgresql/README.md). An
 [Envoy ingress](../envoy/README.md#gateways) publishes them, and an
-[egress](../envoy/README.md#gateways) leads to the providers. `authId`,
-`edgeId` and `egressId` are the mesh IDs of the services.
+[egress](../envoy/README.md#gateways) leads to the providers. The `auth`
+role declares the mesh ID of its service in its
+[metadata](../../docs/mk-role.md#role-metadata).
 
 Create an OAuth client at [Google](https://dexidp.io/docs/connectors/google/)
 and an application at [Microsoft](https://dexidp.io/docs/connectors/microsoft/)
@@ -25,33 +26,38 @@ personal accounts. Put the client secrets that you receive in
 `providers.enc.json`.
 
 ```nix
-# In the database role
-system.services.db.idr.postgresql.clients.auth = {
-  meshId = authId;
+# nix/role/auth/flake-module.nix
+idr.meta.roles.auth.authId = "aaaaaaaaaaaa";
+```
+
+```nix
+# nix/role/database/nixos-module.nix, in the db service
+idr.postgresql.clients.auth = {
+  meshId = top.self.idr.meta.roles.auth.authId;
   psk = {sopsFile = ./auth-db.enc.json; key = "psk"; generate.wireguard.psk = true;};
 };
 ```
 
 ```nix
 # nix/role/auth/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.auth = {config, ...}: let
-  db = top.self.nixosConfigurations.db1.config.system.services.db;
+system.services."auth-${meta.id}" = {config, ...}: let
+  db = top.self.nixosConfigurations.db1.config.system.services."db-${top.self.idr.meta.roles.database.id}";
 in {
   imports = [
     top.inputs.idr.modules.service.dex
     db.idr.postgresql.clients.auth.module
   ];
   idr.mesh = {
-    id = authId;
+    id = meta.authId;
     rolling.enable = true;
   };
   idr.envoy.gateways.public = {
-    id = edgeId;
+    id = top.self.idr.meta.roles.ingress.ingressId;
     psk = {sopsFile = ./edge.enc.json; key = "psk"; generate.wireguard.psk = true;};
     ingress.tlsListeners = ["https"];
   };
   idr.envoy.gateways.outbound = {
-    id = egressId;
+    id = top.self.idr.meta.roles.egress.egressId;
     psk = {sopsFile = ./egress.enc.json; key = "psk"; generate.wireguard.psk = true;};
     egress.hosts = [
       "accounts.google.com:443"
@@ -103,14 +109,16 @@ in {
 ```
 
 ```nix
-# In the ingress role, with HTTPS and a certificate for auth.example.com
-system.services.ingress.imports = [
-  top.self.nixosConfigurations.auth1.config.system.services.auth.idr.envoy.gateways.public.module
+# In the ingress service, with HTTPS and a certificate for auth.example.com
+imports = [
+  top.self.nixosConfigurations.auth1.config.system.services."auth-${top.self.idr.meta.roles.auth.id}".idr.envoy.gateways.public.module
 ];
+```
 
-# In the egress role, with a DNS upstream and a route to TCP port 443
-system.services.egress.imports = [
-  top.self.nixosConfigurations.auth1.config.system.services.auth.idr.envoy.gateways.outbound.module
+```nix
+# In the egress service, with a DNS upstream and a route to TCP port 443
+imports = [
+  top.self.nixosConfigurations.auth1.config.system.services."auth-${top.self.idr.meta.roles.auth.id}".idr.envoy.gateways.outbound.module
 ];
 ```
 
@@ -143,24 +151,28 @@ Declare each application as a client in the `auth` role. The application
 imports the client's module and receives the client ID and secret. Each has a
 [SOPS file](../secrets/README.md#generate-a-sops-value) of its own, as the
 application's machine can read the whole file. Here `shop` is an application
-of your own with the mesh ID `shopId`, published by the same ingress as Dex.
+of your own, published by the same ingress as Dex.
 
 ```nix
-# In the auth role
-system.services.auth.idr.dex.clients.shop = {
+# nix/role/shop/flake-module.nix
+idr.meta.roles.shop.shopId = "bbbbbbbbbbbb";
+
+# In the auth service
+idr.dex.clients.shop = {
   secret = {sopsFile = ./shop.enc.json; key = "oidc"; generate.password.length = 64;};
   rotation.names = ["shop" "shop-b" "shop-c"];
   settings.redirectURIs = ["https://shop.example.com/callback"];
 };
 
 # In the shop role
-system.services.shop = {config, ...}: let
-  auth = top.self.nixosConfigurations.auth1.config.system.services.auth;
+system.services."shop-${meta.id}" = {config, ...}: let
+  auth = top.self.nixosConfigurations.auth1.config.system.services."auth-${top.self.idr.meta.roles.auth.id}";
   oidc = config.idr.dex-client.shop;
 in {
   imports = [auth.idr.dex.clients.shop.module];
+  idr.mesh.id = meta.shopId;
   # The shop reaches the issuer by its public name.
-  idr.mesh.peers.${edgeId}.names = ["auth.example.com"];
+  idr.mesh.peers.${top.self.idr.meta.roles.ingress.ingressId}.names = ["auth.example.com"];
   idr.secrets-restarts = [oidc.clientSecret.restartTarget];
   systemd.service = {
     serviceConfig.LoadCredential = "oidc:${oidc.clientSecret.path}";
@@ -172,8 +184,8 @@ in {
   };
 };
 
-# In the ingress role
-system.services.ingress.idr.mesh.peers.${shopId}.inbound.https = {
+# In the ingress service
+idr.mesh.peers.${top.self.idr.meta.roles.shop.shopId}.inbound.https = {
   proto = "tcp";
   port = 443;
 };
@@ -191,38 +203,37 @@ A [directory](../ldap/README.md#a-directory) is a connector too. Declare
 `auth` as its client and import the module.
 
 ```nix
-# In the auth role
-system.services.auth = {config, ...}: let
-  directory = top.self.nixosConfigurations.directory1.config.system.services.directory;
+# In the auth service, with any other connectors in the same list
+imports = [
+  top.self.nixosConfigurations.directory1.config.system.services."directory-${top.self.idr.meta.roles.directory.id}".idr.ldap.clients.auth.module
+];
+idr.dex.settings.connectors = let
   ldap = config.idr.ldap-client.auth;
-in {
-  imports = [directory.idr.ldap.clients.auth.module];
-  idr.dex.settings.connectors = [{
-    type = "ldap";
-    id = "ldap";
-    name = "Staff";
-    config = {
-      host = "${ldap.host}:${toString ldap.port}";
-      insecureNoSSL = true;
-      inherit (ldap) bindDN;
-      bindPW = ldap.password;
-      userSearch = {
-        baseDN = "ou=users,${ldap.baseDN}";
-        filter = "(!(pwdReset=TRUE))";
-        username = "uid";
-        idAttr = "uid";
-        emailAttr = "mail";
-        nameAttr = "cn";
-      };
-      groupSearch = {
-        baseDN = "ou=groups,${ldap.baseDN}";
-        filter = "(objectClass=groupOfUniqueNames)";
-        userMatchers = [{userAttr = "DN"; groupAttr = "uniqueMember";}];
-        nameAttr = "cn";
-      };
+in [{
+  type = "ldap";
+  id = "ldap";
+  name = "Staff";
+  config = {
+    host = "${ldap.host}:${toString ldap.port}";
+    insecureNoSSL = true;
+    inherit (ldap) bindDN;
+    bindPW = ldap.password;
+    userSearch = {
+      baseDN = "ou=users,${ldap.baseDN}";
+      filter = "(!(pwdReset=TRUE))";
+      username = "uid";
+      idAttr = "uid";
+      emailAttr = "mail";
+      nameAttr = "cn";
     };
-  }];
-};
+    groupSearch = {
+      baseDN = "ou=groups,${ldap.baseDN}";
+      filter = "(objectClass=groupOfUniqueNames)";
+      userMatchers = [{userAttr = "DN"; groupAttr = "uniqueMember";}];
+      nameAttr = "cn";
+    };
+  };
+}];
 ```
 
 The filter leaves out people who still have to change a temporary password,
@@ -237,8 +248,8 @@ the provider, so `expiry.refreshTokens.absoluteLifetime` limits how long
 somebody whom the provider has removed keeps access.
 
 ```nix
-# In the auth role
-system.services.auth.idr.dex.settings = {
+# In the auth service
+idr.dex.settings = {
   sessions = {
     cookieEncryptionKey = {sopsFile = ./auth.enc.json; key = "cookies"; generate.password.length = 32; rotate = null;};
     absoluteLifetime = "12h";
@@ -260,8 +271,10 @@ Leave `rolling.enable` out.
 
 ```nix
 # In the auth role
-disko.devices.zpool.p1.datasets.auth.type = "zfs_fs";
-system.services.auth.idr.dataDirs.default = {path = "/p1/auth"; requiredMount = true;};
+disko.devices.zpool.p1.datasets."auth-${meta.id}".type = "zfs_fs";
+
+# In the auth service
+idr.dataDirs.default = {path = "/p1/auth-${meta.id}"; requiredMount = true;};
 ```
 
 ### Rotate secrets

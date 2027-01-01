@@ -154,7 +154,7 @@ in {
           envoy_http_conn_manager_prefix = "cluster";
           envoy_response_code_class = "4";
         })} > 0"
-        "${source.unitName} on {{ $labels.machine }} keeps refusing requests from the API server. Check the Service ports and kubelets in kubernetesApiNetwork.";
+        "${source.unitName} on {{ $labels.machine }} keeps refusing requests from the API server. Check the ports and kubelets of the API server's idr.kubernetes-api-network.";
       KubernetesCallbacksFailing = failing "envoy_cluster_upstream_rq_xx" source.peer "Over 10% of the calls of the API server on {{ $labels.machine }} to webhooks and aggregated APIs cannot connect through ${source.unitName}.";
       KubernetesCallbackConnectSlow = slow source.peer "Connecting to a callback gateway through ${source.unitName} takes over a second on {{ $labels.machine }}.";
     });

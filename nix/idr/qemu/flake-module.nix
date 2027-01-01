@@ -3,8 +3,6 @@ top: {
   self,
   ...
 }: {
-  flake.modules.devshell.idr = lib.modules.importApply ./devshell.nix top;
-
   perSystem = {
     system,
     pkgs,

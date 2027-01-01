@@ -30,31 +30,38 @@ Declare the S3 user, key and bucket in the Ceph storage role, with the URL of
 its [RADOS gateway](../ceph/README.md#rados-gateways).
 
 ```nix
-# nix/role/storage/nixos-module.nix, in the role's config
-system.services.ceph.idr.ceph.cluster.rgw = {
-  endpoint = "http://b2b2b2b2b2b2.mesh";
+# nix/role/storage/nixos-module.nix, in the ceph service
+idr.ceph.cluster.rgw = {
+  endpoint = "http://${top.self.idr.meta.roles.gateway.s3Id}.mesh";
   users.tempo.keys.AKIAEXAMPLE000000002 = {sopsFile = ./tempo-s3.enc.json; key = "secret"; generate.password.length = 40; rotate = null;};
   buckets.tempo-traces.owner = "tempo";
 };
 ```
 
 The replicas and the backend share Tempo's S3 settings, including the
-client's secret key. Give the backend its own mesh peer on the gateway.
+client's secret key. Give the backend its own mesh peer on the gateway. The
+traces role declares the mesh IDs of Tempo and of its sub-services `backend`
+and `gateway` in its [metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-# nix/role/gateway/nixos-module.nix, in the role's config
-system.services.s3 = {config, ...}: {
-  idr.ceph-rgw.clients.tempo = {
-    meshId = "7e3900000001";
-    psk = {sopsFile = ./tempo-psk.enc.json; key = "replicas"; generate.wireguard.psk = true;};
-    user = "tempo";
-    accessKey = "AKIAEXAMPLE000000002";
-    bucket = "tempo-traces";
-  };
-  idr.mesh.peers."7e3900000002" = {
-    psk = {sopsFile = ./tempo-psk.enc.json; key = "backend"; generate.wireguard.psk = true;};
-    inbound.rgw = {proto = "tcp"; inherit (config.idr.ceph-rgw) port;};
-  };
+# nix/role/traces/flake-module.nix
+idr.meta.roles.traces.tempoId = "7e3900000001";
+idr.meta.roles.traces.tempoBackendId = "7e3900000002";
+idr.meta.roles.traces.tempoGatewayId = "7e3900000011";
+```
+
+```nix
+# nix/role/gateway/nixos-module.nix, in the s3 service, written as {config, ...}: { ... }
+idr.ceph-rgw.clients.tempo = {
+  meshId = top.self.idr.meta.roles.traces.tempoId;
+  psk = {sopsFile = ./tempo-psk.enc.json; key = "replicas"; generate.wireguard.psk = true;};
+  user = "tempo";
+  accessKey = "AKIAEXAMPLE000000002";
+  bucket = "tempo-traces";
+};
+idr.mesh.peers.${top.self.idr.meta.roles.traces.tempoBackendId} = {
+  psk = {sopsFile = ./tempo-psk.enc.json; key = "backend"; generate.wireguard.psk = true;};
+  inbound.rgw = {proto = "tcp"; inherit (config.idr.ceph-rgw) port;};
 };
 ```
 
@@ -62,8 +69,8 @@ The [Kafka brokers](../kafka/README.md) import the module that the traces role
 declares for them. It grants the replicas and the backend what each needs.
 
 ```nix
-# nix/role/kafka/nixos-module.nix, in the Kafka service
-imports = [top.self.nixosConfigurations.traces-a.config.system.services.tempo.idr.tempo.replicas.kafka.module];
+# nix/role/kafka/nixos-module.nix, in the kafka service
+imports = [top.self.nixosConfigurations.traces-a.config.system.services."tempo-${top.self.idr.meta.roles.traces.id}".idr.tempo.replicas.kafka.module];
 ```
 
 The traces role imports the S3 client and the backend's mesh peer.
@@ -76,37 +83,35 @@ declares the data source `traces`.
 ```nix
 # nix/role/traces/nixos-module.nix
 top: {config, lib, ...}: let
-  roleName = "traces-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
-  s3 = top.self.nixosConfigurations.gateway-a.config.system.services.s3.idr;
-  tempoId = s3.ceph-rgw.clients.tempo.meshId;
-  backendId = "7e3900000002";
-  tempoGatewayId = "7e3900000011";
+  meta = top.self.idr.meta.roles.traces;
+  cfg = config.idr.roles.${meta.name};
+  roles = top.self.idr.meta.roles;
+  s3 = top.self.nixosConfigurations.gateway-a.config.system.services."s3-${roles.gateway.id}".idr;
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the trace store role";
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the trace store role";
 
   config = lib.mkIf cfg.enable {
-    system.services.tempo = {config, ...}: let
+    system.services."tempo-${meta.id}" = {config, ...}: let
       storage = config.idr.ceph-rgw-client.tempo;
     in {
       imports =
         [
           top.inputs.idr.modules.service.tempo
           s3.ceph-rgw.clients.tempo.module
-          top.self.nixosConfigurations.grafana-1.config.system.services.grafana.idr.grafana.datasources.traces.module
+          top.self.nixosConfigurations.grafana-1.config.system.services."grafana-${roles.grafana.id}".idr.grafana.datasources.traces.module
         ]
-        ++ top.idr-lib.alloy.sinkModules {service = "alloy"; sink = "traces"; id = tempoGatewayId;} top.self.nixosConfigurations;
-      idr.mesh.id = tempoId;
-      services.backend.imports = [s3.mesh.peers.${backendId}.module];
+        ++ top.idr-lib.alloy.sinkModules {service = "alloy-${roles.monitoring.id}"; sink = "traces"; id = meta.tempoGatewayId;} top.self.nixosConfigurations;
+      idr.mesh.id = meta.tempoId;
+      services.backend.imports = [s3.mesh.peers.${meta.tempoBackendId}.module];
       idr.tempo = {
-        gateway.id = tempoGatewayId;
+        gateway.id = meta.tempoGatewayId;
         replicas = {
           enable = true;
           psk = {sopsFile = ./replicas.enc.json; key = "psk"; generate.wireguard.psk = true;};
-          inherit backendId;
+          backendId = meta.tempoBackendId;
           kafka = {
-            id = "4b61666b6101";
+            id = roles.kafka.kafkaId;
             psk = {sopsFile = ./kafka-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
           };
         };
@@ -181,29 +186,34 @@ example runs a cache on each replica's machine. The replicas and the
 backend share the cache settings and need separate mesh grants.
 
 ```nix
+# nix/role/traces/flake-module.nix
+idr.meta.roles.traces.traceCacheId = "7e3900000021";
+```
+
+```nix
 # In the traces role
 config = lib.mkIf cfg.enable (lib.mkMerge [
   {
     # ... the existing traces role configuration
   }
   {
-    system.services.trace-cache = {
+    system.services."trace-cache-${meta.id}" = {
       imports = [top.inputs.idr.modules.service.memcached];
-      idr.mesh.id = "7e3900000021";
+      idr.mesh.id = meta.traceCacheId;
       idr.memcached = {
         memoryMiB = 512;
         clients.tempo = {
-          meshId = tempoId;
+          meshId = meta.tempoId;
           psk = {sopsFile = ./cache.enc.json; key = "tempo"; generate.wireguard.psk = true;};
         };
         clients.backend = {
-          meshId = backendId;
+          meshId = meta.tempoBackendId;
           psk = {sopsFile = ./cache.enc.json; key = "backend"; generate.wireguard.psk = true;};
         };
       };
     };
-    system.services.tempo = let
-      clients = config.system.services.trace-cache.idr.memcached.clients;
+    system.services."tempo-${meta.id}" = let
+      clients = config.system.services."trace-cache-${meta.id}".idr.memcached.clients;
     in {config, ...}: {
       imports = [clients.tempo.module];
       services.backend.imports = [clients.backend.module];
@@ -234,19 +244,19 @@ Outside the mesh, give Tempo a private
 or keep the ID and set `idr.mesh.enable = false`.
 
 ```nix
-# In the traces role
+# In the traces role, in place of the tempo service above
 {
-  idr.network.namespaces.traces = {};
-  system.services.tempo = {
+  idr.network.namespaces."traces-${meta.id}" = {};
+  system.services."tempo-${meta.id}" = {
     imports = [top.inputs.idr.modules.service.tempo];
-    idr.network.join = "traces";
-    idr.dataDirs.default.path = "/persist/tempo";
+    idr.network.join = "traces-${meta.id}";
+    idr.dataDirs.default.path = "/persist/tempo-${meta.id}";
   };
 }
 ```
 
-Trusted clients in `traces` can send spans to `127.0.0.1:4317` and query
-`http://127.0.0.1:3200`. Supply the tenant in `X-Scope-OrgID`.
+Trusted clients in `traces-<role-id>` can send spans to `127.0.0.1:4317` and
+query `http://127.0.0.1:3200`. Supply the tenant in `X-Scope-OrgID`.
 Tempo accepts any tenant from a client that can reach it.
 
 ### Settings
@@ -296,21 +306,18 @@ without an entry of its own), replaces all of `overrides.defaults`:
   push.
 
 ```nix
-# nix/role/traces/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.tempo = {config, ...}: {
-  # ...
-  configData."overrides.json".text = builtins.toJSON {
-    overrides."*" = {
-      ingestion = {
-        rate_limit_bytes = 30000000;
-        burst_size_bytes = 30000000;
-        max_traces_per_user = 0;
-      };
-      global.max_bytes_per_trace = 10000000;
+# nix/role/traces/nixos-module.nix, in the tempo service
+configData."overrides.json".text = builtins.toJSON {
+  overrides."*" = {
+    ingestion = {
+      rate_limit_bytes = 30000000;
+      burst_size_bytes = 30000000;
+      max_traces_per_user = 0;
     };
+    global.max_bytes_per_trace = 10000000;
   };
-  idr.tempo.settings.overrides.per_tenant_override_config = config.configData."overrides.json".path;
 };
+idr.tempo.settings.overrides.per_tenant_override_config = config.configData."overrides.json".path;
 ```
 
 Tempo keeps the previous limits when it cannot read a changed file. It does
@@ -336,30 +343,28 @@ can take the place of any string in the settings, such as the key of an
 object store:
 
 ```nix
-# nix/role/traces/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.tempo = {
-  # ...
-  imports = [top.inputs.idr.modules.service.envoy-gateways];
-  idr.envoy.gateways.outbound = {
-    id = "c3c3c3c3c3c3";
-    psk = {sopsFile = ./egress-psk.enc.json; key = "egress"; generate.wireguard.psk = true;};
-    egress.hosts = ["s3.example.com:443"];
-  };
-  idr.tempo.settings.storage.trace = {
-    backend = "s3";
-    s3 = {
-      endpoint = "s3.example.com";
-      region = "eu-central-1";
-      bucket = "traces";
-      access_key = "tempo";
-      secret_key = {sopsFile = ./tempo.enc.json; key = "s3";};
-    };
+# nix/role/traces/nixos-module.nix, in the tempo service,
+# with this storage.trace in place of the one above
+imports = [top.inputs.idr.modules.service.envoy-gateways];
+idr.envoy.gateways.outbound = {
+  id = top.self.idr.meta.roles.egress.egressId;
+  psk = {sopsFile = ./egress-psk.enc.json; key = "egress"; generate.wireguard.psk = true;};
+  egress.hosts = ["s3.example.com:443"];
+};
+idr.tempo.settings.storage.trace = {
+  backend = "s3";
+  s3 = {
+    endpoint = "s3.example.com";
+    region = "eu-central-1";
+    bucket = "traces";
+    access_key = "tempo";
+    secret_key = {sopsFile = ./tempo.enc.json; key = "s3";};
   };
 };
 ```
 
 Tempo reads the secret, without trailing newlines, when it starts.
-Import `tempo.idr.envoy.gateways.outbound.module` on the
+Import the Tempo service's `idr.envoy.gateways.outbound.module` on the
 [Envoy egress](../envoy/README.md#gateways). Give the gateway a
 [route](../network/README.md#route-traffic) to the store on TCP port 443.
 With replicas, the backend reads and writes the store too: declare the
@@ -373,17 +378,19 @@ submits the redaction, waits and checks that the traces are gone. Install it
 on a machine of the service:
 
 ```nix
-# nix/role/traces/nixos-module.nix
+# nix/role/traces/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
+# The role module takes pkgs as an argument.
 environment.systemPackages = [top.inputs.idr.packages.${pkgs.stdenv.hostPlatform.system}.idr-tempo];
 ```
 
 ```console
-# idr-tempo tempo redact --tenant shop 5b8efff798038103d269b633813fc60c
+# idr-tempo tempo-<role-id> redact --tenant shop 5b8efff798038103d269b633813fc60c
 ```
 
-Here `tempo` is the service's name. Give up to 1000 trace IDs, as arguments
-or on standard input. Without tenants (`multitenancy_enabled = false`), give
-`--tenant single-tenant`. With the default `storage.trace.blocklist_poll`
+Here `tempo-<role-id>` is the service's name. Give up to 1000 trace IDs, as
+arguments or on standard input. Without tenants
+(`multitenancy_enabled = false`), give `--tenant single-tenant`. With the
+default `storage.trace.blocklist_poll`
 the command takes 10 to 15 minutes, or 6 to 10 where the store has none of
 the traces, and `--timeout` (`30min` by default) ends its wait. It fails,
 and prints the command to run again, in four cases:
@@ -422,7 +429,8 @@ The backend restarts on the machine that runs it.
 
 ### Monitoring
 
-`systemctl status tempo.service` and its journal show the instance's state.
+`systemctl status tempo-<role-id>.service` and its journal show the
+instance's state.
 The machine's collector reads Tempo's metrics and profiles on the internal
 server, which serves neither pushes nor queries. Route them as those of any
 [source](../telemetry/README.md). The source has the service's name. While
@@ -430,7 +438,8 @@ Tempo has no work to compact, it logs `error calling scheduler` with
 `no jobs found` about once a minute.
 
 With replicas, each component runs as a unit of its own, such as
-`tempo-live-store.service`. The collector reads the metrics and profiles of
-each. `systemctl is-active idr-mesh-active@tempo-backend.target` tells
-whether a machine runs the backend, in `tempo-backend.service` and
-`tempo-backend-block-builder.service`.
+`tempo-<role-id>-live-store.service`. The collector reads the metrics and
+profiles of each.
+`systemctl is-active idr-mesh-active@tempo-<role-id>-backend.target` tells
+whether a machine runs the backend, in `tempo-<role-id>-backend.service` and
+`tempo-<role-id>-backend-block-builder.service`.

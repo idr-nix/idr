@@ -17,23 +17,25 @@ configuration in Envoy's own formats:
 
 Use the [network module](../network/README.md#place-a-service) to place
 Envoy with an application. Here both services share the loopback interface
-of `jobs`. The application can reach Envoy on port 8081.
+of `jobs-<role-id>`. The application can reach Envoy on port 8081.
 
 ```nix
-{
-  idr.network.namespaces.jobs = {};
-  system.services = {
-    worker.idr.network.join = "jobs";
-    proxy = {
-      imports = [top.inputs.idr.modules.service.envoy];
-      idr.network.join = "jobs";
-      idr.envoy.httpRedirect = {
-        enable = true;
-        port = 8081;
-      };
+# nix/role/jobs/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+idr.network.namespaces."jobs-${meta.id}" = {};
+system.services = {
+  "worker-${meta.id}" = {
+    # ... process
+    idr.network.join = "jobs-${meta.id}";
+  };
+  "proxy-${meta.id}" = {
+    imports = [top.inputs.idr.modules.service.envoy];
+    idr.network.join = "jobs-${meta.id}";
+    idr.envoy.httpRedirect = {
+      enable = true;
+      port = 8081;
     };
   };
-}
+};
 ```
 
 To join a mesh workload, set the proxy's `idr.network.join` to that
@@ -101,30 +103,44 @@ top: {config, ...}: {
 }
 ```
 
-The deployment role imports the worker module and binds the two names to
-mesh peers. The worker continues to run its own application process.
+The `worker` role imports the worker module and binds the two names to
+mesh peers. The worker continues to run its own application process. The
+roles declare their services' mesh IDs in their
+[metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-system.services.worker = {
+# nix/role/worker/flake-module.nix
+idr.meta.roles.worker.workerId = "aaaaaaaaaaaa";
+
+# nix/role/ingress/flake-module.nix
+idr.meta.roles.ingress.ingressId = "b2b2b2b2b2b2";
+
+# nix/role/egress/flake-module.nix
+idr.meta.roles.egress.egressId = "c3c3c3c3c3c3";
+```
+
+```nix
+# nix/role/worker/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+system.services."worker-${meta.id}" = {
   imports = [top.self.modules.service.worker];
-  idr.mesh.id = "aaaaaaaaaaaa";
+  idr.mesh.id = meta.workerId;
   idr.envoy.gateways = {
     public = {
-      id = "bbbbbbbbbbbb";
+      id = top.self.idr.meta.roles.ingress.ingressId;
       psk = {sopsFile = ./public-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
     };
     partner = {
-      id = "cccccccccccc";
+      id = top.self.idr.meta.roles.egress.egressId;
       psk = {sopsFile = ./partner-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
     };
   };
 };
 ```
 
-The public gateway imports `worker.idr.envoy.gateways.public.module` once
-for both directions. Its HTTPS listener serves `worker.example.com` using
-its configured certificate and the `https` route table.
-The partner gateway imports `worker.idr.envoy.gateways.partner.module`.
+The public gateway imports the worker's `idr.envoy.gateways.public.module`
+once for both directions. Its HTTPS listener serves `worker.example.com`
+using its configured certificate and the `https` route table.
+The partner gateway imports the worker's `idr.envoy.gateways.partner.module`.
 Both enable `idr.forwardProxy` and supply `idr.envoy.caSecret` for their
 decrypting grants. Each gateway receives only the routes, certificates,
 secrets and grants in its entry. For static egress, list each destination in
@@ -199,23 +215,31 @@ asks for one of them in `Proxy-Authorization`, under the user name that the
 option names.
 
 ```nix
+# nix/role/webhook-worker/flake-module.nix
+idr.meta.roles.webhook-worker.webhookWorkerId = "bbbbbbbbbbbb";
+
+# nix/role/webhook-egress/flake-module.nix
+idr.meta.roles.webhook-egress.webhookEgressId = "cccccccccccc";
+```
+
+```nix
 # nix/role/webhook-worker/nixos-module.nix
 top: {config, lib, ...}: let
-  roleName = "webhook-worker-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
+  meta = top.self.idr.meta.roles.webhook-worker;
+  cfg = config.idr.roles.${meta.name};
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the webhook worker role";
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the webhook worker role";
 
   config = lib.mkIf cfg.enable {
-    system.services.webhook-worker = {config, ...}: {
+    system.services."webhook-worker-${meta.id}" = {config, ...}: {
       imports = [
         top.self.modules.service.webhook-worker
         top.inputs.idr.modules.service.envoy-gateways
       ];
-      idr.mesh.id = "bbbbbbbbbbbb";
+      idr.mesh.id = meta.webhookWorkerId;
       idr.envoy.gateways.outbound = {
-        id = "cccccccccccc";
+        id = top.self.idr.meta.roles.webhook-egress.webhookEgressId;
         psk = {sopsFile = ./webhook-egress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         egress.listeners = [];
         egress.forwardProxies = {
@@ -250,20 +274,20 @@ each client's policy by its mesh source address.
 ```nix
 # nix/role/webhook-egress/nixos-module.nix
 top: {config, lib, ...}: let
-  roleName = "webhook-egress-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
-  worker = top.self.nixosConfigurations.worker-1.config.system.services.webhook-worker;
+  meta = top.self.idr.meta.roles.webhook-egress;
+  cfg = config.idr.roles.${meta.name};
+  worker = top.self.nixosConfigurations.worker-1.config.system.services."webhook-worker-${top.self.idr.meta.roles.webhook-worker.id}";
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the webhook egress role";
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the webhook egress role";
 
   config = lib.mkIf cfg.enable {
-    system.services.webhook-egress = {config, ...}: {
+    system.services."webhook-egress-${meta.id}" = {config, ...}: {
       imports = [
         top.inputs.idr.modules.service.envoy
         worker.idr.envoy.gateways.outbound.module
       ];
-      idr.mesh.id = "cccccccccccc";
+      idr.mesh.id = meta.webhookEgressId;
       idr.forwardProxy.enable = true;
       idr.secrets.egress-ca = {sopsFile = ./egress-ca.enc.json; key = "passphrase"; generate.password = {};};
       idr.envoy.caSecret = config.idr.secrets.egress-ca;
@@ -272,7 +296,7 @@ in {
 }
 ```
 
-Enable each role on its machine using the ID in its `meta.json`.
+Enable each role on its machine by the name in its metadata.
 `idr.forwardProxy` sets up the routes for the grants' ports and resolves names
 with the uplinks' DNS servers. For others, set `idr.network.dns.nameservers` on
 the gateway's service. [Resolve names](../network/README.md#resolve-names)
@@ -351,31 +375,46 @@ listener. For example, a machine that requests [OIDC tokens](../oidc-tokens/READ
 can use a mesh client without a program of its own.
 
 ```nix
-top: {config, ...}: let
-  grant = config.system.services.host.idr.envoy.gateways.outbound.egress.forwardProxy;
+# nix/role/ci/flake-module.nix
+idr.meta.roles.ci.hostId = "dddddddddddd";
+```
+
+```nix
+# nix/role/ci/nixos-module.nix
+top: {config, lib, ...}: let
+  meta = top.self.idr.meta.roles.ci;
+  cfg = config.idr.roles.${meta.name};
+  grant = config.system.services."host-${meta.id}".idr.envoy.gateways.outbound.egress.forwardProxy;
 in {
+  # ... generated role declarations
   imports = [top.inputs.idr.modules.nixos.oidc-tokens];
-  system.services.host = {
-    imports = [top.inputs.idr.modules.service.envoy-gateways];
-    idr.mesh.id = "dddddddddddd";
-    idr.envoy.gateways.outbound = {
-      id = "cccccccccccc";
-      psk = {sopsFile = ./host-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-      egress.listeners = [];
-      egress.forwardProxy = {
-        hostnames = ["auth.example.com"];
-        tls = false;
-        exposeTo = ["root"];
-        passwords = [{sopsFile = ./proxy.enc.json; key = "password"; generate.password = {};}];
+
+  config = lib.mkIf cfg.enable {
+    system.services."host-${meta.id}" = {
+      imports = [top.inputs.idr.modules.service.envoy-gateways];
+      idr.mesh.id = meta.hostId;
+      idr.envoy.gateways.outbound = {
+        id = top.self.idr.meta.roles.webhook-egress.webhookEgressId;
+        psk = {sopsFile = ./host-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+        egress.listeners = [];
+        egress.forwardProxy = {
+          hostnames = ["auth.example.com"];
+          tls = false;
+          exposeTo = ["root"];
+          passwords = [{sopsFile = ./proxy.enc.json; key = "password"; generate.password = {};}];
+        };
       };
     };
+    idr.oidc-tokens."ci-${meta.id}" = {
+      # ... issuer, client and files
+      proxy = grant.exposed.root.environment;
+    };
   };
-  idr.oidc-tokens.ci.proxy = grant.exposed.root.environment;
 }
 ```
 
-Import `host.idr.envoy.gateways.outbound.module` on the gateway. Both
-machines need the password source. Give clients the `environment` or
+Import the `host` service's `idr.envoy.gateways.outbound.module` on the
+gateway. Both machines need the password source. Give clients the `environment` or
 `url` [secret](../secrets/README.md#use-a-secret). The environment
 excludes [transparent proxy names](../network/README.md#proxy-individual-sockets)
 from the forward proxy. With TLS inspection, clients also need to trust
@@ -458,13 +497,13 @@ In the deployment project, the `api-access` role supplies the key for its
 ```nix
 # nix/role/api-access/nixos-module.nix
 top: {config, lib, ...}: let
-  roleName = "api-access-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
+  meta = top.self.idr.meta.roles.api-access;
+  cfg = config.idr.roles.${meta.name};
 in {
   # ... generated role declarations
 
   config = lib.mkIf cfg.enable {
-    system.services.api-worker = {config, ...}: {
+    system.services."api-worker-${meta.id}" = {config, ...}: {
       imports = [top.self.modules.service.api-client];
       # ... mesh ID, egress ID and pre-shared key
       idr.envoy.gateways.outbound.egress.secrets."${config.idr.mesh.id}-openai" = {
@@ -558,27 +597,35 @@ checks, and the ingress that serves the page. Set `idr.envoy.gateways.public.ing
 to include the [certificate declaration](../idr/certs/README.md) for `status.example.com`.
 
 ```nix
+# nix/role/monitoring/flake-module.nix
+idr.meta.roles.monitoring.publicStatusId = "a1a1a1a1a1a1";
+
+# nix/role/ingress/flake-module.nix
+idr.meta.roles.ingress.ingressId = "b2b2b2b2b2b2";
+```
+
+```nix
 # nix/role/monitoring/nixos-module.nix
 top: {config, lib, ...}: let
-  roleName = "monitoring-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
+  meta = top.self.idr.meta.roles.monitoring;
+  cfg = config.idr.roles.${meta.name};
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the monitoring role";
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the monitoring role";
 
   config = lib.mkIf cfg.enable {
-    system.services.public-status = {
+    system.services."public-status-${meta.id}" = {
       imports = [top.inputs.ops-services.modules.service.uptime-monitor];
-      idr.mesh.id = "a1a1a1a1a1a1";
+      idr.mesh.id = meta.publicStatusId;
       uptime-monitor = {
         dashboardDomain = "status.example.com";
         checkHosts = ["api.example.com" "auth.example.com"];
       };
       idr.envoy.gateways.public = {
-        id = "b2b2b2b2b2b2";
+        id = top.self.idr.meta.roles.ingress.ingressId;
         psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         # The monitoring role declares this certificate in its flake-module.nix.
-        ingress.certificates = [top.config.idr.secrets."tls-${(lib.importJSON ./meta.json).id}".certificate];
+        ingress.certificates = [top.config.idr.secrets."tls-${meta.id}".certificate];
       };
     };
   };
@@ -603,19 +650,22 @@ before deployment.
 
 If the gateway project names the application's deployment flake input
 `application`, use the corresponding path in the gateway service's `imports` list.
+The application cannot read the metadata of a project that has it as an
+input: declare the gateway's mesh ID in the application's role, and read it
+in the gateway's role as
+`top.inputs.application.idr.meta.roles.monitoring.ingressId`.
 Let that input follow the gateway project's IDR, as in
-`inputs.application.inputs.idr.follows = "idr"`: a service cannot combine
-modules of two IDR revisions.
+`inputs.application.inputs.idr.follows = "idr"`.
 
-- For the ingress, use `top.inputs.application.nixosConfigurations.monitor-1.config.system.services.public-status.idr.envoy.gateways.public.module`.
-- For the egress, use `top.inputs.application.nixosConfigurations.monitor-1.config.system.services.public-status.idr.envoy.gateways.outbound.module`.
+- For the ingress, use `top.inputs.application.nixosConfigurations.monitor-1.config.system.services."public-status-${top.inputs.application.idr.meta.roles.monitoring.id}".idr.envoy.gateways.public.module`.
+- For the egress, use `top.inputs.application.nixosConfigurations.monitor-1.config.system.services."public-status-${top.inputs.application.idr.meta.roles.monitoring.id}".idr.envoy.gateways.outbound.module`.
 
 In this example, the ingress and `monitor-1` belong to the same deployment
 project. The ingress role imports the module generated by `public-status`
 from `monitor-1`'s NixOS configuration. It terminates TLS and publishes port
 443 over both TCP and UDP, with HTTP/3 on UDP. The ingress also supplies a
 `*.example.com` certificate for applications on matching subdomains that do
-not supply their own certificate. Declare `wildcard-<id>` in the ingress
+not supply their own certificate. Declare `wildcard-<role-id>` in the ingress
 role's `flake-module.nix` with [`generate.acme`](../idr/certs/README.md)
 and a DNS challenge for `*.example.com`.
 
@@ -626,13 +676,13 @@ route table to send the request to Gatus.
 ```nix
 # nix/role/ingress/nixos-module.nix
 top: {config, lib, ...}: let
-  roleName = "ingress-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
+  meta = top.self.idr.meta.roles.ingress;
+  cfg = config.idr.roles.${meta.name};
 in {
   # ... generated role declarations
 
   config = lib.mkIf cfg.enable {
-    system.services.ingress = {config, lib, ...}: let
+    system.services."ingress-${meta.id}" = {config, lib, ...}: let
       typed = type: {"@type" = "type.googleapis.com/envoy.extensions.${type}";};
       wildcard = "${config.idr.mesh.id}-wildcard";
       # The certificate and its key, in one file.
@@ -691,16 +741,16 @@ in {
     in {
       imports = [
         top.inputs.idr.modules.service.envoy
-        top.self.nixosConfigurations.monitor-1.config.system.services.public-status.idr.envoy.gateways.public.module
+        top.self.nixosConfigurations.monitor-1.config.system.services."public-status-${top.self.idr.meta.roles.monitoring.id}".idr.envoy.gateways.public.module
       ];
-      idr.mesh.id = "b2b2b2b2b2b2";
+      idr.mesh.id = meta.ingressId;
       idr.network.links.physical.publish = {
         http = {proto = "tcp"; port = config.idr.envoy.httpRedirect.port; sources = top.idr-lib.allNetworks;};
         https = {proto = "tcp"; port = 443; sources = top.idr-lib.allNetworks;};
         http3 = {proto = "udp"; port = 443; sources = top.idr-lib.allNetworks;};
       };
       idr.secrets.wildcard-tls.combinedPemOf =
-        top.config.idr.secrets."wildcard-${(lib.importJSON ./meta.json).id}";
+        top.config.idr.secrets."wildcard-${meta.id}";
 
       idr.envoy.resources = {
         # Each with a filter chain for each certificate, named after it.
@@ -794,7 +844,7 @@ Importing the application's ingress module enables `idr.envoy.httpRedirect`
 by default. It creates a listener and route table named `http` to redirect
 requests to HTTPS. The ingress role publishes TCP port 80 with `publish.http`.
 Omit that entry to keep the listener private. To disable the listener too,
-set `idr.envoy.httpRedirect.enable = false` in `system.services.ingress`.
+set `idr.envoy.httpRedirect.enable = false` in the `ingress` service.
 
 To serve `/health` over plain HTTP, `uptime-monitor` adds a virtual host for
 `status.example.com` to the `http` route table. Its first route forwards
@@ -844,49 +894,34 @@ This example sets a limit of 25,000 simultaneous downstream connections per
 ingress instance.
 
 ```nix
-# nix/role/ingress/nixos-module.nix
-top: {config, lib, ...}: let
-  roleName = "ingress-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
-in {
-  # ... generated role declarations
-
-  config = lib.mkIf cfg.enable {
-    system.services.ingress = {config, lib, ...}: let
-      typed = type: {"@type" = "type.googleapis.com/envoy.extensions.${type}";};
-      # ... listener and certificate definitions
-    in {
-      # ... imports, mesh settings and Envoy resources
-      idr.envoy.overload_manager = {
-        refresh_interval = "0.25s";
-        resource_monitors = [
-          {
-            name = "envoy.resource_monitors.fixed_heap";
-            typed_config =
-              typed "resource_monitors.fixed_heap.v3.FixedHeapConfig"
-              // {max_heap_size_bytes = 1024 * 1024 * 1024;};
-          }
-          {
-            name = "envoy.resource_monitors.global_downstream_max_connections";
-            typed_config =
-              typed "resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig"
-              // {max_active_downstream_connections = 25000;};
-          }
-        ];
-        actions = [
-          {
-            name = "envoy.overload_actions.shrink_heap";
-            triggers = [{name = "envoy.resource_monitors.fixed_heap"; threshold.value = 0.95;}];
-          }
-          {
-            name = "envoy.overload_actions.stop_accepting_requests";
-            triggers = [{name = "envoy.resource_monitors.fixed_heap"; threshold.value = 0.98;}];
-          }
-        ];
-      };
-    };
-  };
-}
+# nix/role/ingress/nixos-module.nix, in the ingress service
+idr.envoy.overload_manager = {
+  refresh_interval = "0.25s";
+  resource_monitors = [
+    {
+      name = "envoy.resource_monitors.fixed_heap";
+      typed_config =
+        typed "resource_monitors.fixed_heap.v3.FixedHeapConfig"
+        // {max_heap_size_bytes = 1024 * 1024 * 1024;};
+    }
+    {
+      name = "envoy.resource_monitors.global_downstream_max_connections";
+      typed_config =
+        typed "resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig"
+        // {max_active_downstream_connections = 25000;};
+    }
+  ];
+  actions = [
+    {
+      name = "envoy.overload_actions.shrink_heap";
+      triggers = [{name = "envoy.resource_monitors.fixed_heap"; threshold.value = 0.95;}];
+    }
+    {
+      name = "envoy.overload_actions.stop_accepting_requests";
+      triggers = [{name = "envoy.resource_monitors.fixed_heap"; threshold.value = 0.98;}];
+    }
+  ];
+};
 ```
 
 The example uses a 32 KiB per-connection buffer limit on both the HTTPS
@@ -1004,23 +1039,16 @@ In the `monitoring` role, set `public-status`'s `idr.envoy.gateways.outbound.id`
 service's mesh ID and supply the pre-shared key for that connection.
 
 ```nix
-# nix/role/monitoring/nixos-module.nix
-top: {config, lib, ...}: let
-  roleName = "monitoring-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
-in {
-  # ... generated role declarations
+# nix/role/egress/flake-module.nix
+idr.meta.roles.egress.egressId = "c3c3c3c3c3c3";
+```
 
-  config = lib.mkIf cfg.enable {
-    system.services.public-status = {
-      # ... imports, mesh ID, uptime-monitor settings and ingress
-      idr.envoy.gateways.outbound = {
-        id = "c3c3c3c3c3c3";
-        psk = {sopsFile = ./egress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-      };
-    };
-  };
-}
+```nix
+# nix/role/monitoring/nixos-module.nix, in the public-status service
+idr.envoy.gateways.outbound = {
+  id = top.self.idr.meta.roles.egress.egressId;
+  psk = {sopsFile = ./egress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+};
 ```
 
 The egress role defines the HTTPS listener with a TLS inspector to read the
@@ -1031,18 +1059,18 @@ the egress module generated by `public-status` on `monitor-1`.
 ```nix
 # nix/role/egress/nixos-module.nix
 top: {config, lib, ...}: let
-  roleName = "egress-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
+  meta = top.self.idr.meta.roles.egress;
+  cfg = config.idr.roles.${meta.name};
 in {
   # ... generated role declarations
 
   config = lib.mkIf cfg.enable {
-    system.services.egress = {config, ...}: {
+    system.services."egress-${meta.id}" = {config, ...}: {
       imports = [
         top.inputs.idr.modules.service.envoy
-        top.self.nixosConfigurations.monitor-1.config.system.services.public-status.idr.envoy.gateways.outbound.module
+        top.self.nixosConfigurations.monitor-1.config.system.services."public-status-${top.self.idr.meta.roles.monitoring.id}".idr.envoy.gateways.outbound.module
       ];
-      idr.mesh.id = "c3c3c3c3c3c3";
+      idr.mesh.id = meta.egressId;
       idr.network = {
         dns.upstream = "physical";
         links.physical.routes = top.idr-lib.uplinkRoutes {https = {proto = "tcp"; port = 443;};};
@@ -1106,20 +1134,26 @@ To forward requests to a service on the mesh, declare a cluster in
 peer serves.
 
 ```nix
+# nix/role/orders/flake-module.nix
+idr.meta.roles.orders.ordersId = "d4d4d4d4d4d4";
+```
+
+```nix
 # nix/role/proxy/nixos-module.nix
 top: {config, lib, ...}: let
-  roleName = "proxy-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
+  meta = top.self.idr.meta.roles.proxy;
+  cfg = config.idr.roles.${meta.name};
+  orders = top.self.idr.meta.roles.orders;
 in {
   # ... generated role declarations
 
   config = lib.mkIf cfg.enable {
-    system.services.proxy = {
+    system.services."proxy-${meta.id}" = {
       imports = [top.inputs.idr.modules.service.envoy];
       # ... mesh ID, listeners and a route to the cluster orders
-      idr.mesh.peers."d4d4d4d4d4d4".psk = {sopsFile = ./orders-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+      idr.mesh.peers.${orders.ordersId}.psk = {sopsFile = ./orders-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       idr.envoy.meshClusters.orders = {
-        peer = "d4d4d4d4d4d4";
+        peer = orders.ordersId;
         port = 8080;
       };
     };
@@ -1155,10 +1189,20 @@ that names `meshTls.certificate` and `meshTls.validation` in its TLS context
 presents the certificate and verifies the peer's, as this cluster does:
 
 ```nix
-# nix/role/proxy/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.proxy = {config, ...}: let
+# In the proxy service, written as {config, ...}: { ... }
+idr.secrets.proxy-ca = {sopsFile = ./proxy-ca.enc.json; key = "passphrase"; generate.password = {};};
+idr.mesh.tls.caSecret = config.idr.secrets.proxy-ca;
+# In place of the peer above.
+idr.mesh.peers.${orders.ordersId} = {
+  psk = {sopsFile = ./orders-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+  # The peer's authority, read again when it changes.
+  trust = ["ca"];
+  shared = ["ca"];
+};
+idr.envoy.meshTls.enable = true;
+idr.envoy.resources.clusters = let
   inherit (config.idr.envoy) meshTls;
-  orders = key: {
+  cluster = key: {
     name = "orders";
     transport_socket = {
       name = "envoy.transport_sockets.tls";
@@ -1169,7 +1213,7 @@ system.services.proxy = {config, ...}: let
           combined_validation_context = {
             default_validation_context.match_typed_subject_alt_names = [{
               san_type = "URI";
-              matcher.exact = "spiffe://d4d4d4d4d4d4.mesh/orders";
+              matcher.exact = "spiffe://${orders.ordersId}.mesh/orders";
             }];
             validation_context_sds_secret_config = meshTls.validation meshTls.bundles key;
           };
@@ -1177,20 +1221,11 @@ system.services.proxy = {config, ...}: let
       };
     };
   };
-in {
-  # ... mesh ID, listeners and the cluster orders, as above
-  idr.secrets.proxy-ca = {sopsFile = ./proxy-ca.enc.json; key = "passphrase"; generate.password = {};};
-  idr.mesh.tls.caSecret = config.idr.secrets.proxy-ca;
-  # The peer's authority, read again when it changes.
-  idr.mesh.peers."d4d4d4d4d4d4" = {trust = ["ca"]; shared = ["ca"];};
-  idr.envoy.meshTls.enable = true;
   # The key follows the cluster's whole configuration, its mesh cluster
   # included, so that a changed cluster reads the map anew.
-  idr.envoy.resources.clusters = let
-    fields = [config.idr.envoy.meshClusters.orders (orders "")];
-    key = builtins.substring 0 16 (builtins.hashString "sha256" (builtins.toJSON fields));
-  in [(orders key)];
-};
+  fields = [config.idr.envoy.meshClusters.orders (cluster "")];
+  key = builtins.substring 0 16 (builtins.hashString "sha256" (builtins.toJSON fields));
+in [(cluster key)];
 ```
 
 Give `meshTls.validation` a SPIFFE bundle map: the mesh's map,
@@ -1207,7 +1242,7 @@ certificate, but matches the named identities against all its URIs. A
 service's authority can sign any URI. So a listener that several services
 reach distinguishes them by their source too. Give each service a filter
 chain of its own, with
-`filter_chain_match.direct_source_prefix_ranges = [(top.idr-lib.envoySourceRange {inherit (config.idr.mesh) ipv6Prefix; id = "d4d4d4d4d4d4";})]`.
+`filter_chain_match.direct_source_prefix_ranges = [(top.idr-lib.envoySourceRange {inherit (config.idr.mesh) ipv6Prefix; id = top.self.idr.meta.roles.orders.ordersId;})]`.
 On a listener with `filter_chain_matcher`, the matcher selects the service's
 chain by its direct source address instead.
 
@@ -1216,12 +1251,12 @@ chain by its direct source address instead.
 On a machine with a [telemetry collector](../telemetry/README.md), Envoy's
 statistics are metrics of the service's source. Every 15 seconds Envoy's
 supervisor reads the private admin socket and labels each series
-with the service, as in `envoy_server_live{service="ingress"} 1`.
+with the service, as in `envoy_server_live{service="ingress-<role-id>"} 1`.
 
 With an admin TCP listener on an IP address or `localhost`, the collector
 scrapes `/stats/prometheus` every 15 seconds. The telemetry proxy allows
 only that request on the admin port. Select the service with
-`source="ingress"` for either transport. With
+`source="ingress-<role-id>"` for either transport. With
 [Beyla](../alloy/README.md#ebpf-instrumentation) enabled on Envoy,
 `IdrEnvoyServerErrors` detects sustained HTTP 5xx responses. The rule
 requires more than five errors and more than 5% of requests to fail in
@@ -1232,48 +1267,39 @@ serves. Declare the traces on the service, add a cluster to the collector, and
 name the cluster in the manager's tracer:
 
 ```nix
-# nix/role/ingress/nixos-module.nix
-system.services.ingress = {config, lib, ...}: let
-  typed = type: {"@type" = "type.googleapis.com/envoy.${type}";};
-  telemetry = "${config.idr.mesh.id}-telemetry";
-  manager = options: {
-    name = "envoy.filters.network.http_connection_manager";
-    typed_config =
-      typed "extensions.filters.network.http_connection_manager.v3.HttpConnectionManager"
-      // {
-        # ... as in the ingress example
-        tracing.provider = {
-          name = "envoy.tracers.opentelemetry";
-          typed_config = typed "config.trace.v3.OpenTelemetryConfig" // {
-            grpc_service.envoy_grpc.cluster_name = telemetry;
-            service_name = "ingress";
-          };
-        };
-      }
-      // options;
+# nix/role/ingress/nixos-module.nix, in the let of the ingress service
+telemetry = "${config.idr.mesh.id}-telemetry";
+
+# In the typed_config of its manager
+tracing.provider = {
+  name = "envoy.tracers.opentelemetry";
+  typed_config = {
+    "@type" = "type.googleapis.com/envoy.config.trace.v3.OpenTelemetryConfig";
+    grpc_service.envoy_grpc.cluster_name = telemetry;
+    service_name = "ingress";
   };
-in {
-  # ... imports, idr.mesh and the listeners
-  idr.telemetry.traces.requests = {};
-  idr.envoy.resources.clusters = [{
-    name = telemetry;
-    type = "STATIC";
-    typed_extension_protocol_options."envoy.extensions.upstreams.http.v3.HttpProtocolOptions" =
-      typed "extensions.upstreams.http.v3.HttpProtocolOptions"
-      // {explicit_http_config.http2_protocol_options = {};};
-    load_assignment = {
-      cluster_name = telemetry;
-      endpoints = [{
-        lb_endpoints = [{
-          endpoint.address.socket_address = {
-            address = "127.0.0.1";
-            port_value = config.idr.telemetry.otlp.grpcPort;
-          };
-        }];
-      }];
-    };
-  }];
 };
+
+# In the ingress service
+idr.telemetry.traces.requests = {};
+idr.envoy.resources.clusters = [{
+  name = telemetry;
+  type = "STATIC";
+  typed_extension_protocol_options."envoy.extensions.upstreams.http.v3.HttpProtocolOptions" =
+    typed "upstreams.http.v3.HttpProtocolOptions"
+    // {explicit_http_config.http2_protocol_options = {};};
+  load_assignment = {
+    cluster_name = telemetry;
+    endpoints = [{
+      lb_endpoints = [{
+        endpoint.address.socket_address = {
+          address = "127.0.0.1";
+          port_value = config.idr.telemetry.otlp.grpcPort;
+        };
+      }];
+    }];
+  };
+}];
 ```
 
 - In a namespace of Envoy's own, the collector takes OTLP on localhost, at
@@ -1314,22 +1340,8 @@ listeners.
   restart begins.
 
 ```nix
-# nix/role/ingress/nixos-module.nix
-top: {config, lib, ...}: let
-  roleName = "ingress-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
-in {
-  # ... generated role declarations
-
-  config = lib.mkIf cfg.enable {
-    system.services.ingress = {config, lib, ...}: let
-      # ... listener and certificate definitions
-    in {
-      # ...
-      idr.envoy.args = ["--drain-time-s" "60" "--parent-shutdown-time-s" "90"];
-    };
-  };
-}
+# nix/role/ingress/nixos-module.nix, in the ingress service
+idr.envoy.args = ["--drain-time-s" "60" "--parent-shutdown-time-s" "90"];
 ```
 
 Building the system validates the Envoy configuration with placeholders for
@@ -1354,11 +1366,12 @@ generator.
   deployment fails. The previous process continues serving traffic. Until you
   restart this Envoy service, the supervisor rejects further reloads before
   validation, even with a known-good configuration. For the example ingress,
-  run `systemctl restart ingress.service`. The restart closes any connections
-  still open on that instance.
+  run `systemctl restart ingress-<role-id>.service`. The restart closes any
+  connections still open on that instance.
 
 IDR uses Envoy's admin interface to check that a deployment has taken effect.
-The default address is the Unix socket `/run/idr-envoy-<service>/admin`. If
+The default address is the Unix socket `/run/idr-envoy-<unit>/admin`, here
+`/run/idr-envoy-ingress-<role-id>/admin`. If
 you set `idr.envoy.admin.address`, choose an address the service can reach.
 
 The egress reloads daily to check its TLS certificates and renew any that

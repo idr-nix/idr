@@ -9,42 +9,49 @@ Enable the same `profiles` role on three or more machines. Every replica
 accepts profiles and answers queries on port 4040. By default three
 replicas also run the Raft metastore. Two of the three voters can keep
 serving after one stops. Create an S3 bucket through the storage role
-and use it for this Pyroscope cluster.
+and use it for this Pyroscope cluster. The `profiles` role declares the mesh
+IDs of Pyroscope and of its sub-service `gateway` in its
+[metadata](../../docs/mk-role.md#role-metadata).
+
+```nix
+# nix/role/profiles/flake-module.nix
+idr.meta.roles.profiles.pyroscopeId = "aaaaaaaaaaaa";
+idr.meta.roles.profiles.pyroscopeGatewayId = "aaaaaaaaaaab";
+```
 
 ```nix
 # nix/role/profiles/nixos-module.nix
 top: {config, lib, ...}: let
-  roleName = "profiles-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
-  meshId = "aaaaaaaaaaaa";
-  pyroscopeGatewayId = "aaaaaaaaaaab";
-  s3 = top.self.nixosConfigurations.gateway-a.config.system.services.s3;
-  rgw = top.self.nixosConfigurations.storage-a.config.system.services.ceph.idr.ceph.cluster.rgw;
+  meta = top.self.idr.meta.roles.profiles;
+  cfg = config.idr.roles.${meta.name};
+  roles = top.self.idr.meta.roles;
+  s3 = top.self.nixosConfigurations.gateway-a.config.system.services."s3-${roles.gateway.id}";
+  rgw = top.self.nixosConfigurations.storage-a.config.system.services."ceph-${roles.storage.id}".idr.ceph.cluster.rgw;
   accessKey = "PYROSCOPEPROFILES001";
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the profile store role";
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the profile store role";
 
   config = lib.mkIf cfg.enable {
-    system.services.pyroscope = {
+    system.services."pyroscope-${meta.id}" = {
       imports =
         [
           top.inputs.idr.modules.service.pyroscope
-          s3.idr.mesh.peers.${meshId}.module
+          s3.idr.mesh.peers.${meta.pyroscopeId}.module
         ]
         ++ top.idr-lib.alloy.sinkModules {
-          service = "alloy";
+          service = "alloy-${roles.monitoring.id}";
           sink = "profiles";
-          id = pyroscopeGatewayId;
+          id = meta.pyroscopeGatewayId;
         } top.self.nixosConfigurations;
 
       idr.dataDirs.default = {
-        path = "/p1/pyroscope";
+        path = "/p1/pyroscope-${meta.id}";
         requiredMount = true;
       };
-      idr.mesh.id = meshId;
+      idr.mesh.id = meta.pyroscopeId;
       idr.pyroscope = {
-        gateway.id = pyroscopeGatewayId;
+        gateway.id = meta.pyroscopeGatewayId;
         replicas = {
           enable = true;
           psk = {sopsFile = ./profiles.enc.json; key = "replica-psk"; generate.wireguard.psk = true;};
@@ -54,7 +61,7 @@ in {
           storage = {
             backend = "s3";
             s3 = {
-              endpoint = "${s3.idr.mesh.id}.mesh:${toString s3.idr.ceph-rgw.port}";
+              endpoint = "${roles.gateway.s3Id}.mesh:${toString s3.idr.ceph-rgw.port}";
               insecure = true;
               bucket_lookup_type = "path-style";
               bucket_name = "profiles";
@@ -66,7 +73,7 @@ in {
         };
       };
     };
-    disko.devices.zpool.p1.datasets.pyroscope.type = "zfs_fs";
+    disko.devices.zpool.p1.datasets."pyroscope-${meta.id}".type = "zfs_fs";
   };
 }
 ```
@@ -76,9 +83,9 @@ Pyroscope user a key and ownership of the bucket. The profiles role imports
 the RADOS gateway's peer module for access.
 
 ```nix
-# In the storage role's config = lib.mkIf cfg.enable { ... }
-system.services.ceph.idr.ceph.cluster.rgw = {
-  endpoint = "http://b2b2b2b2b2b2.mesh";
+# In the storage role's ceph service
+idr.ceph.cluster.rgw = {
+  endpoint = "http://${top.self.idr.meta.roles.gateway.s3Id}.mesh";
   users.pyroscope = {
     display_name = "Pyroscope";
     keys.PYROSCOPEPROFILES001 = {sopsFile = ./profiles.enc.json; key = "s3"; generate.password.length = 40; rotate = null;};
@@ -86,14 +93,10 @@ system.services.ceph.idr.ceph.cluster.rgw = {
   buckets.profiles.owner = "pyroscope";
 };
 
-# In the RADOS gateway role's config = lib.mkIf cfg.enable { ... }
-system.services.s3 = {config, ...}: {
-  # ... RADOS gateway imports and Ceph client
-  idr.mesh.id = "b2b2b2b2b2b2";
-  idr.mesh.peers.aaaaaaaaaaaa = {
-    psk = {sopsFile = ./profiles.enc.json; key = "gateway-psk"; generate.wireguard.psk = true;};
-    inbound.rgw = {proto = "tcp"; inherit (config.idr.ceph-rgw) port;};
-  };
+# In the gateway role's s3 service, written as {config, ...}: { ... }
+idr.mesh.peers.${top.self.idr.meta.roles.profiles.pyroscopeId} = {
+  psk = {sopsFile = ./profiles.enc.json; key = "gateway-psk"; generate.wireguard.psk = true;};
+  inbound.rgw = {proto = "tcp"; inherit (config.idr.ceph-rgw) port;};
 };
 ```
 
@@ -110,11 +113,12 @@ list is recorded.
 To add ingestion, query and compaction capacity, start more VMs with
 the same configuration and fresh storage. They use the existing metastore.
 A voter that goes offline keeps its place. Before retiring a replica,
-compare its name with the voter list. For the service above, run these commands as root.
+compare its name with the voter list. For the service above, run these commands
+as root, with Pyroscope's mesh ID as `<id>`.
 
 ```console
-# cat /p1/pyroscope/instance-name.json
-# nsenter --target "$(systemctl show -P MainPID pyroscope.service)" --mount cat /run/idr-mesh/shared/aaaaaaaaaaaa/pyroscope-voters.json
+# cat /p1/pyroscope-<role-id>/instance-name.json
+# nsenter --target "$(systemctl show -P MainPID pyroscope-<role-id>.service)" --mount cat /run/idr-mesh/shared/<id>/pyroscope-voters.json
 ```
 
 If the name is absent from the voter list, stop the service and remove
@@ -128,30 +132,17 @@ missing vote. Mesh IP changes leave membership intact.
 
 ### Send and query profiles
 
-The collectors' role names the store as a sink and routes profiles to it.
+The [collectors' role](../alloy/README.md#a-collector-on-every-machine) names
+the store as a sink and routes profiles to it.
 
 ```nix
-# nix/role/monitoring/nixos-module.nix
-top: {config, lib, ...}: let
-  roleName = "monitoring-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
-in {
-  key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the collector role";
-
-  config = lib.mkIf cfg.enable {
-    system.services.alloy = {
-      imports = [top.inputs.idr.modules.service.alloy];
-      idr.mesh.id = "cccccccccccc";
-      idr.alloy.sinks.profiles = {
-        kind = "pyroscope";
-        id = "aaaaaaaaaaab";
-        psk = {sopsFile = ./pyroscope-psk.enc.json; key = "pyroscope"; generate.wireguard.psk = true;};
-      };
-      idr.alloy.routes = [{signals = ["profiles"]; to = ["profiles"];}];
-    };
-  };
-}
+# nix/role/monitoring/nixos-module.nix, in the alloy service
+idr.alloy.sinks.profiles = {
+  kind = "pyroscope";
+  id = top.self.idr.meta.roles.profiles.pyroscopeGatewayId;
+  psk = {sopsFile = ./pyroscope-psk.enc.json; key = "pyroscope"; generate.wireguard.psk = true;};
+};
+idr.alloy.routes = [{signals = ["profiles"]; to = ["profiles"];}];
 ```
 
 `sinkModules` evaluates the collector machines and opens Pyroscope's gateway
@@ -204,17 +195,17 @@ mesh, put Pyroscope and trusted clients in a private
 [network namespace](../network/README.md#place-a-service).
 
 ```nix
-# In the role on a machine with /persist
+# In the profiles role on a machine with /persist, in place of the config above
 config = lib.mkIf cfg.enable {
-  idr.network.namespaces.profiles = {};
-  system.services.pyroscope = {
+  idr.network.namespaces."profiles-${meta.id}" = {};
+  system.services."pyroscope-${meta.id}" = {
     imports = [top.inputs.idr.modules.service.pyroscope];
-    idr.network.join = "profiles";
-    idr.dataDirs.default = {path = "/persist/pyroscope"; requiredMount = "/persist";};
+    idr.network.join = "profiles-${meta.id}";
+    idr.dataDirs.default = {path = "/persist/pyroscope-${meta.id}"; requiredMount = "/persist";};
   };
 };
 ```
 
-Clients in `profiles` use `http://127.0.0.1:4040` with their tenant in
-`X-Scope-OrgID`. Anyone in the namespace can access every tenant and the admin
-port.
+Clients in `profiles-<role-id>` use `http://127.0.0.1:4040` with their tenant
+in `X-Scope-OrgID`. Anyone in the namespace can access every tenant and the
+admin port.

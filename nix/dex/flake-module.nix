@@ -1,4 +1,6 @@
 top: {lib, ...}: {
+  imports = top.idr-lib.importApplyAll top [./checks/service.nix];
+
   flake.modules.service.dex = lib.modules.importApply ./service-module.nix top;
 
   # Not in idr.packages: its version follows nixpkgs' dex-oidc.

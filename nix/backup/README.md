@@ -33,9 +33,10 @@ Holds keep snapshots available while an incremental transfer reads them.
 Add the source projects as flake inputs. In the backup server's role configuration:
 
 ```nix
+# nix/role/backup/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
 idr.backup.server = {
   enable = true;
-  dataset = "p1/backups";
+  dataset = "p1/backups-${meta.id}";
   nodes = [
     top.inputs.application.deploy.nodes.some-machine
   ];
@@ -84,7 +85,8 @@ keep machine-local state to avoid rebuilding it after each reboot.
 To exclude another existing dataset, set the property in Disko.
 
 ```nix
-disko.devices.zpool.p1.datasets.cache.options."syncoid:sync" = "false";
+# In the cache role, in disko.devices.zpool.p1.datasets."cache-${meta.id}"
+options."syncoid:sync" = "false";
 ```
 
 The generated layout excludes `p1/local/root` and `p1/local/nix` from local
@@ -93,7 +95,8 @@ snapshots, so exclude the dataset and its children from replication too
 unless you take snapshots another way.
 
 ```nix
-disko.devices.zpool.p1.datasets.cache.options = {
+# In the cache role, in disko.devices.zpool.p1.datasets."cache-${meta.id}"
+options = {
   "idr:snapshots" = "false";
   "syncoid:sync" = "false";
 };

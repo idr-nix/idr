@@ -1,4 +1,6 @@
 top: {lib, ...}: {
+  imports = top.idr-lib.importModules ./checks top;
+
   flake.modules.service = {
     kubernetes-drain = lib.modules.importApply ./service-module.nix top;
     kubernetes-drain-controller = lib.modules.importApply ./controller.nix top;

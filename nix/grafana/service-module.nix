@@ -30,10 +30,10 @@ top: {
   unit = config.systemd.unitName or (baseNameOf base);
   # The dynamic user and state directory, of at most 31 characters, as user
   # names are.
-  instance =
-    if builtins.match "[A-Za-z0-9_-]{1,23}" unit != null
-    then "grafana-${unit}"
-    else "grafana-${builtins.substring 0 16 (builtins.hashString "sha256" unit)}";
+  instance = top.idr-lib.boundedName {
+    prefix = "grafana-";
+    name = unit;
+  };
   state = "/var/lib/${instance}";
   credentials = "/run/credentials/${unit}.service";
 

@@ -1,4 +1,6 @@
 top: {lib, ...}: {
+  imports = top.idr-lib.importModules ./checks top;
+
   flake.modules.service.cilium-agent = lib.modules.importApply ./service-module.nix top;
   flake.modules.nixos.cilium = lib.modules.importApply ./nixos-module.nix top;
 

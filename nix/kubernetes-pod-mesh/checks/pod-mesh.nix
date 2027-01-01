@@ -17,8 +17,8 @@ top: {lib, ...}: let
 in {
   perSystem = {pkgs, ...}: let
     deployments = import ./fixtures/declaration.nix {
-      inherit lib pkgs;
-      inherit (top.idr-lib) kubernetesPodMesh;
+      inherit lib;
+      evaluate = import ../evaluate.nix {inherit top lib;} pkgs;
       mesh = top.self.modules.service.mesh;
     };
     parties = import ./fixtures/parties.nix {inherit lib;};
@@ -31,8 +31,28 @@ in {
       };
     };
   in {
-    checks.kubernetes-pod-mesh = pkgs.testers.runNixOSTest ({meshFixture, ...}: let
+    checks.kubernetes-pod-mesh = pkgs.testers.runNixOSTest ({
+      meshFixture,
+      config,
+      ...
+    }: let
       psk = meshFixture.secret "psk";
+      # What a worker of a system gets of the controller's declaration.
+      offered = system:
+        builtins.toJSON
+        (lib.evalModules {
+          class = "service";
+          specialArgs.systemdPackage = top.inputs.nixpkgs.legacyPackages.${system}.systemd;
+          modules = [
+            config.nodes.alpha.system.services.pod-mesh.idr.kubernetes-pod-mesh.declaration.workerModule
+            {
+              options.idr = {
+                kubernetes-node.podMesh = lib.mkOption {type = lib.types.raw;};
+                secrets-recipients = lib.mkOption {type = lib.types.listOf lib.types.raw;};
+              };
+            }
+          ];
+        }).config.idr.kubernetes-node.podMesh;
       deployed = name: {
         system.services.pod-mesh.idr.kubernetes-pod-mesh = {
           declaration = lib.mkForce deployments.${name}.module;
@@ -122,7 +142,10 @@ in {
           scheduler = kubernetes "kube-scheduler" ["--kubeconfig=/etc/scheduler" "--leader-elect=false"];
         };
       };
-      testScript = lib.concatMapStringsSep "\n" builtins.readFile [./cluster.py ./fixture.py ./pod_mesh.py];
+      # The check's own declaration builds nothing, so a worker of another
+      # system, which evaluates it again with its packages, gets the same.
+      testScript = assert lib.assertMsg (offered "aarch64-linux" == offered pkgs.stdenv.hostPlatform.system) "A worker of another system must get the same part of the controller's declaration.";
+        lib.concatMapStringsSep "\n" builtins.readFile [./cluster.py ./fixture.py ./pod_mesh.py];
     });
   };
 }

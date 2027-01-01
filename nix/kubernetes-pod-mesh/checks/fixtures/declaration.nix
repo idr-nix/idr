@@ -1,10 +1,10 @@
 # The declarations that the check deploys one after the other.
 {
   lib,
-  # `idr.lib.kubernetesPodMesh` and the mesh service module.
-  kubernetesPodMesh,
+  # Evaluates a declaration.
+  evaluate,
+  # The mesh service module.
   mesh,
-  pkgs,
 }: let
   base = {
     ipv6Prefix = "fdb4:cb46:0ef1";
@@ -82,7 +82,7 @@
   };
   deploy = changes: let
     module = {...}: {imports = [base] ++ changes;};
-    d = kubernetesPodMesh pkgs module;
+    d = evaluate module;
   in {
     inherit module;
     inherit (d) id infrastructure;

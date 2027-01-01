@@ -18,55 +18,55 @@ share a cluster and a machine.
 
 ### Install
 
-Share one declaration between the roles that run these services and keep only
-the matching assignments in each. See
-[Kubernetes on IDR](../../docs/kubernetes.md) for the services themselves.
+Declare KubeVirt in the [bootstrap service](../kubernetes-bootstrap/README.md)
+`initialize`. The drain controller `maintenance` and the publisher `publish`
+take their parts from there. As in the bootstrap guide, the machine `control`
+runs these services in the role `administration`. In the role `workers`,
 `pool` is a worker for guests, and `infra` is a worker for KubeVirt's
-controllers. As in the [bootstrap example](../kubernetes-bootstrap/README.md),
-`control` runs the publisher and drain controller.
+controllers. See [Kubernetes on IDR](../../docs/kubernetes.md) for the services
+themselves.
 
 ```nix
-top: {pkgs, ...}: let
-  control = top.self.nixosConfigurations.control.config.system.services;
-  drain = control.maintenance.idr.kubernetes-drain-controller;
-  kv = top.idr-lib.kubevirt pkgs {
-    guests.guests.hotplug = true;
-    spec.infra.nodePlacement.nodeSelector."idr.io.node-restriction.kubernetes.io/infra" = "enabled";
-  };
-in {
-  # On the machines of `pool`. Use kvm-intel for Intel processors.
-  boot.kernelModules = ["kvm-amd"];
+# In the `let` of the administration role, with control as in the bootstrap guide
+kv = control."initialize-${meta.id}".idr.kubevirt-cluster;
 
-  system.services = {
-    pool.imports = [top.inputs.idr.modules.service.kubevirt-worker];
-    infra = {
-      services.containerd.idr.containerd.images."k8s.io" = kv.images;
-      idr.kubernetes-drain.capabilities.infra = ["${pkgs.coreutils}/bin/echo" "enabled"];
-    };
-    initialize.idr.kubernetes-bootstrap = {
-      states.blue.bundle = control.publish.idr.kubernetes-state.bootstrap;
-      infrastructure = kv.infrastructure ++ drain.infrastructure;
-      grants = drain.resources;
-      isolation = drain.isolation;
-    };
-    maintenance.idr.kubernetes-drain-controller = {
-      inherit (kv) managedInfrastructure;
-      capabilities = kv.capabilities ++ ["infra"];
-      kubevirtNamespaces = builtins.attrNames kv.state.namespaces;
-    };
-  };
-}
+# In the initialize service, added to its imports
+imports = [top.inputs.idr.modules.service.kubevirt-cluster];
+idr.kubevirt-cluster = {
+  guests.guests.hotplug = true;
+  spec.infra.nodePlacement.nodeSelector."idr.io.node-restriction.kubernetes.io/infra" = "enabled";
+};
+
+# In the maintenance service
+idr.kubernetes-drain-controller = {
+  inherit (kv) managedInfrastructure;
+  capabilities = kv.capabilities ++ ["infra"];
+  kubevirtNamespaces = builtins.attrNames kv.state.namespaces;
+};
+```
+
+```nix
+# In the workers role, on the machines of `pool`. Use kvm-intel for Intel processors.
+boot.kernelModules = ["kvm-amd"];
+
+# In the pool service, added to its imports
+imports = [top.inputs.idr.modules.service.kubevirt-worker];
+
+# In the infra service
+services.containerd.idr.containerd.images."k8s.io" = top.inputs.idr.packages.${pkgs.stdenv.hostPlatform.system}.kubevirt-images.images;
+idr.kubernetes-drain.capabilities.infra = ["${pkgs.coreutils}/bin/echo" "enabled"];
 ```
 
 `kubevirt-worker` preloads KubeVirt's images, including the `virt-launcher`
 image that runs QEMU. Supply the guest OS separately for each virtual
 machine.
 
-Keep the other bootstrap grants and infrastructure. Put `kv.infrastructure`
-before `drain.infrastructure`, which installs the admission policy that a
-live migration by the drain controller needs. Bootstrap grants the controller
-rights in each guest namespace. [Declare them](#run-a-guest) in the publisher's
-state as above or create them in bootstrap's infrastructure.
+The module adds KubeVirt to bootstrap's `infrastructure`, after the add-ons.
+Keep the drain controller's `infrastructure` and `resources` in bootstrap, as
+in its guide. They hold the admission policy that a live migration by the
+controller needs, and the controller's rights in each guest namespace. [Declare
+these namespaces](#run-a-guest) in the publisher's state or create them in
+bootstrap's `infrastructure`.
 
 `spec` takes the fields of KubeVirt's own
 [KubeVirt resource](https://kubevirt.io/api-reference/). Its operator issues
@@ -154,20 +154,19 @@ import `state` of the KubeVirt declaration alongside the
 [add-ons' `state`](../kubernetes-addons/README.md#install) for Cilium.
 
 ```nix
-# In the role with `kv` and `addons`, on the machine of the publisher of blue
-system.services.publish.idr.kubernetes-state = {...}: {
-  imports = [addons.state kv.state];
-  bootstrapUser = "blue:bootstrap";
-  maintenance = "blue:drain";
-  namespaces.guests = {
-    publisherRules = [{
-      apiGroups = ["kubevirt.io"];
-      resources = ["virtualmachines"];
-      verbs = ["get" "create" "patch"];
-    }];
-    # The virtual machine and its Service
-    files = [./db.yaml];
-  };
+# In the publish service of blue, in its idr.kubernetes-state, with `kv` and
+# `addons` from the role
+imports = [addons.state kv.state];
+bootstrapUser = "blue:bootstrap";
+maintenance = "blue:drain";
+namespaces.guests = {
+  publisherRules = [{
+    apiGroups = ["kubevirt.io"];
+    resources = ["virtualmachines"];
+    verbs = ["get" "create" "patch"];
+  }];
+  # The virtual machine and its Service
+  files = [./db.yaml];
 };
 ```
 
@@ -200,8 +199,8 @@ template, set `nodeSelector."kubernetes.io/hostname"` to that worker and
 restart the guest there. On a worker with its own user namespace, the files
 have to belong to the worker's IDs. Add 107, the ID of the guest process, to
 the worker's root ID from
-`jq .ids.root.uid /run/idr-kubernetes-runtime/pool.json` and use the sum as
-owner and group.
+`jq .ids.root.uid /run/idr-kubernetes-runtime/pool-<role-id>.json` and use the
+sum as owner and group.
 
 For raw block volumes, enable them on a [worker with host
 isolation](../kubernetes-ceph-csi/README.md#raw-block-volumes) and add that
@@ -229,14 +228,15 @@ worker. All functions of its IOMMU group go to the same worker.
     driver = "vfio-pci";
     bindOnlyDevices = ["0000:41:00.1"];
   };
-  system.services.pool.idr.pci.devices.gpu = {};
+  system.services."pool-${top.self.idr.meta.roles.workers.id}".idr.pci.devices.gpu = {};
 }
 ```
 
 Name the device in `spec` of the KubeVirt declaration:
 
 ```nix
-spec.configuration = {
+# In the initialize service
+idr.kubevirt-cluster.spec.configuration = {
   developerConfiguration.featureGates = ["HostDevices"];
   permittedHostDevices.pciHostDevices = [
     {pciVendorSelector = "10de:2684"; resourceName = "example.com/gpu";}

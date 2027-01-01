@@ -210,12 +210,19 @@ The host needs the mesh and a kernel that supports
 [Ceph clients](../nix/ceph/README.md#clients). The mesh registry and Ceph
 must be available independently of this guest. In the storage role, give
 the host a client with access to the guest images in an existing RBD pool.
+Declare the client's mesh ID in the role's [metadata](mk-role.md#role-metadata).
 
 ```nix
-system.services.ceph.idr.ceph = {
+# nix/role/storage/flake-module.nix
+idr.meta.roles.storage.vmsId = "a1a1a1a1a1a1";
+```
+
+```nix
+# nix/role/storage/nixos-module.nix, in the ceph service
+idr.ceph = {
   cluster.rbd.rbd.namespaces.guests = {};
   clients.vms = {
-    meshId = "a1a1a1a1a1a1";
+    meshId = meta.vmsId;
     psk = {sopsFile = ./vms-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
     key = {sopsFile = ./vms.enc.json; key = "key";};
     caps = {
@@ -233,7 +240,7 @@ top: {...}: {
   idr.microvm.vms.worker = {
     machine = top.self.nixosConfigurations.worker;
     cephClient =
-      top.self.nixosConfigurations.storage-a.config.system.services.ceph.idr.ceph.clients.vms;
+      top.self.nixosConfigurations.storage-a.config.system.services."ceph-${top.self.idr.meta.roles.storage.id}".idr.ceph.clients.vms;
     disks.system.rbd = "rbd/guests/system";
   };
 }

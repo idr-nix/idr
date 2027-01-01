@@ -60,11 +60,11 @@ The previous high-water marks and manually recorded floors are lost.
 For a workload with
 [rolling restarts](../nix/mesh/README.md#health-checks-and-rolling-restarts),
 check the application and the host's rollout logs. Here the workload is
-`orders`.
+`orders`, whose unit is `orders-<role-id>`.
 
 ```sh
-idr-mesh status | jq '.workloads.orders | {ready, checks, roll, rollout}'
-journalctl -u orders.service -u idr-mesh-drain@orders.service \
+idr-mesh status | jq '.workloads["orders-<role-id>"] | {ready, checks, roll, rollout}'
+journalctl -u orders-<role-id>.service -u idr-mesh-drain@orders-<role-id>.service \
   -u idr-mesh-verify.service -u idr-mesh-roll-retry.service
 ```
 

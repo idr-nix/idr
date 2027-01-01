@@ -121,7 +121,7 @@ top: {lib, ...}: {
                   operator("nix flake update team")
                   operator("nix flake update team", "application")
                   operator("direnv exec . idr-mk-role some-role </dev/null", "application")
-                  role = "some-role-" + json.loads(operator("cat nix/role/some-role/meta.json", "application"))["id"]
+                  role = operator("nix eval --raw .#idr.meta.roles.some-role.name", "application")
                   operator(
                       "sed -i 's|groups = .*|groups = [\"host-test-machine-${machineId}\", \"role-" + role + "\"]|' team.toml",
                       "team-work",
@@ -129,10 +129,15 @@ top: {lib, ...}: {
                   publish("team-work", "Give the operator access to the application role")
                   operator("nix flake update team", "application")
                   operator("direnv exec . sops nix/role/some-role/secrets.enc.json", "application")
+                  # The cache takes a module of IDR through the application's idr input:
+                  # the machine evaluates it only if that input follows the project's.
                   role_config = (
                       r'/config = lib.mkIf cfg.enable {/a\    '
                       'environment.etc.role-message.text = "external role enabled"; '
-                      'idr.secrets.api-token = { sopsFile = ./secrets.enc.json; key = "api_token"; format = "json"; };'
+                      'idr.secrets.api-token = { sopsFile = ./secrets.enc.json; key = "api_token"; format = "json"; }; '
+                      'idr.network.namespaces."cache-''${meta.id}" = {}; '
+                      'system.services."cache-''${meta.id}" = { imports = [top.inputs.idr.modules.service.memcached]; '
+                      'idr.network.join = "cache-''${meta.id}"; };'
                   )
                   operator(
                       "sed -i " + shlex.quote(role_config) + " nix/role/some-role/nixos-module.nix",
@@ -142,7 +147,7 @@ top: {lib, ...}: {
 
               with subtest("add the application input, import its modules, and enable its role"):
                   operator(
-                      "sed -i '/^  inputs = {/a\\    application.url = \"git+ssh://git@github.com/myorg/application\";' flake.nix && "
+                      "sed -i '/^  inputs = {/a\\    application = {url = \"git+ssh://git@github.com/myorg/application\"; inputs.idr.follows = \"idr\";};' flake.nix && "
                       "sed -i 's|(builtins.attrValues top.inputs.self.modules.nixos)|"
                       "(builtins.attrValues top.inputs.self.modules.nixos) ++ "
                       "(builtins.attrValues top.inputs.application.modules.nixos)|' nix/machine/test-machine/configuration.nix && "
@@ -151,11 +156,14 @@ top: {lib, ...}: {
                   enabled = "nix eval --json .#nixosConfigurations.test-machine.config.idr.roles." + shlex.quote('"' + role + '"') + ".enable"
                   assert json.loads(operator(enabled)) is False
                   operator(
-                      "sed -i '/networking.hostName =/a\\      idr.roles.\"" + role
-                      + "\".enable = true;' nix/machine/test-machine/configuration.nix"
+                      "sed -i '/networking.hostName =/a\\      "
+                      "idr.roles.''${top.inputs.application.idr.meta.roles.some-role.name}.enable = true;' "
+                      "nix/machine/test-machine/configuration.nix"
                   )
                   assert json.loads(operator(enabled)) is True
                   assert operator("nix eval --raw .#nixosConfigurations.test-machine.config.environment.etc.role-message.text") == "external role enabled"
+                  cache = shlex.quote('"cache-' + role.rsplit("-", 1)[1] + '"')
+                  assert "memcached" in operator("nix eval --json .#nixosConfigurations.test-machine.config.systemd.services." + cache + ".serviceConfig.ExecStart")
                   assert_host_accesses([("old-host", False)], save_identity="old-host")
 
               with subtest("publish external machine membership and update both repository inputs"):

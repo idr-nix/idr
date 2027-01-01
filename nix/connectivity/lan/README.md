@@ -54,9 +54,8 @@ To resolve the names in an [application namespace](../../network/README.md),
 forward its queries for `lan.idr`.
 
 ```nix
-{
-  idr.network.namespaces.app.dns.zones."lan.idr".upstream = "physical";
-}
+# In the app role, in idr.network.namespaces."app-${meta.id}"
+dns.zones."lan.idr".upstream = "physical";
 ```
 
 ### Networks

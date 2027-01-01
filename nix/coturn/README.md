@@ -26,7 +26,8 @@ credentials. Point `turn.example.com` in public DNS at the public address
 of each gateway machine. In the `turn` role, declare a certificate for that
 name. Generate the TURN REST secret and mesh preshared key (PSK) in
 separate SOPS files. The gateway keeps overlapping keys for
-[REST credentials](#rotate-a-rest-secret).
+[REST credentials](#rotate-a-rest-secret). The roles declare their services'
+mesh IDs in their [metadata](../../docs/mk-role.md#role-metadata).
 See [roles](../../docs/mk-role.md) and [certificates](../idr/certs/README.md#use-a-certificate).
 
 Import `inputs.idr.modules.service.coturn` in the gateway service. For an
@@ -34,32 +35,39 @@ internet gateway, set `relay = "internet"`, omit `relayTo` and declare mesh
 peers only for services that use the gateway over the mesh.
 
 ```nix
+# nix/role/turn/flake-module.nix
+idr.meta.roles.turn.turnId = "aaaaaaaaaaaa";
+
+# nix/role/media/flake-module.nix
+idr.meta.roles.media.mediaId = "1e1e1e1e1e1e";
+```
+
+```nix
 # nix/role/turn/nixos-module.nix
 top: {config, lib, ...}: let
-  inherit (lib.importJSON ./meta.json) id;
-  roleName = "turn-${id}";
-  cfg = config.idr.roles.${roleName};
-  mediaId = "bbbbbbbbbbbb"; # Media mesh ID.
-  tlsKey = top.config.idr.secrets."tls-${id}";
+  meta = top.self.idr.meta.roles.turn;
+  cfg = config.idr.roles.${meta.name};
+  media = top.self.idr.meta.roles.media;
+  tlsKey = top.config.idr.secrets."tls-${meta.id}";
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName} = {
+  options.idr.roles.${meta.name} = {
     enable = lib.mkEnableOption "the TURN gateway";
     realm = lib.mkOption {type = lib.types.str; default = "turn.example.com";};
     listeningPort = lib.mkOption {type = lib.types.port; default = 3478;};
   };
 
   config = lib.mkIf cfg.enable {
-    system.services.turn = {config, ...}: {
+    system.services."turn-${meta.id}" = {config, ...}: {
       imports = [top.inputs.idr.modules.service.coturn];
-      idr.mesh.id = id;
-      idr.mesh.peers.${mediaId}.psk = {sopsFile = ./media-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+      idr.mesh.id = meta.turnId;
+      idr.mesh.peers.${media.mediaId}.psk = {sopsFile = ./media-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       idr.secrets.rest = {sopsFile = ./rest.enc.json; key = "rest"; generate.random.bytes = 32;};
       idr.secrets.chain.chainOf = tlsKey;
 
       idr.coturn = {
         relay = "mesh";
-        relayTo = [mediaId];
+        relayTo = [media.mediaId];
         public.sources = top.idr-lib.allNetworks;
         settings = {
           realm = cfg.realm;
@@ -77,54 +85,61 @@ in {
 }
 ```
 
-For each service in `relayTo`, declare its 12-digit lowercase hexadecimal
-mesh ID and PSK in the gateway's `idr.mesh.peers`. Leave the peer's `etcd`
-unset to use the gateway's cluster. In the media role, import the gateway's peer
-module to share the PSK. Set the media server's own
-`idr.mesh.peers.<gateway-id>.inbound` to the port or range it listens on.
-One UDP port is enough if the server uses it for all calls. Have it
-announce its mesh address and media port to clients in its ICE candidates.
+For each service in `relayTo`, declare its mesh ID and PSK in the gateway's
+`idr.mesh.peers`. Leave the peer's `etcd` unset to use the gateway's cluster.
+In the media role, import the gateway's peer module to share the PSK. Set
+the media server's own `idr.mesh.peers.<gateway-id>.inbound` to the port or
+range it listens on. One UDP port is enough if the server uses it for all
+calls. Have it announce its mesh address and media port to clients in its
+ICE candidates.
 
 ```nix
 # nix/role/media/nixos-module.nix
 top: {config, lib, ...}: let
-  inherit (lib.importJSON ./meta.json) id;
-  roleName = "media-${id}";
-  cfg = config.idr.roles.${roleName};
-  gatewayId = top.self.nixosConfigurations.turn-1.config.system.services.turn.idr.mesh.id;
+  meta = top.self.idr.meta.roles.media;
+  cfg = config.idr.roles.${meta.name};
+  turn = top.self.idr.meta.roles.turn;
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName} = {
+  options.idr.roles.${meta.name} = {
     enable = lib.mkEnableOption "the media server";
     mediaPort = lib.mkOption {type = lib.types.port; default = 50000;};
   };
 
   config = lib.mkIf cfg.enable {
-    system.services.media = {
+    system.services."media-${meta.id}" = {
       imports = [
-        top.self.nixosConfigurations.turn-1.config.system.services.turn.idr.mesh.peers.${id}.module
+        top.self.nixosConfigurations.turn-1.config.system.services."turn-${turn.id}".idr.mesh.peers.${meta.mediaId}.module
       ];
-      idr.mesh.id = id;
-      idr.mesh.peers.${gatewayId}.inbound.media = {proto = "udp"; port = cfg.mediaPort;};
+      idr.mesh.id = meta.mediaId;
+      idr.mesh.peers.${turn.turnId}.inbound.media = {proto = "udp"; port = cfg.mediaPort;};
       # Configure the media server here to listen on cfg.mediaPort.
     };
   };
 }
 ```
 
-Set `idr.roles."turn-<id>".enable` to `true` on `turn-1` and any replicas.
-Set `idr.roles."media-<id>".enable` to `true` on the media machine. Use the
-ID from each role's `meta.json`, including the media role's ID for `mediaId`.
+```nix
+# nix/machine/turn-1/configuration.nix, likewise any replicas
+idr.roles.${top.self.idr.meta.roles.turn.name}.enable = true;
+
+# nix/machine/media-1/configuration.nix
+idr.roles.${top.self.idr.meta.roles.media.name}.enable = true;
+```
 
 ### Private TURN over IPsec
 
 To relay media to a customer server, assign the TURN gateway an address in
 the server's IP family. Use the port rules from `turn`, the configured
-TURN service.
+private TURN service.
 [Configure the IPsec gateway](../ipsec/README.md#configure-the-ipsec-gateway)
 
 ```nix
-idr.ipsec.attachments."777777777777" = {
+# nix/role/private-turn/flake-module.nix
+idr.meta.roles.private-turn.privateTurnId = "777777777777";
+
+# In the IPsec gateway's service
+idr.ipsec.attachments.${top.self.idr.meta.roles.private-turn.privateTurnId} = {
   addresses = ["10.80.0.10"];
   inherit (turn.idr.coturn.ipsecRules) inbound outbound outboundLocal;
 };
@@ -135,10 +150,11 @@ gateway service, `ipsec`. Use customer networks reachable through the attachment
 `privatePeers`.
 
 ```nix
-system.services.turn = {config, ...}: {
+# In the private-turn role
+system.services."private-turn-${meta.id}" = {config, ...}: {
   imports = [
     top.inputs.idr.modules.service.coturn
-    ipsec.idr.ipsec.attachments."777777777777".module
+    ipsec.idr.ipsec.attachments.${meta.privateTurnId}.module
   ];
   idr.secrets.rest = {sopsFile = ./turn-rest.enc.json; key = "rest"; generate.random.bytes = 32; rotate = null;};
   idr.coturn = {
@@ -182,11 +198,11 @@ gateway, and nothing else. The [connectivity server](../connectivity/server/READ
 runs one like this beside NATS.
 
 ```nix
-# In config of nix/role/turn/nixos-module.nix
-idr.network.namespaces.turn = {};
-system.services.turn = {config, ...}: {
+# nix/role/turn/nixos-module.nix, in place of the turn service above
+idr.network.namespaces."turn-${meta.id}" = {};
+system.services."turn-${meta.id}" = {config, ...}: {
   imports = [top.inputs.idr.modules.service.coturn];
-  idr.network.join = "turn";
+  idr.network.join = "turn-${meta.id}";
   idr.secrets.alice = {sopsFile = ./turn.enc.json; key = "alice";};
   idr.coturn = {
     relay = "local";
@@ -208,9 +224,9 @@ source. This makes the application's machine a recipient of the same SOPS
 file and gives the service the same key.
 
 ```nix
-# In nix/role/app/nixos-module.nix
-system.services.app.idr.secrets.rest =
-  top.self.nixosConfigurations.turn-1.config.system.services.turn.idr.secrets.rest;
+# nix/role/app/nixos-module.nix, in the app service
+idr.secrets.rest =
+  top.self.nixosConfigurations.turn-1.config.system.services."turn-${top.self.idr.meta.roles.turn.id}".idr.secrets.rest;
 ```
 
 Read the secret at `config.idr.secrets.rest.path`. With the default
@@ -268,7 +284,8 @@ incoming traffic to the relay ports, replace the example prefix below
 with the public networks of your peers for each enabled transport.
 
 ```nix
-system.services.turn.idr.network.links.physical.publish = {
+# nix/role/turn/nixos-module.nix, in the turn service
+idr.network.links.physical.publish = {
   coturn-relay-udp.sources = ["192.0.2.0/24"];
   coturn-relay-tcp.sources = ["192.0.2.0/24"];
 };
@@ -311,7 +328,7 @@ For a static REST secret, keep the source in the TURN role and replace
 its `database.secrets` entry with a setting that takes the secret reference.
 
 ```nix
-# In system.services.turn in nix/role/turn/nixos-module.nix
+# nix/role/turn/nixos-module.nix, in the turn service, in place of its rest secret
 idr.secrets.rest = {sopsFile = ./rest.enc.json; key = "rest"; generate.random.bytes = 32; rotate = null;};
 idr.coturn.settings.static-auth-secret = config.idr.secrets.rest;
 ```
@@ -327,10 +344,10 @@ When an application such as ACME renews a
 the gateway updates the copy and coturn rereads it while serving allocations.
 
 ```nix
-# In system.services.turn in nix/role/turn/nixos-module.nix
+# nix/role/turn/nixos-module.nix, in the turn service, in place of its cert and pkey
 idr.secrets = {
-  turn-cert = {path = "/var/lib/acme/turn.example.com/fullchain.pem"; group = "turn-tls";};
-  turn-key = {path = "/var/lib/acme/turn.example.com/key.pem"; group = "turn-tls";};
+  turn-cert = {path = "/var/lib/acme/turn.example.com/fullchain.pem"; group = "turn-tls-${meta.id}";};
+  turn-key = {path = "/var/lib/acme/turn.example.com/key.pem"; group = "turn-tls-${meta.id}";};
 };
 idr.coturn.settings = {
   cert = config.idr.secrets.turn-cert;
@@ -342,8 +359,8 @@ Give the certificate that group in the role's NixOS configuration:
 
 ```nix
 # In config of nix/role/turn/nixos-module.nix
-users.groups.turn-tls = {};
-security.acme.certs."turn.example.com".group = "turn-tls";
+users.groups."turn-tls-${meta.id}" = {};
+security.acme.certs."turn.example.com".group = "turn-tls-${meta.id}";
 ```
 
 The gateway exports coturn's metrics from every generation through its
@@ -366,17 +383,16 @@ For a separately managed database, leave `database = null` and set the
 connection in `settings`. For PostgreSQL, give the password in
 `userdbPassword`, which the gateway adds to the connection string. The
 gateway reaches the database only as a [mesh peer](../mesh/README.md):
-declare the database's service, here with the mesh ID `postgresId`, under
-the host name of the connection string, and let that service accept the
-gateway on its port.
+declare the database's service, here `postgres`, under the host name of the
+connection string, and let that service accept the gateway on its port.
 
 ```nix
-# In system.services.turn in nix/role/turn/nixos-module.nix
+# nix/role/turn/nixos-module.nix, in the turn service
 idr.coturn = {
   settings.psql-userdb = "host=postgres.internal.example.com dbname=coturn user=coturn sslmode=verify-full sslrootcert=system";
   userdbPassword = {sopsFile = ./turn.enc.json; key = "postgres";};
 };
-idr.mesh.peers.${postgresId} = {
+idr.mesh.peers.${top.self.idr.meta.roles.postgres.postgresId} = {
   psk = {sopsFile = ./turn.enc.json; key = "postgres-psk";};
   names = ["postgres.internal.example.com"];
 };
@@ -439,13 +455,13 @@ allocations on that instance.
 
 ### Monitoring
 
-On the gateway machine, `/run/idr-coturn-<service>/status.json` shows the
+On the gateway machine, `/run/idr-coturn-<unit>/status.json` shows the
 addresses, each generation's state and allocation count, and any problem
 applying the configuration. A `null` allocation count means unavailable.
 
 The same directory holds `metrics.prom`. On a machine with a
 [telemetry collector](../telemetry/README.md), these are metrics of the
-service's source. Every series has a `gateway` label with the service name.
+service's source. Every series has a `gateway` label with the unit's name.
 Coturn's own series also have `slot` and `state` labels.
 For relay capacity, sum `turn_total_allocations` across generations on each
 instance and compare it with the size of its relay range.

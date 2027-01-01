@@ -1,4 +1,7 @@
-_: {lib, ...}: {
+top: {lib, ...}: {
+  imports = top.idr-lib.importModules ./checks top;
+
+  flake.modules.service.kubernetes-addons = lib.modules.importApply ./service-module.nix top;
   perSystem = {pkgs, ...}: {
     idr.packages.kubernetes-addons = {
       package = pkgs.callPackage ./package.nix {};

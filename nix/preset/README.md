@@ -143,23 +143,25 @@ The preset already preserves `/etc/machine-id`, `/var/log`, `/var/lib/nixos`,
 `/var/lib/systemd/coredump`, and `/var/lib/containers`. Managed SSH host keys are
 stored directly under `/persist/etc/ssh`; see [key rotation](../../docs/key-rotation.md).
 
-Add persistence entries for application data. For example, if a service runs as
-`my-app` and stores data in `/var/lib/my-app`:
+Add persistence entries for application data. For example, if the service of a
+[role](../../docs/mk-role.md#role-metadata) runs as `my-app-<role-id>` and
+stores data in `/var/lib/my-app-<role-id>`:
 
 ```nix
+# nix/role/my-app/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
 environment.persistence."/persist".directories = [
   {
-    directory = "/var/lib/my-app";
-    user = "my-app";
-    group = "my-app";
+    directory = "/var/lib/my-app-${meta.id}";
+    user = "my-app-${meta.id}";
+    group = "my-app-${meta.id}";
     mode = "0700";
   }
 ];
 ```
 
-The service must define the `my-app` user and group. To use a persistence
-directory other than `/persist`, set `idr.preset.impermanence.persistDir` and
-configure its filesystem too.
+The service must define the `my-app-<role-id>` user and group. To use a
+persistence directory other than `/persist`, set
+`idr.preset.impermanence.persistDir` and configure its filesystem too.
 
 For a custom ZFS layout, set `idr.preset.impermanence.rootDataset` to the
 dataset mounted at `/`. Mount `/nix` and the persistence directory on other
@@ -207,33 +209,38 @@ For example, this adds a container serving a page at `http://127.0.0.1:8080` on
 the host:
 
 ```nix
-containers.example.config = {pkgs, ...}: {
-  system.stateVersion = "26.11";
-  services.nginx = {
-    enable = true;
-    virtualHosts.localhost = {
-      listen = [
-        {
-          addr = "127.0.0.1";
-          port = 8080;
-        }
-      ];
-      root = pkgs.writeTextDir "index.html" "Hello from a container";
+# nix/role/my-app/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+containers."app-${meta.id}" = {
+  config = {pkgs, ...}: {
+    system.stateVersion = "26.11";
+    services.nginx = {
+      enable = true;
+      virtualHosts.localhost = {
+        listen = [
+          {
+            addr = "127.0.0.1";
+            port = 8080;
+          }
+        ];
+        root = pkgs.writeTextDir "index.html" "Hello from a container";
+      };
     };
   };
 };
 ```
 
 Use `bindMounts` to expose the host's dataset at the path the container
-uses. With the generated `p1` pool, ZFS mounts `p1/my-app` at `/p1/my-app`
-on the host. This declaration makes it writable at `/var/lib/my-app`
-inside the container.
+uses. With the generated `p1` pool, ZFS mounts `p1/my-app-<role-id>` at
+`/p1/my-app-<role-id>` on the host. This declaration makes it writable at
+`/var/lib/my-app` inside the container.
 
 ```nix
-disko.devices.zpool.p1.datasets.my-app.type = "zfs_fs";
+# nix/role/my-app/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+disko.devices.zpool.p1.datasets."my-app-${meta.id}".type = "zfs_fs";
 
-containers.example.bindMounts."/var/lib/my-app" = {
-  hostPath = "/p1/my-app";
+# In the container above
+bindMounts."/var/lib/my-app" = {
+  hostPath = "/p1/my-app-${meta.id}";
   isReadOnly = false;
 };
 ```

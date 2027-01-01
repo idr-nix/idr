@@ -11,34 +11,41 @@ Enable the same role on two machines. A [mesh singleton](../mesh/README.md#a-sin
 runs one scheduler and sender at a time. Both candidates use the same
 database on a [PostgreSQL cluster](../postgresql/README.md#high-availability),
 one S3 bucket for uploads and a [KumoMTA gateway](../kumomta/README.md#applications)
-for delivery. Use the newsletter role's mesh ID for `newsId`.
+for delivery. The `news` role declares its mesh ID in its
+[metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-# In the database role
-system.services.db.idr.postgresql.clients.news = {
-  meshId = newsId;
+# nix/role/news/flake-module.nix
+idr.meta.roles.news.newsId = "555555555555";
+```
+
+```nix
+# In the db service
+idr.postgresql.clients.news = {
+  meshId = top.self.idr.meta.roles.news.newsId;
   psk = {sopsFile = ./news-db.enc.json; key = "psk"; generate.wireguard.psk = true;};
 };
 
-# In the mail role
-system.services.mail.idr.kumomta.clients.news = {
-  meshId = newsId;
+# In the mail service
+idr.kumomta.clients.news = {
+  meshId = top.self.idr.meta.roles.news.newsId;
   psk = {sopsFile = ./news-mail.enc.json; key = "psk"; generate.wireguard.psk = true;};
   senders = ["news@example.com"];
 };
 ```
 
 Use split DNS for `news.example.com`. Public DNS points to the subscriber
-[ingress](../envoy/README.md#gateways) with mesh ID `edgeId`. Office DNS
-points to the staff ingress with mesh ID `officeId`. Both serve that name over HTTPS.
+[ingress](../envoy/README.md#gateways) of the `ingress` role. Office DNS
+points to the staff ingress of the `office-ingress` role. Both serve that
+name over HTTPS.
 The staff gateway also forwards TLS to `objects.example.com:443`, here at
 `192.0.2.21`.
 
 ```nix
-# In the newsletter role
-system.services.news = {config, ...}: let
-  db = top.self.nixosConfigurations.db1.config.system.services.db;
-  mail = top.self.nixosConfigurations.mail1.config.system.services.mail;
+# In the news role
+system.services."news-${meta.id}" = {config, ...}: let
+  db = top.self.nixosConfigurations.db1.config.system.services."db-${top.self.idr.meta.roles.db.id}";
+  mail = top.self.nixosConfigurations.mail1.config.system.services."mail-${top.self.idr.meta.roles.mail.id}";
   smtp = config.idr.kumomta-client.news;
 in {
   imports = [
@@ -46,16 +53,16 @@ in {
     db.idr.postgresql.clients.news.module
     mail.idr.kumomta.clients.news.module
   ];
-  idr.mesh = {id = newsId; singleton.enable = true;};
+  idr.mesh = {id = meta.newsId; singleton.enable = true;};
   idr.secrets.uploads = {sopsFile = ./uploads.enc.json; key = "secret";};
   idr.envoy.gateways = {
     public = {
-      id = edgeId;
+      id = top.self.idr.meta.roles.ingress.ingressId;
       psk = {sopsFile = ./edge.enc.json; key = "psk"; generate.wireguard.psk = true;};
       ingress.tlsListeners = ["https"];
     };
     office = {
-      id = officeId;
+      id = top.self.idr.meta.roles.office-ingress.ingressId;
       psk = {sopsFile = ./office.enc.json; key = "psk"; generate.wireguard.psk = true;};
       ingress.tlsListeners = ["https"];
       egress.hosts = ["objects.example.com:443"];
@@ -101,22 +108,24 @@ in {
     };
   };
 };
+```
 
-# In the public ingress role
-system.services.ingress.imports = [
-  top.self.nixosConfigurations.news1.config.system.services.news.idr.envoy.gateways.public.module
+```nix
+# In the ingress service of the ingress role
+imports = [
+  top.self.nixosConfigurations.news1.config.system.services."news-${top.self.idr.meta.roles.news.id}".idr.envoy.gateways.public.module
 ];
+```
 
-# In the office ingress role
-system.services.ingress = {
-  imports = [
-    top.self.nixosConfigurations.news1.config.system.services.news.idr.envoy.gateways.office.module
-  ];
-  idr.network = {
-    dns.upstream = "physical";
-    links.physical.routes = top.idr-lib.uplinkRoutes {
-      uploads = {proto = "tcp"; port = 443; destinations = ["192.0.2.21/32"];};
-    };
+```nix
+# In the ingress service of the office-ingress role
+imports = [
+  top.self.nixosConfigurations.news1.config.system.services."news-${top.self.idr.meta.roles.news.id}".idr.envoy.gateways.office.module
+];
+idr.network = {
+  dns.upstream = "physical";
+  links.physical.routes = top.idr-lib.uplinkRoutes {
+    uploads = {proto = "tcp"; port = 443; destinations = ["192.0.2.21/32"];};
   };
 };
 ```
@@ -152,8 +161,8 @@ named `manager` in the dashboard. Give its role `lists:get_all`,
 Save the token shown once in SOPS.
 
 ```nix
-# In the newsletter role
-system.services.news.idr.listmonk.provision = {
+# In the news service
+idr.listmonk.provision = {
   username = "manager";
   token = {sopsFile = ./news.enc.json; key = "api-token";};
   lists.weekly = {
@@ -187,34 +196,32 @@ and assign roles before sign-in. This example serves [Authelia](../authelia/READ
 through the office ingress.
 
 ```nix
-# In the newsletter role
-system.services.news = {config, ...}: {
-  idr.mesh.peers.${officeId}.names = ["auth.example.com"];
-  idr.secrets.oidc = {
-    sopsFile = ./oidc.enc.json;
-    key = "client";
-    generate.password.length = 72;
-    rotate = null;
-  };
-  idr.listmonk.settings."security.oidc" = {
-    enabled = true;
-    provider_url = "https://auth.example.com";
-    provider_name = "Authelia";
-    client_id = "newsletter";
-    client_secret = config.idr.secrets.oidc;
-    auto_create_users = false;
-  };
+# In the news service
+idr.mesh.peers.${top.self.idr.meta.roles.office-ingress.ingressId}.names = ["auth.example.com"];
+idr.secrets.oidc = {
+  sopsFile = ./oidc.enc.json;
+  key = "client";
+  generate.password.length = 72;
+  rotate = null;
+};
+idr.listmonk.settings."security.oidc" = {
+  enabled = true;
+  provider_url = "https://auth.example.com";
+  provider_name = "Authelia";
+  client_id = "newsletter";
+  client_secret = config.idr.secrets.oidc;
+  auto_create_users = false;
 };
 
-# In the office ingress role
-system.services.ingress.idr.mesh.peers.${newsId}.inbound.https = {
+# In the ingress service of the office-ingress role
+idr.mesh.peers.${top.self.idr.meta.roles.news.newsId}.inbound.https = {
   proto = "tcp";
   port = 443;
 };
 
-# In the authentication role
-system.services.auth.idr.authelia.settings.identity_providers.oidc.clients = let
-  news = top.self.nixosConfigurations.news1.config.system.services.news;
+# In the auth service
+idr.authelia.settings.identity_providers.oidc.clients = let
+  news = top.self.nixosConfigurations.news1.config.system.services."news-${top.self.idr.meta.roles.news.id}";
 in [
   (news.idr.listmonk.oidc.autheliaClient // {
     client_secret = {sopsFile = ./clients.enc.json; key = "newsletter-digest";};
@@ -236,12 +243,12 @@ and a [local proxy](../network/README.md#proxy-individual-sockets) gives
 access to an existing PostgreSQL database at `db.internal`.
 
 ```nix
-# In the standalone newsletter role
-idr.network.namespaces.news = {};
-system.services.news = {
+# In the news role of the standalone server
+idr.network.namespaces."news-${meta.id}" = {};
+system.services."news-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.listmonk];
-  idr.network.join = "news";
-  idr.dataDirs.default = {path = "/persist/news"; requiredMount = "/persist";};
+  idr.network.join = "news-${meta.id}";
+  idr.dataDirs.default = {path = "/persist/news-${meta.id}"; requiredMount = "/persist";};
   idr.listmonk = {
     config.db = {
       host = "db.internal";
@@ -256,7 +263,7 @@ system.services.news = {
 };
 ```
 
-Keep `/persist/news/data/uploads` with the database. For a new database
+Keep `/persist/news-<role-id>/data/uploads` with the database. For a new database
 add the initial `admin` from the first example and set up delivery before
 accepting sign-ups. To use an external PostgreSQL primary in the mesh
 example, replace the client import and `postgresqlClient` with `config.db`
@@ -277,14 +284,14 @@ keys keep their database values. Use `staticDir` for custom assets and
 email templates, `i18nDir` for translations. Protect database backups as
 secrets. Deploy between campaigns. Reloading settings briefly interrupts
 serving. Credential changes can restart the server. Check
-`journalctl -u news` on the active machine after deployment. If a
+`journalctl -u news-<role-id>` on the active machine after deployment. If a
 running campaign prevented a reload, pause it or wait for completion,
-then run `systemctl reload news`.
+then run `systemctl reload news-<role-id>`.
 
 Add or replace a standby by deploying the same role with access to the
 database and uploads. To retire a candidate stop
-`idr-mesh-netns@news.service` on it and confirm
-`idr-mesh-active@news.target` is active on the new owner before removing
+`idr-mesh-netns@news-<role-id>.service` on it and confirm
+`idr-mesh-active@news-<role-id>.target` is active on the new owner before removing
 the old role. Allow a brief interruption at takeover. Check delivery
 logs before retrying interrupted sends. listmonk resumes running campaigns
 from PostgreSQL. A crash can leave messages in the last batch unsent.

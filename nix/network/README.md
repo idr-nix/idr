@@ -8,18 +8,17 @@ container. In a container with IPv6, set `idr.network.enable = true`.
 
 ### Place a service
 
-Set the placement of an existing modular service in its role.
+Set the placement of a modular service in its role.
 
 ```nix
-{
-  idr.network.namespaces.jobs = {};
-  system.services = {
-    local.idr.network.placement = "root";
-    uplink.idr.network.placement = "physical";
-    worker.idr.network.join = "jobs";
-    monitor.idr.network.join = "jobs";
-  };
-}
+# nix/role/jobs/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+idr.network.namespaces."jobs-${meta.id}" = {};
+system.services = {
+  "local-${meta.id}".idr.network.placement = "root";
+  "uplink-${meta.id}".idr.network.placement = "physical";
+  "worker-${meta.id}".idr.network.join = "jobs-${meta.id}";
+  "monitor-${meta.id}".idr.network.join = "jobs-${meta.id}";
+};
 ```
 
 `root` is the machine's initial namespace. `physical` contains the uplinks.
@@ -37,59 +36,62 @@ namespace name from `idr.network.namespace`.
 ### Connect two namespaces
 
 On the receiver, give the other namespace the ports it may reach. One end
-can declare the link for both. This example lets workers connect to storage.
-Storage can reply. It needs a grant on `jobs` to start a connection there.
+can declare the link for both. This example lets workers connect to the
+storage namespace of the archive role. Storage can reply. It needs a grant
+on the jobs namespace to start a connection there.
 
 ```nix
-{
-  idr.network.namespaces.storage.links.jobs.inbound = {
-    api = {proto = "tcp"; port = 9080; localAddresses = ["192.0.2.8"];};
-    media = {proto = "udp"; port = {from = 8100; to = 8109;};};
-  };
-  system.services.worker.idr.network = {
-    join = "jobs";
-    links.storage = {
-      names = ["assets.example.com"];
-      ipv4.enable = true;
-    };
-  };
-}
+# nix/role/jobs/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+# Here archive is top.self.idr.meta.roles.archive.
+idr.network.namespaces."storage-${archive.id}".links."jobs-${meta.id}".inbound = {
+  api = {proto = "tcp"; port = 9080; localAddresses = ["192.0.2.8"];};
+  media = {proto = "udp"; port = {from = 8100; to = 8109;};};
+};
+```
+
+```nix
+# In the worker service, which joins the jobs namespace, with archive as above
+idr.network.links."storage-${archive.id}" = {
+  names = ["assets.example.com"];
+  ipv4.enable = true;
+};
 ```
 
 Entries in `inbound`, `routes`, `publish`, `proxies` and `natSources` have
 names. Modules that set the same name on the same service and link
 configure one entry. To disable an imported entry, set its `enable` to
-`false`, for example
-`idr.network.namespaces.storage.links.jobs.inbound.media.enable = false;`.
+`false`, for example `inbound.media.enable = false;` on the same link.
 
-The worker can use `assets.example.com` or `storage.link.idr`. A namespace
-name that fits in one DNS label gets this second name automatically.
-The key after `links` always names a namespace. A local link and a
-[mesh peer](../mesh/README.md#links) grant access independently.
+The worker can use `assets.example.com` or `storage-<role-id>.link.idr`, with
+the ID of the archive role. A namespace name that fits in one DNS label gets
+this second name automatically. The key after `links` always names a
+namespace. A local link and a [mesh peer](../mesh/README.md#links) grant
+access independently.
 
-With `localAddresses`, a process in `jobs` can also use the same port at
-`192.0.2.8`, for example when that address belongs to a separate uplink.
-The client needs a route to the address. IDR redirects only local connections
-and storage sees the client's namespace address. Use a [socket proxy](#proxy-individual-sockets)
-for IPv6 loopback (`::1`).
+With `localAddresses`, a process in the jobs namespace can also use the same
+port at `192.0.2.8`, for example when that address belongs to a separate
+uplink. The client needs a route to the address. IDR redirects only local
+connections and storage sees the client's namespace address. Use a
+[socket proxy](#proxy-individual-sockets) for IPv6 loopback (`::1`).
 
 Each namespace has a stable local IPv6 address. Request IPv4 at either
 end, or on the namespace for all its links. An IPv4 route or publication
 also enables IPv4. Read the peer address in a service with
-`config.idr.network.links.storage.ipv6.peerAddress` or
+`config.idr.network.links.<namespace>.ipv6.peerAddress` or
 `ipv4.peerAddress`. The IPv4 value is `null` on an IPv6-only link, even if
 the peer uses IPv4 on another link. On the machine, read the namespace
-addresses from `config.idr.network.addresses.storage.ipv6` and `.ipv4`.
+addresses from `config.idr.network.addresses.<namespace>.ipv6` and `.ipv4`.
 
 If a local prefix overlaps an existing network, choose another on that
 machine. An explicit address takes precedence over the generated address.
 
 ```nix
-{
+# nix/machine/<name>/configuration.nix
+top: {...}: {
   idr.network = {
     addressing.ipv6Prefix = "fdcd:4075:971a::/64";
     addressing.ipv4Prefix = "10.204.0.0/16";
-    namespaces.storage.ipv4.address = "10.204.2.7";
+    namespaces."storage-${top.self.idr.meta.roles.archive.id}".ipv4.address = "10.204.2.7";
   };
 }
 ```
@@ -101,15 +103,14 @@ traffic outside the machine. For example, let an HTTPS gateway reach its
 upstreams through the uplink.
 
 ```nix
-top: {...}: {
-  system.services.egress.idr.network = {
-    dns.upstream = "physical";
-    links.physical.routes = top.idr-lib.uplinkRoutes {
-      https = {proto = "tcp"; port = 443;};
-      mirror = {proto = "tcp"; port = 8443; destinations = ["192.0.2.0/24"]; interface = "eth1";};
-    };
+# nix/role/egress/nixos-module.nix, in the egress service
+idr.network = {
+  dns.upstream = "physical";
+  links.physical.routes = top.idr-lib.uplinkRoutes {
+    https = {proto = "tcp"; port = 443;};
+    mirror = {proto = "tcp"; port = 8443; destinations = ["192.0.2.0/24"]; interface = "eth1";};
   };
-}
+};
 ```
 
 `uplinkRoutes` defaults to `masquerade = true` to use the outgoing
@@ -118,12 +119,11 @@ Set `destinations` to restrict a route. For a routed network with a return
 path, give `routes` directly.
 
 ```nix
-{
-  idr.network.namespaces.jobs.links.router.routes.office = {
-    destinations = ["10.17.0.0/16"];
-    priority = 500;
-  };
-}
+# nix/role/jobs/nixos-module.nix, in idr.network.namespaces."jobs-${meta.id}"
+links."router-${top.self.idr.meta.roles.router.id}".routes.office = {
+  destinations = ["10.17.0.0/16"];
+  priority = 500;
+};
 ```
 
 Routes and publications through `root` need the nftables firewall with
@@ -170,23 +170,22 @@ connects to `192.0.2.10:8443` on `eth1` in `physical`. It receives UDP
 on the original ports.
 
 ```nix
-{
-  system.services.ingress.idr.network.links.physical.publish = {
-    https = {
-      proto = "tcp";
-      address = "192.0.2.10";
-      interface = "eth1";
-      sources = ["198.51.100.0/24"];
-      port = 8443;
-      targetPort = 443;
-    };
-    media = {
-      proto = "udp";
-      port = {from = 50000; to = 50100;};
-      sources = ["0.0.0.0/0" "::/0"];
-    };
+# nix/role/ingress/nixos-module.nix, in the ingress service
+idr.network.links.physical.publish = {
+  https = {
+    proto = "tcp";
+    address = "192.0.2.10";
+    interface = "eth1";
+    sources = ["198.51.100.0/24"];
+    port = 8443;
+    targetPort = 443;
   };
-}
+  media = {
+    proto = "udp";
+    port = {from = 50000; to = 50100;};
+    sources = ["0.0.0.0/0" "::/0"];
+  };
+};
 ```
 
 Each enabled publication needs at least one address or network in `sources`.
@@ -199,12 +198,11 @@ An ordinary assignment replaces a `lib.mkDefault` list. If a module supplies
 the example above, use `lib.mkForce` to replace its HTTPS sources.
 
 ```nix
-{lib, ...}: {
-  system.services.ingress.idr.network.links.physical.publish = {
-    https.sources = lib.mkForce ["192.0.2.44"];
-    media.enable = false;
-  };
-}
+# nix/role/ingress/nixos-module.nix, in the ingress service
+idr.network.links.physical.publish = {
+  https.sources = lib.mkForce ["192.0.2.44"];
+  media.enable = false;
+};
 ```
 
 The receiver sees the client address. Replies use the same link unless you set
@@ -238,20 +236,20 @@ their own, such as Envoy's forward proxy, KumoMTA and the SIP gateway, use
 or for a single DNS suffix.
 
 ```nix
-{
-  idr.network.namespaces.jobs.dns = {
-    upstream = "physical";
-    zones."internal.example.com" = {
-      upstream = "router";
-      nameservers = ["10.17.0.53"];
-    };
+# nix/role/jobs/nixos-module.nix, in idr.network.namespaces."jobs-${meta.id}"
+dns = {
+  upstream = "physical";
+  zones."internal.example.com" = {
+    upstream = "router-${top.self.idr.meta.roles.router.id}";
+    nameservers = ["10.17.0.53"];
   };
-  system.services.worker = {config, ...}: {
-    idr.network.join = "jobs";
-    idr.network.onResolversChange = "reload";
-    systemd.service.environment.DNS_SERVER = config.idr.network.resolver;
-  };
-}
+};
+```
+
+```nix
+# In the worker service, written as {config, ...}: { ... }
+idr.network.onResolversChange = "reload";
+systemd.service.environment.DNS_SERVER = config.idr.network.resolver;
 ```
 
 An upstream uses that namespace's resolver. The one in `physical` queries the
@@ -292,23 +290,22 @@ can restart private services.
 
 A proxy listens in one namespace and connects from the other. The target
 sees the proxy as its client. A proxy alone gives neither side an IP route
-to the other. The following listeners are in `jobs`.
+to the other. The following listeners are in the jobs namespace.
 
 ```nix
-{
-  idr.network.namespaces.jobs.links.storage.proxies = {
-    admin = {listen = "127.0.0.1:9999"; target = "[::1]:9080";};
-    events = {proto = "udp"; listen = "127.0.0.1:9053"; target = "127.0.0.1:9054";};
-    socket = {listen = "/run/jobs/storage.sock"; listenGroup = "workers"; target = "127.0.0.1:9080";};
-    files = {host = "files.example.com"; port = 443;};
-  };
-}
+# nix/role/jobs/nixos-module.nix, in idr.network.namespaces."jobs-${meta.id}"
+links."storage-${top.self.idr.meta.roles.archive.id}".proxies = {
+  admin = {listen = "127.0.0.1:9999"; target = "[::1]:9080";};
+  events = {proto = "udp"; listen = "127.0.0.1:9053"; target = "127.0.0.1:9054";};
+  socket = {listen = "/run/jobs-${meta.id}/storage.sock"; listenGroup = "workers-${meta.id}"; target = "127.0.0.1:9080";};
+  files = {host = "files.example.com"; port = 443;};
+};
 ```
 
 Use `listenOnPeer = true` to reverse the direction. A stream endpoint
 can be a Unix socket. Network namespaces share socket paths. Only root
-can use a Unix listener unless you set `listenGroup`. Give the proxy
-`targetGroup` for a protected Unix destination.
+can use a Unix listener unless you set `listenGroup` to a group of the
+machine. Give the proxy `targetGroup` for a protected Unix destination.
 
 With `host` and `port`, applications use the original name, port and TLS
 settings. IDR maps the name to loopback in the caller and resolves it
@@ -324,30 +321,36 @@ Assign a dedicated NIC by MAC address in the machine configuration.
 For a virtual interface, name its parent on the uplink side.
 
 ```nix
-{
-  idr.network.interfaces = {
-    data = {
-      namespace = "storage";
-      match.macAddress = "02:00:00:00:00:01";
-      addresses = ["10.17.0.4/24"];
-    };
-    backup = {
-      namespace = "storage";
-      kind = "macvlan";
-      parent = "eth1";
-      required = false;
-    };
+# nix/machine/<name>/configuration.nix
+# Here storage is "storage-${top.self.idr.meta.roles.archive.id}".
+idr.network.interfaces = {
+  data = {
+    namespace = storage;
+    match.macAddress = "02:00:00:00:00:01";
+    addresses = ["10.17.0.4/24"];
   };
-  idr.network.namespaces.storage.firewall.uplinkInput = ''iifname "data" tcp dport 9080 accept'';
-  idr.network.namespaces.storage.networkd.networks."20-backup" = {
+  backup = {
+    namespace = storage;
+    kind = "macvlan";
+    parent = "eth1";
+    required = false;
+  };
+};
+idr.network.namespaces.${storage} = {
+  firewall.uplinkInput = ''iifname "data" tcp dport 9080 accept'';
+  networkd.networks."20-backup" = {
     matchConfig.Name = "backup";
     networkConfig.DHCP = "yes";
   };
-  system.services.archive.idr.network = {
-    join = "storage";
-    interfaces.backup.required = true;
-  };
-}
+};
+```
+
+```nix
+# nix/role/archive/nixos-module.nix, in the archive service
+idr.network = {
+  join = "storage-${meta.id}";
+  interfaces.backup.required = true;
+};
 ```
 
 A dedicated device moves into the namespace. When you release it, IDR
@@ -385,13 +388,14 @@ To register another interface, name the namespace holding the interface
 and the one where WireGuard opened its UDP socket.
 
 ```nix
-{
+# nix/machine/<name>/configuration.nix
+top: {...}: {
   idr.network.wireguardMTU = {
     enable = true;
     maxPathMTU = 1500;
     interfaces.office = {
       interface = "wg-office";
-      namespace = "jobs";
+      namespace = "jobs-${top.self.idr.meta.roles.jobs.id}";
       transportNamespace = "physical";
       fallbackMTU = 1420;
     };
@@ -411,7 +415,8 @@ route limit. Use `mtu lock` on that route to let other peers grow independently.
 Override `maxPathMTU` on an interface to use a different outer limit.
 The mesh registers `interfaces.mesh-<service name>` and host etcd registers
 `interfaces.etcd`. To exclude the workload `app`, set
-`idr.network.wireguardMTU.interfaces.mesh-app.enable = false;`.
+`idr.network.wireguardMTU.interfaces."mesh-app-${meta.id}".enable = false;`
+in its role.
 
 IDR follows route and uplink changes. WireGuard can add a peer or learn a
 new endpoint without a route change. Until the next full scan (normally
@@ -428,8 +433,9 @@ for this check. If the peer never answers, the kernel limits still apply.
 A path that cannot carry the inner IPv6 minimum of 1280 bytes plus the
 tunnel headers may need outer fragmentation.
 
-Inspect the effective route with `ip -n idr-mesh-app -6 route get <peer>`
-for a workload named `app`. A route without an MTU uses the device MTU.
+Inspect the effective route with
+`ip -n idr-mesh-app-<role-id> -6 route get <peer>` for the workload `app`.
+A route without an MTU uses the device MTU.
 `idr-network status` reports lookups, changes and probe rounds under
 `observed.wireguardMTU`. IDR reports MTU failures separately under
 `observed.wireguardMTUErrors` and retries them while the network operates.
@@ -475,26 +481,31 @@ the namespace. Select devices by name so the rules can load before the
 devices exist.
 
 ```nix
-{
-  idr.network.physical.extraForwardRules = ''
-    iifname "hotspot" oifname "wan" ip saddr 192.168.10.0/24 accept
-    iifname "wan" oifname "hotspot" ct state established,related accept
+# nix/machine/<name>/configuration.nix
+idr.network.physical.extraForwardRules = ''
+  iifname "hotspot" oifname "wan" ip saddr 192.168.10.0/24 accept
+  iifname "wan" oifname "hotspot" ct state established,related accept
+'';
+
+# nix/role/archive/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+idr.network.namespaces."storage-${meta.id}" = {
+  links."jobs-${top.self.idr.meta.roles.jobs.id}".firewall.input = "tcp dport 9080 ct state new limit rate over 50/second drop";
+  nftables.tables.limits.content = ''
+    chain input {
+      type filter hook input priority filter; policy accept;
+      tcp dport 9080 ct state new limit rate over 100/second drop
+    }
   '';
-  idr.network.namespaces.storage = {
-    links.jobs.firewall.input = "tcp dport 9080 ct state new limit rate over 50/second drop";
-    nftables.tables.limits.content = ''
-      chain input {
-        type filter hook input priority filter; policy accept;
-        tcp dport 9080 ct state new limit rate over 100/second drop
-      }
-    '';
-  };
-  system.services.archive.idr.network = {
-    join = "storage";
-    units = ["helper"];
-    keepCapabilities.services.helper = ["CAP_NET_RAW"];
-  };
-}
+};
+```
+
+```nix
+# In the archive service
+idr.network = {
+  join = "storage-${meta.id}";
+  units = ["helper"];
+  keepCapabilities.services.helper = ["CAP_NET_RAW"];
+};
 ```
 
 `firewall.input` runs before `inbound`, on connections from the peer

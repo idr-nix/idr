@@ -12,15 +12,23 @@ server at a time. Both use the same mesh ID, credentials and dedicated
 database on a highly available PostgreSQL cluster. The database holds
 accounts, permissions, cached messages and web push subscriptions.
 
-Give the role a [PostgreSQL client](../postgresql/README.md#a-database-for-an-application).
-Use the mesh IDs of the notification service, backup monitor and
-[Envoy ingress](../envoy/README.md#gateways) for `notifyId`, `monitorId`
-and `edgeId`.
+Give the role a [PostgreSQL client](../postgresql/README.md#a-database-for-an-application)
+and publish the server through an [Envoy ingress](../envoy/README.md#gateways).
+The roles declare the mesh IDs of the notification service and the backup
+monitor in their [metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-# In the database role
-system.services.db.idr.postgresql.clients.notify = {
-  meshId = notifyId;
+# nix/role/notify/flake-module.nix
+idr.meta.roles.notify.notifyId = "8c8c8c8c8c8c";
+
+# nix/role/monitor/flake-module.nix
+idr.meta.roles.monitor.monitorId = "7d7d7d7d7d7d";
+```
+
+```nix
+# nix/role/database/nixos-module.nix, in the db service
+idr.postgresql.clients.notify = {
+  meshId = top.self.idr.meta.roles.notify.notifyId;
   psk = {sopsFile = ./notify.enc.json; key = "psk"; generate.wireguard.psk = true;};
 };
 ```
@@ -31,19 +39,19 @@ every value in that file.
 
 ```nix
 # In the notify role
-system.services.notify = let
-  db = top.self.nixosConfigurations.db1.config.system.services.db;
+system.services."notify-${meta.id}" = let
+  db = top.self.nixosConfigurations.db1.config.system.services."db-${top.self.idr.meta.roles.database.id}";
 in {
   imports = [
     top.inputs.idr.modules.service.ntfy
     db.idr.postgresql.clients.notify.module
   ];
   idr.mesh = {
-    id = notifyId;
+    id = meta.notifyId;
     singleton.enable = true;
   };
   idr.envoy.gateways.public = {
-    id = edgeId;
+    id = top.self.idr.meta.roles.ingress.ingressId;
     psk = {sopsFile = ./edge.enc.json; key = "psk"; generate.wireguard.psk = true;};
     ingress.tlsListeners = ["https"];
   };
@@ -74,7 +82,7 @@ in {
       };
     };
     clients.monitor = {
-      meshId = monitorId;
+      meshId = top.self.idr.meta.roles.monitor.monitorId;
       psk = {sopsFile = ./monitor.enc.json; key = "psk"; generate.wireguard.psk = true;};
       user = "monitor";
       token = "publish";
@@ -82,9 +90,9 @@ in {
   };
 };
 
-# In the ingress role, with HTTPS and a certificate for notify.example.com
-system.services.ingress.imports = [
-  top.self.nixosConfigurations.notify1.config.system.services.notify.idr.envoy.gateways.public.module
+# In the ingress service, with HTTPS and a certificate for notify.example.com
+imports = [
+  top.self.nixosConfigurations.notify1.config.system.services."notify-${top.self.idr.meta.roles.notify.id}".idr.envoy.gateways.public.module
 ];
 ```
 
@@ -119,12 +127,12 @@ reload, set `onChange = "reload";`. The default is to restart.
 
 ```nix
 # In the monitor role
-system.services.monitor = {config, ...}: let
-  notify = top.self.nixosConfigurations.notify1.config.system.services.notify;
+system.services."monitor-${meta.id}" = {config, ...}: let
+  notify = top.self.nixosConfigurations.notify1.config.system.services."notify-${top.self.idr.meta.roles.notify.id}";
   client = config.idr.ntfy-client.monitor;
 in {
   imports = [notify.idr.ntfy.clients.monitor.module];
-  idr.mesh.id = monitorId;
+  idr.mesh.id = meta.monitorId;
   idr.ntfy-client.monitor.onChange = "none";
   systemd.service.environment = {
     NTFY_URL = "http://${client.host}:${toString client.port}/backups";
@@ -161,14 +169,12 @@ the same key pair and HTTPS `base-url`. Add the push providers used by
 your browsers to the [egress grant below](#telegram-teams-and-matrix).
 
 ```nix
-# In the notify role, alongside the server settings above
-system.services.notify = {
-  idr.ntfy.webPush = {
-    email = "ops@example.com";
-    key.sopsFile = ./webpush.enc.json;
-  };
-  idr.envoy.gateways.outbound.egress.hosts = ["fcm.googleapis.com:443"];
+# In the notify service, alongside the server settings above
+idr.ntfy.webPush = {
+  email = "ops@example.com";
+  key.sopsFile = ./webpush.enc.json;
 };
+idr.envoy.gateways.outbound.egress.hosts = ["fcm.googleapis.com:443"];
 ```
 
 Run the [generator](../secrets/README.md#run-a-generator-in-ci) once with
@@ -194,69 +200,65 @@ hours.
 
 The relay subscribes as a separate reader. People in a destination chat
 need only their existing messenger. Keep the routes you need and allow
-their hosts through the egress with mesh ID `egressId`.
+their hosts through the [egress](../envoy/README.md#gateways).
 
 ```nix
-# In the notify role, alongside the server settings above
-system.services.notify = {config, ...}: {
-  idr.ntfy = {
-    users.relay = {
-      access.backups = "read-only";
-      tokens.subscribe = {
-        sopsFile = ./relay.enc.json;
-        key = "token";
-        generate.password.length = 29;
-      };
-    };
-    relay = {
-      token = config.idr.ntfy.users.relay.tokenFiles.subscribe;
-      routes = {
-        chat = {
-          topic = "backups";
-          telegram = {
-            chatId = "-1001234567890";
-            token = {sopsFile = ./relay.enc.json; key = "telegram";};
-          };
-        };
-        board = {
-          topic = "backups";
-          teams = {
-            baseUrl = "https://workflows.example.com";
-            webhookPath = {sopsFile = ./relay.enc.json; key = "teams";};
-          };
-        };
-        ops = {
-          topic = "backups";
-          matrix = {
-            baseUrl = "https://matrix.example.com";
-            roomId = "!ops:example.com";
-            token = {sopsFile = ./relay.enc.json; key = "matrix";};
-          };
-        };
-      };
+# In the notify service, written as {config, ...}: { ... }
+idr.ntfy = {
+  users.relay = {
+    access.backups = "read-only";
+    tokens.subscribe = {
+      sopsFile = ./relay.enc.json;
+      key = "token";
+      generate.password.length = 29;
     };
   };
-  idr.envoy.gateways.outbound = {
-    id = egressId;
-    psk = {sopsFile = ./egress.enc.json; key = "psk"; generate.wireguard.psk = true;};
-    egress.hosts = [
-      "api.telegram.org:443"
-      "workflows.example.com:443"
-      "matrix.example.com:443"
-    ];
+  relay = {
+    token = config.idr.ntfy.users.relay.tokenFiles.subscribe;
+    routes = {
+      chat = {
+        topic = "backups";
+        telegram = {
+          chatId = "-1001234567890";
+          token = {sopsFile = ./relay.enc.json; key = "telegram";};
+        };
+      };
+      board = {
+        topic = "backups";
+        teams = {
+          baseUrl = "https://workflows.example.com";
+          webhookPath = {sopsFile = ./relay.enc.json; key = "teams";};
+        };
+      };
+      ops = {
+        topic = "backups";
+        matrix = {
+          baseUrl = "https://matrix.example.com";
+          roomId = "!ops:example.com";
+          token = {sopsFile = ./relay.enc.json; key = "matrix";};
+        };
+      };
+    };
   };
 };
-
-# In the egress role
-system.services.egress = {
-  imports = [
-    top.self.nixosConfigurations.notify1.config.system.services.notify.idr.envoy.gateways.outbound.module
+idr.envoy.gateways.outbound = {
+  id = top.self.idr.meta.roles.egress.egressId;
+  psk = {sopsFile = ./egress.enc.json; key = "psk"; generate.wireguard.psk = true;};
+  egress.hosts = [
+    "api.telegram.org:443"
+    "workflows.example.com:443"
+    "matrix.example.com:443"
   ];
-  idr.network = {
-    dns.upstream = "physical";
-    links.physical.routes = top.idr-lib.uplinkRoutes {
-      https = {proto = "tcp"; port = 443;};
-    };
+};
+
+# In the egress service
+imports = [
+  top.self.nixosConfigurations.notify1.config.system.services."notify-${top.self.idr.meta.roles.notify.id}".idr.envoy.gateways.outbound.module
+];
+idr.network = {
+  dns.upstream = "physical";
+  links.physical.routes = top.idr-lib.uplinkRoutes {
+    https = {proto = "tcp"; port = 443;};
   };
 };
 ```
@@ -294,16 +296,14 @@ the same directory on all candidates and make it a
 This example adds the object store to the egress grant.
 
 ```nix
-# In the notify role
-system.services.notify = {
-  idr.envoy.gateways.outbound.egress.hosts = ["objects.example.com:443"];
-  idr.ntfy.s3 = {
-    bucket = "attachments";
-    region = "us-east-1";
-    endpoint = "https://objects.example.com";
-    accessKey = "uploader";
-    secretKey = {sopsFile = ./s3.enc.json; key = "secret";};
-  };
+# In the notify service
+idr.envoy.gateways.outbound.egress.hosts = ["objects.example.com:443"];
+idr.ntfy.s3 = {
+  bucket = "attachments";
+  region = "us-east-1";
+  endpoint = "https://objects.example.com";
+  accessKey = "uploader";
+  secretKey = {sopsFile = ./s3.enc.json; key = "secret";};
 };
 ```
 
@@ -316,12 +316,12 @@ password, use `ntfy user hash` from `pkgs.ntfy-sh` to create the bcrypt
 hash and store it in `users.enc.json`.
 
 ```nix
-# In a role on a machine with /persist
-idr.network.namespaces.localnotify = {};
-system.services.notify = {
+# In the notify role, on a machine with /persist, in place of the notify service above
+idr.network.namespaces."localnotify-${meta.id}" = {};
+system.services."notify-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.ntfy];
-  idr.network.join = "localnotify";
-  idr.dataDirs.default = {path = "/persist/notify"; requiredMount = "/persist";};
+  idr.network.join = "localnotify-${meta.id}";
+  idr.dataDirs.default = {path = "/persist/notify-${meta.id}"; requiredMount = "/persist";};
   idr.ntfy.users.alice = {
     passwordHash = {sopsFile = ./users.enc.json; key = "alice";};
     access.backups = "read-write";
@@ -338,8 +338,9 @@ and supply `settings.base-url`. Back up the directory along with SQLite.
 ### Operation
 
 Add or replace a candidate by enabling the same role with the same
-database. Check ownership with `systemctl is-active idr-mesh-active@notify.target`.
-Before retirement stop `idr-mesh-netns@notify.service` on that machine.
+database. Check ownership with
+`systemctl is-active idr-mesh-active@notify-<role-id>.target`. Before
+retirement stop `idr-mesh-netns@notify-<role-id>.service` on that machine.
 Check that the new owner serves subscriptions before disabling the old
 role. A standby with an older account declaration can take over only
 once it receives the current configuration. Clients must reconnect

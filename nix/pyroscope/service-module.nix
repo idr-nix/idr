@@ -17,10 +17,10 @@ top: {
   unit = config.systemd.unitName or (baseNameOf (dirOf config.configData."pyroscope.json".path));
   # The dynamic user and state directory, of at most 31 characters, as user
   # names are.
-  instance =
-    if builtins.match "[A-Za-z0-9_-]{1,21}" unit != null
-    then "pyroscope-${unit}"
-    else "pyroscope-${builtins.substring 0 16 (builtins.hashString "sha256" unit)}";
+  instance = top.idr-lib.boundedName {
+    prefix = "pyroscope-";
+    name = unit;
+  };
   # Pyroscope keeps its state below its working directory, where its default
   # paths lead. Setting some of them moves only part of it: Raft's snapshots
   # stay.

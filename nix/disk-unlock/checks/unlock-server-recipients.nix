@@ -56,7 +56,6 @@ top: {lib, ...}: {
       };
 
       testScript = ''
-        import json
         import shlex
 
         def operator(command):
@@ -72,10 +71,10 @@ top: {lib, ...}: {
             operator("nix flake update team")
             operator("direnv allow")
             operator("direnv exec . idr-mk-role some-role </dev/null")
-            role = "some-role-" + json.loads(operator("cat nix/role/some-role/meta.json"))["id"]
             operator(
-                "sed -i '/networking.hostName =/a\\      idr.roles.\"" + role
-                + "\".enable = true;' nix/machine/test-machine/configuration.nix"
+                "sed -i '/networking.hostName =/a\\      "
+                "idr.roles.''${top.self.idr.meta.roles.some-role.name}.enable = true;' "
+                "nix/machine/test-machine/configuration.nix"
             )
 
         with subtest("the operator can decrypt all secrets while the unlock server can decrypt only the disk key"):

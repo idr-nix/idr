@@ -24,7 +24,7 @@ in {
   config.flake.modules = {
     nixos = {};
     flake = {};
-    devshell.idr = lib.modules.importApply ./devshell.nix top;
+    devshell = {};
     homeManager = {};
     darwin = {};
     service = {};

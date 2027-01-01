@@ -1,20 +1,32 @@
 ## Kafka
 
 Enable one role on three or more VMs. Use one cluster ID from
-`kafka-storage.sh random-uuid` for the entire cluster.
+`kafka-storage.sh random-uuid` for the entire cluster. The roles declare
+their services' mesh IDs in their [metadata](../../docs/mk-role.md#role-metadata).
+
+```nix
+# nix/role/kafka/flake-module.nix
+idr.meta.roles.kafka.kafkaId = "4b61666b6101";
+
+# nix/role/orders/flake-module.nix
+idr.meta.roles.orders.ordersId = "0d0e00000001";
+```
 
 ```nix
 # nix/role/kafka/nixos-module.nix
-top: {config, lib, pkgs, ...}: {
-  options.idr.roles.kafka.enable = lib.mkEnableOption "the Kafka broker";
+top: {config, lib, pkgs, ...}: let
+  meta = top.self.idr.meta.roles.kafka;
+  cfg = config.idr.roles.${meta.name};
+in {
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the Kafka broker";
 
-  config = lib.mkIf config.idr.roles.kafka.enable {
+  config = lib.mkIf cfg.enable {
     # Kafka's own tools, for the commands below.
     environment.systemPackages = [pkgs.apacheKafka];
-    system.services.kafka = {config, ...}: {
+    system.services."kafka-${meta.id}" = {config, ...}: {
       imports = [top.inputs.idr.modules.service.kafka];
-      idr.mesh.id = "4b61666b6101";
-      idr.dataDirs.default.path = "/persist/kafka";
+      idr.mesh.id = meta.kafkaId;
+      idr.dataDirs.default.path = "/persist/kafka-${meta.id}";
       idr.secrets = {
         replicas = {sopsFile = ./replicas-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       };
@@ -32,16 +44,18 @@ top: {config, lib, pkgs, ...}: {
 }
 ```
 
-Enable `idr.roles.kafka.enable` on each machine. The first three instances
-to claim Kafka IDs are both brokers and controllers.
+Set `idr.roles.${top.self.idr.meta.roles.kafka.name}.enable = true;` on each
+machine. The first three instances to claim Kafka IDs are both brokers and
+controllers.
 They wait for all three names before forming the KRaft quorum. The unit is
 active during that wait, and clients reach the broker once its
 [health check](../mesh/README.md#health-checks-and-rolling-restarts) passes. Keep
 `controllers`, the cluster ID and both ports fixed. Check the voters on a
-broker host, in the brokers' workload. A client workload is denied.
+broker host, in the brokers' workload, with the brokers' mesh ID as `<id>`.
+A client workload is denied.
 
 ```console
-# nsenter --target "$(systemctl show -P MainPID kafka.service)" --mount --net kafka-metadata-quorum.sh --bootstrap-server 4b61666b6101.mesh:9092 describe --status
+# nsenter --target "$(systemctl show -P MainPID kafka-<role-id>.service)" --mount --net kafka-metadata-quorum.sh --bootstrap-server <id>.mesh:9092 describe --status
 ```
 
 Set `idr.dataDirs.default.path` for every replica. Use a directory as above with
@@ -66,7 +80,7 @@ Once the new IDs appear in `kafka-genesis`, its `rebalance` field is
 present only while the expansion is pending. Check from a broker host:
 
 ```console
-# nsenter --target "$(systemctl show -P MainPID kafka.service)" --mount cat /run/idr-mesh/shared/4b61666b6101/kafka-genesis.json
+# nsenter --target "$(systemctl show -P MainPID kafka-<role-id>.service)" --mount cat /run/idr-mesh/shared/<id>/kafka-genesis.json
 ```
 
 To retire a broker-only VM, wait for expansion to finish, reassign
@@ -74,7 +88,7 @@ its partitions away, stop it and unregister its ID, here 4, in the brokers'
 workload:
 
 ```console
-# nsenter --target "$(systemctl show -P MainPID kafka.service)" --mount --net kafka-cluster.sh unregister --bootstrap-server 4b61666b6101.mesh:9092 --id 4
+# nsenter --target "$(systemctl show -P MainPID kafka-<role-id>.service)" --mount --net kafka-cluster.sh unregister --bootstrap-server <id>.mesh:9092 --id 4
 ```
 
 IDs remain reserved. The brokers keep the throttle of a reassignment that
@@ -89,10 +103,13 @@ broker starts the quorum and the others join it as controllers.
 Keep the assignment mode for the life of the cluster.
 
 ```nix
-# nix/role/kafka/nixos-module.nix, in the role's config
-system.services.kafka.idr.kafka.replicas = {
+# nix/role/kafka/nixos-module.nix, in the role's let, with the machine's config
+node = config.networking.hostName;
+
+# In the kafka service
+idr.kafka.replicas = {
+  inherit node;
   nodes = {alpha = 1; beta = 2; gamma = 3;};
-  node = config.networking.hostName;
   bootstrapNode = "alpha";
 };
 ```
@@ -109,7 +126,7 @@ a later change in the settings alone has no effect. Change it there and
 also in the brokers' workload:
 
 ```console
-# nsenter --target "$(systemctl show -P MainPID kafka.service)" --mount --net kafka-configs.sh --bootstrap-server 4b61666b6101.mesh:9092 --alter --entity-type brokers --entity-default --add-config min.insync.replicas=2
+# nsenter --target "$(systemctl show -P MainPID kafka-<role-id>.service)" --mount --net kafka-configs.sh --bootstrap-server <id>.mesh:9092 --alter --entity-type brokers --entity-default --add-config min.insync.replicas=2
 ```
 
 ### Clients, topics and ACLs
@@ -124,10 +141,12 @@ that any ready broker satisfies.
 
 ```nix
 # nix/role/orders/nixos-module.nix, in the role's config
-system.services.orders = {config, ...}: {
+system.services."orders-${meta.id}" = {config, ...}: let
+  inherit (top.self.idr.meta.roles.kafka) kafkaId;
+in {
   imports = [top.inputs.idr.modules.service.kafka-client];
-  idr.mesh.id = "0d0e00000001";
-  idr.kafkaClients."4b61666b6101" = {
+  idr.mesh.id = meta.ordersId;
+  idr.kafkaClients.${kafkaId} = {
     psk = {sopsFile = ./kafka-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
     topics.orders = {
       partitions = 3;
@@ -145,15 +164,15 @@ system.services.orders = {config, ...}: {
     };
   };
   # The program's Kafka address.
-  systemd.service.environment.KAFKA_BOOTSTRAP = config.idr.kafkaClients."4b61666b6101".bootstrapServers;
+  systemd.service.environment.KAFKA_BOOTSTRAP = config.idr.kafkaClients.${kafkaId}.bootstrapServers;
 };
 ```
 
 ```nix
-# nix/role/kafka/nixos-module.nix, in the service above
+# nix/role/kafka/nixos-module.nix, in the kafka service
 imports = [
   top.inputs.idr.modules.service.kafka
-  top.self.nixosConfigurations.orders-a.config.system.services.orders.idr.kafkaClients."4b61666b6101".module
+  top.self.nixosConfigurations.orders-a.config.system.services."orders-${top.self.idr.meta.roles.orders.id}".idr.kafkaClients.${meta.kafkaId}.module
 ];
 ```
 
@@ -208,24 +227,23 @@ access over IPv6 loopback. The broker applies its declared topics locally.
 Per-service ACLs and `idr.kafkaClients` need mesh identities.
 
 ```nix
-# In the role, alongside the orders application
-{
-  idr.network.namespaces.events = {};
-  system.services = {
-    kafka = {
-      imports = [top.inputs.idr.modules.service.kafka];
-      idr.network.join = "events";
-      idr.dataDirs.default.path = "/persist/kafka";
-      idr.kafka = {
-        clusterId = "kQMBc5tiRbisTBRjHmF4FQ";
-        topics.orders.partitions = 1;
-      };
-    };
-    orders = {
-      idr.network.join = "events";
-      systemd.service.environment.KAFKA_BOOTSTRAP =
-        config.system.services.kafka.idr.kafka.bootstrapServers;
+# In the orders role, in place of its service above. Here config is the machine's.
+idr.network.namespaces."events-${meta.id}" = {};
+system.services = {
+  "kafka-${meta.id}" = {
+    imports = [top.inputs.idr.modules.service.kafka];
+    idr.network.join = "events-${meta.id}";
+    idr.dataDirs.default.path = "/persist/kafka-${meta.id}";
+    idr.kafka = {
+      clusterId = "kQMBc5tiRbisTBRjHmF4FQ";
+      topics.orders.partitions = 1;
     };
   };
-}
+  "orders-${meta.id}" = {
+    # ... the application's process
+    idr.network.join = "events-${meta.id}";
+    systemd.service.environment.KAFKA_BOOTSTRAP =
+      config.system.services."kafka-${meta.id}".idr.kafka.bootstrapServers;
+  };
+};
 ```

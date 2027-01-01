@@ -15,10 +15,10 @@ in rec {
   pkgs = top.inputs.nixpkgs.legacyPackages.${systemdPackage.stdenv.hostPlatform.system};
   # The dynamic user, which names the state and runtime directories too, of
   # at most 31 characters, as user names are.
-  instance =
-    if builtins.match "[A-Za-z0-9_-]{1,20}" unit != null
-    then "postgresql-${unit}"
-    else "postgresql-${builtins.substring 0 16 (builtins.hashString "sha256" unit)}";
+  instance = top.idr-lib.boundedName {
+    prefix = "postgresql-";
+    name = unit;
+  };
   state = "/var/lib/${instance}";
   runtime = "/run/${instance}";
   # Replicas share the login even when their systemd units have different names.

@@ -6,22 +6,31 @@ Other Pods on the worker are unaffected.
 
 ### Set up a worker
 
-Import the declaration's `workerModule` next to the
+Import the `workerModule` of the controller's
+[declaration](../README.md#declare-a-service) next to the
 [worker](../../kubernetes-node/README.md) in every pool that should run bound
-Pods.
+Pods. Here the machine `control` runs the controller.
 
 ```nix
-# nix/role/pool/nixos-module.nix
-top: {pkgs, ...}: let
-  mesh = top.idr-lib.kubernetesPodMesh pkgs (import ../../kubernetes/mesh.nix top);
+# In the workers role
+top: {config, lib, ...}: let
+  roles = top.self.idr.meta.roles;
+  meta = roles.workers;
+  cfg = config.idr.roles.${meta.name};
+  control = top.self.nixosConfigurations.control.config.system.services;
+  mesh = control."pod-mesh-${roles.administration.id}".idr.kubernetes-pod-mesh.declaration;
 in {
-  system.services.pool = {
-    imports = [
-      top.inputs.idr.modules.service.kubernetes-node
-      mesh.workerModule
-    ];
-    # ... mesh ID, peers, API, enrollment and drain controller
-    idr.kubernetes-drain.rolling.enable = true;
+  # ... generated role declarations
+
+  config = lib.mkIf cfg.enable {
+    system.services."pool-${meta.id}" = {
+      imports = [
+        top.inputs.idr.modules.service.kubernetes-node
+        mesh.workerModule
+      ];
+      # ... mesh ID, peers, API, enrollment and drain controller
+      idr.kubernetes-drain.rolling.enable = true;
+    };
   };
 }
 ```
@@ -32,9 +41,10 @@ of some templates only, import `(mesh.workerModuleFor ["voice"])` in place of
 out takes its Pods there off the mesh. Cordon the worker and move them first,
 and uncordon it afterwards.
 
-The machine joins the mesh cluster with the declaration's `ipv6Prefix`. The
-[add-ons](../../kubernetes-addons/README.md) set the `clusterDNS` that bound Pods
-need. Without them, set it in the kubelet's `settings`.
+The machine joins the mesh cluster with the declaration's `ipv6Prefix`, by
+default that of the controller. The [add-ons](../../kubernetes-addons/README.md)
+set the `clusterDNS` that bound Pods need. Without them, set it in the
+kubelet's `settings`.
 
 The [drain controller](../../kubernetes-drain/README.md#worker-capabilities)
 marks a worker as eligible once it implements the current template and has its
@@ -68,7 +78,8 @@ To reserve fewer, set `scheduleCapacity = true` in the declaration and a limit
 on the worker. The scheduler then counts bound Pods separately.
 
 ```nix
-system.services.pool.idr.kubernetes-node.podMeshCapacity = 40;
+# In the pool service
+idr.kubernetes-node.podMeshCapacity = 40;
 ```
 
 On a worker with a physical network that exposes NodePorts beyond loopback,
@@ -77,8 +88,8 @@ choose a Cilium `node-port-range` outside `idr.mesh.portRange`.
 ### Operation
 
 If a Pod stays in `ContainerCreating`, read its events and the journal of
-`<worker>-pod-mesh`, here `pool-pod-mesh`. Starting a bound Pod needs the API
-server and, unless the template sets `required = false`, the mesh's etcd.
+`<worker>-pod-mesh`, here `pool-<role-id>-pod-mesh`. Starting a bound Pod needs
+the API server and, unless the template sets `required = false`, the mesh's etcd.
 Running Pods keep their mesh connections while the API server, etcd or the
 worker's Pod mesh service restarts.
 

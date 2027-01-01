@@ -14,10 +14,10 @@ top: {
   applyAccess = mesh.enable || cfg.topics != {};
   pkgs = top.inputs.nixpkgs.legacyPackages.${systemdPackage.stdenv.hostPlatform.system};
   unit = config.systemd.unitName or (baseNameOf (dirOf config.configData."server.properties".path));
-  instance =
-    if builtins.match "[A-Za-z0-9_-]{1,25}" unit != null
-    then "kafka-${unit}"
-    else "kafka-${builtins.substring 0 16 (builtins.hashString "sha256" unit)}";
+  instance = top.idr-lib.boundedName {
+    prefix = "kafka-";
+    name = unit;
+  };
   state = "/var/lib/${instance}";
   runtime = "/run/${instance}";
   configFile = "${runtime}/server.properties";

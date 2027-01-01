@@ -17,8 +17,8 @@ including `featureGates`. `flags` takes command-line options without the
 leading `--`:
 
 ```nix
-# In the worker role
-system.services.pool.services.kubelet.idr.kubelet = {
+# In the pool service of the workers role
+services.kubelet.idr.kubelet = {
   settings = {
     maxPods = 80;
     systemReserved = {cpu = "500m"; memory = "1Gi";};
@@ -67,52 +67,66 @@ assignments.
 A kubelet needs a CRI v1 runtime with systemd cgroups, a CNI and a network
 namespace. In this example the mesh workload `east` provides the network and
 `east-runtime` is an existing [containerd service](../containerd/README.md#serve-kubernetes-clients).
-The parent role assigns the node address, configures the CNI and grants the
-kubelet access to the API.
+The workers role assigns the node address, configures the CNI and grants the
+kubelet access to the API. It declares the mesh ID of `east` in its
+[metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-top: {config, ...}: let
-  rt = config.system.services.east-runtime;
-  kl = config.system.services.east-kubelet.idr.kubelet;
+# nix/role/workers/flake-module.nix
+idr.meta.roles.workers.eastId = "e5e5e5e5e5e5";
+```
+
+```nix
+# In the workers role
+top: {config, lib, pkgs, ...}: let
+  meta = top.self.idr.meta.roles.workers;
+  cfg = config.idr.roles.${meta.name};
+  rt = config.system.services."east-runtime-${meta.id}";
+  kl = config.system.services."east-kubelet-${meta.id}".idr.kubelet;
   runtime = "${rt.systemd.unitName}.service";
   placement = {
-    idr.network.join = config.system.services.east.systemd.unitName;
-    idr.slice = {enable = true; name = "east";};
+    idr.network.join = config.system.services."east-${meta.id}".systemd.unitName;
+    idr.slice = {enable = true; name = "east\\x2d${meta.id}";};
   };
   leaf = sopsFile: {
     cert = {inherit sopsFile; key = "cert";};
     certKey = {inherit sopsFile; key = "key";};
   };
 in {
-  system.services = {
-    east-runtime = {
-      imports = [placement];
-      idr.sharedMounts = kl.runtimeMounts;
-      idr.drain.triggers = kl.drainTriggers;
-    };
-    east-kubelet = {
-      imports = [placement top.inputs.idr.modules.service.kubelet];
-      systemd.service = {wants = [runtime]; after = [runtime];};
-      idr.kubelet = {
-        nodeName = "east.222222222222.mesh";
-        nodeIPs = ["172.22.0.2"];
-        credentials = {
-          api = {
-            server = "https://aaaaaaaaaaaa.mesh:6443";
-            caFile = ./api-ca.pem;
-            client = leaf ./east-bootstrap.enc.json;
+  # ... generated role declarations
+
+  config = lib.mkIf cfg.enable {
+    system.services = {
+      "east-runtime-${meta.id}" = {
+        # ... its containerd settings
+        imports = [placement];
+        idr.sharedMounts = kl.runtimeMounts;
+        idr.drain.triggers = kl.drainTriggers;
+      };
+      "east-kubelet-${meta.id}" = {
+        imports = [placement top.inputs.idr.modules.service.kubelet];
+        systemd.service = {wants = [runtime]; after = [runtime];};
+        idr.kubelet = {
+          nodeName = "east.${meta.eastId}.mesh";
+          nodeIPs = ["172.22.0.2"];
+          credentials = {
+            api = {
+              server = "https://${top.self.idr.meta.roles.control.apiId}.mesh:6443";
+              caFile = ./api-ca.pem;
+              client = leaf ./east-bootstrap.enc.json;
+            };
+            clientCAFile = ./kubelet-callers.pem;
+            serving = leaf ./east-serving.enc.json;
+            issuers = {client = ./node-client-ca.pem; serving = ./node-serving-ca.pem;};
           };
-          clientCAFile = ./kubelet-callers.pem;
-          serving = leaf ./east-serving.enc.json;
-          issuers = {client = ./node-client-ca.pem; serving = ./node-serving-ca.pem;};
-        };
-        settings = {
-          containerRuntimeEndpoint = "unix://${rt.idr.containerd.paths.socket}";
-          enableServer = true;
-          address = "::";
-          clusterDomain = "cluster.local";
-          clusterDNS = ["10.96.0.10"];
-          systemReserved = {cpu = "500m"; memory = "1Gi";};
+          settings = {
+            containerRuntimeEndpoint = "unix://${rt.idr.containerd.paths.socket}";
+            enableServer = true;
+            address = "::";
+            clusterDomain = "cluster.local";
+            clusterDNS = ["10.96.0.10"];
+            systemReserved = {cpu = "500m"; memory = "1Gi";};
+          };
         };
       };
     };
@@ -142,7 +156,7 @@ service that writes the file. Write it as root with mode `0600` and replace
 it by renaming:
 
 ```json
-{"version":1,"nodeName":"east.222222222222.mesh","nodeIPs":["172.22.0.2","fd31:1::2"]}
+{"version":1,"nodeName":"east.e5e5e5e5e5e5.mesh","nodeIPs":["172.22.0.2","fd31:1::2"]}
 ```
 
 The name must be a mesh instance name. Kubelet reads the file at each start,
@@ -189,17 +203,16 @@ A parent can supply `systemReserved`, `kubeReserved`, `maxPods` and
 in JSON, named `*.conf`. Restart kubelet after changing them.
 
 ```nix
-{pkgs, ...}: {
-  system.services.east-kubelet.idr.kubelet = {
-    flags.config-dir = "/run/east/budget";
-    budgetSource = pkgs.writeTextDir "worker.conf" (builtins.toJSON {
-      apiVersion = "kubelet.config.k8s.io/v1beta1";
-      kind = "KubeletConfiguration";
-      systemReserved = {cpu = "500m"; memory = "2Gi";};
-    });
-    requiredReservations = ["cpu" "memory"];
-  };
-}
+# In the east-kubelet service
+idr.kubelet = {
+  flags.config-dir = "/run/east-${meta.id}/budget";
+  budgetSource = pkgs.writeTextDir "worker.conf" (builtins.toJSON {
+    apiVersion = "kubelet.config.k8s.io/v1beta1";
+    kind = "KubeletConfiguration";
+    systemReserved = {cpu = "500m"; memory = "2Gi";};
+  });
+  requiredReservations = ["cpu" "memory"];
+};
 ```
 
 `budgetSource` is the directory in the Nix store that the parent selects next.
@@ -229,7 +242,10 @@ that enables the role runs its own copy, and nothing moves it elsewhere during
 maintenance or an outage. A Kubernetes worker can run beside it.
 
 ```nix
-top: {pkgs, ...}: let
+# In the cabinet role
+top: {config, lib, pkgs, ...}: let
+  meta = top.self.idr.meta.roles.cabinet;
+  cfg = config.idr.roles.${meta.name};
   archive = pkgs.dockerTools.buildImage {
     name = "idr.invalid/cabinet";
     config.Entrypoint = [
@@ -239,32 +255,36 @@ top: {pkgs, ...}: let
   };
   image = "${archive.imageName}:${archive.imageTag}";
 in {
-  system.services.cabinet = {config, ...}: {
-    imports = [top.inputs.idr.modules.service.local-pods];
-    idr.local-pods = {
-      images.${image} = archive;
-      secrets.password = {
-        source = {sopsFile = ./cabinet.enc.json; key = "password";};
-        user = 65532;
-      };
-      pods.status.spec = {
-        hostNetwork = true;
-        dnsPolicy = "Default";
-        volumes = [{
-          name = "password";
-          hostPath = {path = config.idr.local-pods.secrets.password.path; type = "File";};
-        }];
-        containers = [{
-          name = "web";
-          inherit image;
-          imagePullPolicy = "Never";
-          securityContext = {
-            runAsUser = 65532;
-            allowPrivilegeEscalation = false;
-            capabilities.drop = ["ALL"];
-          };
-          volumeMounts = [{name = "password"; mountPath = "/run/password"; readOnly = true;}];
-        }];
+  # ... generated role declarations
+
+  config = lib.mkIf cfg.enable {
+    system.services."cabinet-${meta.id}" = {config, ...}: {
+      imports = [top.inputs.idr.modules.service.local-pods];
+      idr.local-pods = {
+        images.${image} = archive;
+        secrets.password = {
+          source = {sopsFile = ./cabinet.enc.json; key = "password";};
+          user = 65532;
+        };
+        pods.status.spec = {
+          hostNetwork = true;
+          dnsPolicy = "Default";
+          volumes = [{
+            name = "password";
+            hostPath = {path = config.idr.local-pods.secrets.password.path; type = "File";};
+          }];
+          containers = [{
+            name = "web";
+            inherit image;
+            imagePullPolicy = "Never";
+            securityContext = {
+              runAsUser = 65532;
+              allowPrivilegeEscalation = false;
+              capabilities.drop = ["ALL"];
+            };
+            volumeMounts = [{name = "password"; mountPath = "/run/password"; readOnly = true;}];
+          }];
+        };
       };
     };
   };
@@ -285,8 +305,8 @@ loopback works. The machine cannot reach the Pods either, unless a command
 enters the namespace:
 
 ```console
-nsenter --net=/run/idr-network/namespaces/cabinet/namespace curl -fsS http://127.0.0.1:8080/
-crictl --runtime-endpoint=unix:///run/cabinet-runtime/containerd.sock ps
+nsenter --net=/run/idr-network/namespaces/cabinet-<role-id>/namespace curl -fsS http://127.0.0.1:8080/
+crictl --runtime-endpoint=unix:///run/cabinet-<role-id>-runtime/containerd.sock ps
 ```
 
 #### Monitoring
@@ -301,15 +321,12 @@ not answer. Here the application serves Prometheus metrics on port 9090 in
 the private namespace.
 
 ```nix
-# In the role
-system.services.cabinet = {
-  # ... images, secrets and pods
-  idr.telemetry = {
-    metrics.app = {format = "prometheus"; tcp.port = 9090;};
-    alerts.cabinet.rules.CabinetDown = {
-      expr = ''up{source="cabinet"} == 0'';
-      for = "5m";
-    };
+# In the cabinet service
+idr.telemetry = {
+  metrics.app = {format = "prometheus"; tcp.port = 9090;};
+  alerts.cabinet.rules.CabinetDown = {
+    expr = ''up{source="cabinet-${meta.id}"} == 0'';
+    for = "5m";
   };
 };
 ```
@@ -319,11 +336,11 @@ The output of the containers stays on the machine. Read it with `crictl logs`.
 #### Data
 
 Pods can use `emptyDir` for disposable data and a `hostPath` of type
-`Directory` at `/var/lib/idr-local-data/cabinet` for data to keep. All Pods of
-the service share this directory. IDR creates it for root only and preserves it
-across reboots. For a process with another user, create a subdirectory with
-that owner and mount it with `subPath`. The data exists only on this machine,
-so back it up.
+`Directory` at `/var/lib/idr-local-data/cabinet-<role-id>` for data to keep. All
+Pods of the service share this directory. IDR creates it for root only and
+preserves it across reboots. For a process with another user, create a
+subdirectory with that owner and mount it with `subPath`. The data exists only
+on this machine, so back it up.
 
 #### Updates
 

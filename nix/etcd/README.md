@@ -26,20 +26,20 @@ named `etcd-<cluster>@<name>`. Alone in its cluster, it needs no WireGuard
 network, certificate or public address.
 
 ```nix
-# In the role's NixOS module
+# In the store role
 config = lib.mkIf cfg.enable {
-  disko.devices.zpool.p1.datasets.store.type = "zfs_fs";
-  system.services.store = {
+  disko.devices.zpool.p1.datasets."store-${meta.id}".type = "zfs_fs";
+  system.services."store-${meta.id}" = {
     imports = [top.inputs.idr.modules.service.etcd];
-    idr.dataDirs.default = { path = "/p1/store"; requiredMount = true; };
+    idr.dataDirs.default = { path = "/p1/store-${meta.id}"; requiredMount = true; };
     idr.etcd = {
       mode = "host";
       cluster = "main";
       name = "alpha";
       clusterToken = "application-etcd";
     };
-    # Give a namespace of this machine access.
-    idr.network.links.jobs.inbound.etcd = { proto = "tcp"; port = 2379; };
+    # Give the jobs role's namespace on this machine access.
+    idr.network.links."jobs-${top.self.idr.meta.roles.jobs.id}".inbound.etcd = { proto = "tcp"; port = 2379; };
   };
   idr.etcd.clusters.main.rbac = {
     rootPassword = {
@@ -90,6 +90,8 @@ of `beta` and `gamma`. Keep its data, cluster token and RBAC configuration.
 On `alpha`, declare both new peers and name `alpha` as the coordinator.
 
 ```nix
+# nix/machine/alpha/configuration.nix, with the store service in place of the
+# role's above. Here meta is top.self.idr.meta.roles.store.
 idr.secrets = let
   pair = file: {
     sopsFile = file;
@@ -98,47 +100,47 @@ idr.secrets = let
     rotate = null;
   };
 in {
-  etcd-wireguard-key = {
+  "etcd-wireguard-key-${meta.id}" = {
     sopsFile = ./alpha-wireguard.enc.json;
     key = "identity";
     generate.wireguard = {};
     rotate = null;
   };
-  etcd-alpha-beta-psk = pair ./alpha-beta.enc.json;
-  etcd-alpha-gamma-psk = pair ./alpha-gamma.enc.json;
+  "etcd-alpha-beta-psk-${meta.id}" = pair ./alpha-beta.enc.json;
+  "etcd-alpha-gamma-psk-${meta.id}" = pair ./alpha-gamma.enc.json;
 };
 idr.etcd = {
   privateNetwork = {
     listenPort = 61010;
-    privKey = config.idr.secrets.etcd-wireguard-key;
+    privKey = config.idr.secrets."etcd-wireguard-key-${meta.id}";
     peers = [
       {
         endpoint = { address = "192.0.2.12"; port = 61010; };
-        pubKey = top.self.nixosConfigurations.beta.config.idr.secrets.etcd-wireguard-key.publicKey;
-        psk = config.idr.secrets.etcd-alpha-beta-psk;
+        pubKey = top.self.nixosConfigurations.beta.config.idr.secrets."etcd-wireguard-key-${meta.id}".publicKey;
+        psk = config.idr.secrets."etcd-alpha-beta-psk-${meta.id}";
         etcdPeers.main = ["beta"];
       }
       {
         endpoint = { address = "2001:db8::13"; port = 61010; };
-        pubKey = top.self.nixosConfigurations.gamma.config.idr.secrets.etcd-wireguard-key.publicKey;
-        psk = config.idr.secrets.etcd-alpha-gamma-psk;
+        pubKey = top.self.nixosConfigurations.gamma.config.idr.secrets."etcd-wireguard-key-${meta.id}".publicKey;
+        psk = config.idr.secrets."etcd-alpha-gamma-psk-${meta.id}";
         etcdPeers.main = ["gamma"];
       }
     ];
   };
 };
 
-system.services.store = {
+system.services."store-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.etcd];
-  idr.dataDirs.default = { path = "/p1/store"; requiredMount = true; };
+  idr.dataDirs.default = { path = "/p1/store-${meta.id}"; requiredMount = true; };
   idr.etcd = {
     mode = "host";
     cluster = "main";
     name = "alpha";
     membershipCoordinator = "alpha";
     initialClusterState = "existing";
-    cert = config.idr.secrets.etcd-cert;
-    certKey = config.idr.secrets.etcd-cert-key;
+    cert = config.idr.secrets."etcd-cert-${meta.id}";
+    certKey = config.idr.secrets."etcd-cert-key-${meta.id}";
     clusterToken = "application-etcd";
     publicHostname = "etcd-alpha.example.com";
     publicPort = 2379;
@@ -149,8 +151,8 @@ system.services.store = {
 };
 ```
 
-The service name determines the unit, here `store.service`. WireGuard uses
-`cluster` and `name` to derive the member's address.
+The service name determines the unit, here `store-<role-id>.service`.
+WireGuard uses `cluster` and `name` to derive the member's address.
 
 The Raft WireGuard interface and the coordinator's admission socket stay in
 `physical`. The [modular gRPC proxies](etcd-proxy/README.md) and members
@@ -223,27 +225,30 @@ Check clients on every machine before setting `trusted-ca-file` or enabling
 
 Use a [private authority](../idr/certs/README.md#certificate-authorities)
 to issue each member's certificate in the project. Keep its signing key
-with the operators. Each member reads its own key file, and clients
-receive only public trust.
+with the operators: create a role for the authority with
+`idr-mk-role etcd-ca` and enable it on no machine. Only the members of its
+group can then decrypt the key. Each member reads its own key file, and
+clients receive only public trust.
 
 ```nix
-# In the cluster role's flake-module.nix
+# nix/role/etcd-ca/flake-module.nix
 top: {config, lib, ...}: let
-  inherit (lib.importJSON ./meta.json) id;
+  meta = top.self.idr.meta.roles.etcd-ca;
   members = ["alpha" "beta" "gamma"];
   domain = name: "etcd-${name}.example.com";
-  ca = config.idr.secrets."etcd-${id}";
+  ca = config.idr.secrets."etcd-${meta.id}";
 in {
+  # ... generated metadata and module
   idr.secrets = {
-    "etcd-${id}" = {
+    "etcd-${meta.id}" = {
       sopsFile = ./etcd-ca.enc.json;
       generate.ca = {
         domains = map domain members;
         crossCertificates = 4;
       };
     };
-    "next-etcd-${id}".nextOf = ca;
-  } // lib.listToAttrs (map (name: lib.nameValuePair "etcd-${id}-${name}" {
+    "next-etcd-${meta.id}".nextOf = ca;
+  } // lib.listToAttrs (map (name: lib.nameValuePair "etcd-${meta.id}-${name}" {
     sopsFile = ./. + "/etcd-${name}.enc.json";
     generate.certificate = {
       issuer = ca;
@@ -253,20 +258,26 @@ in {
 }
 ```
 
-In the same role, provide the two secrets in the cluster example. On a
+In the store role, provide the two secrets in the cluster example. On a
 machine with a proxy or a remote RBAC controller, give it the authority's
 `caBundle`.
 
 ```nix
-# In the cluster role's NixOS module
+# nix/role/store/nixos-module.nix
 top: {config, lib, ...}: let
-  inherit (lib.importJSON ./meta.json) id;
+  meta = top.self.idr.meta.roles.store;
+  cfg = config.idr.roles.${meta.name};
   s = top.config.idr.secrets;
-  name = config.system.services.store.idr.etcd.name;
+  ca = top.self.idr.meta.roles.etcd-ca.id;
+  name = config.system.services."store-${meta.id}".idr.etcd.name;
 in {
-  idr.secrets = {
-    etcd-cert-key = s."etcd-${id}-${name}";
-    etcd-cert.chainOf = config.idr.secrets.etcd-cert-key;
+  # ... generated role declarations
+
+  config = lib.mkIf cfg.enable {
+    idr.secrets = {
+      "etcd-cert-key-${meta.id}" = s."etcd-${ca}-${name}";
+      "etcd-cert-${meta.id}".chainOf = config.idr.secrets."etcd-cert-key-${meta.id}";
+    };
   };
 }
 ```
@@ -298,10 +309,11 @@ On a machine with a [telemetry collector](../telemetry/README.md), members that
 issue their certificates and proxies with `caBundle` or `caCert` write metrics. They and the
 journal of the host helpers make up the source `idr-etcd`. Each member's
 journal and [etcd's own metrics](https://etcd.io/docs/v3.7/metrics/) belong to
-its modular service, here `store`, also for [mesh members](#mesh-members). Its
-alert group `idr-etcd-member` reports a member that is down or without a
-leader, frequent leader changes, sustained disk latency, individual log
-writes that stall, a high rate of logins and a database near its quota.
+its modular service, here `store-<role-id>`, also for
+[mesh members](#mesh-members). Its alert group `idr-etcd-member` reports a
+member that is down or without a leader, frequent leader changes, sustained
+disk latency, individual log writes that stall, a high rate of logins and a
+database near its quota.
 
 NixOS 26.11 moves the default etcd package from 3.6 to 3.7. For an existing
 cluster, verify that every member runs at least 3.6.11, take a snapshot, then
@@ -358,21 +370,31 @@ that provide the mesh itself as [host members](#cluster-members).
 
 For a new cluster, enable the same role on three VMs with fresh persistent
 storage. The first three instances to enroll form the initial cluster.
-Use a fresh `clusterToken` and a separate mesh ID for each cluster.
+Use a fresh `clusterToken` and a separate mesh ID for each cluster. The
+roles declare their services' mesh IDs in their
+[metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-# In the application store role
-system.services.app-store = {
+# nix/role/app-store/flake-module.nix
+idr.meta.roles.app-store.appStoreId = "aaaaaaaaaaaa";
+
+# nix/role/app/flake-module.nix
+idr.meta.roles.app.appId = "bbbbbbbbbbbb";
+```
+
+```nix
+# In the app-store role
+system.services."app-store-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.etcd];
-  idr.dataDirs.default = {path = "/persist/app-store"; requiredMount = "/persist";};
+  idr.dataDirs.default = {path = "/persist/app-store-${meta.id}"; requiredMount = "/persist";};
   idr.mesh = {
-    id = "aaaaaaaaaaaa";
-    peers."aaaaaaaaaaaa".psk = {
+    id = meta.appStoreId;
+    peers.${meta.appStoreId}.psk = {
       sopsFile = ./members.enc.json;
       key = "psk";
       generate.wireguard.psk = true;
     };
-    peers."bbbbbbbbbbbb" = {
+    peers.${top.self.idr.meta.roles.app.appId} = {
       psk = {sopsFile = ./client.enc.json; key = "psk"; generate.wireguard.psk = true;};
       inbound.client = {proto = "tcp"; port = 2379;};
     };
@@ -388,10 +410,10 @@ system.services.app-store = {
 Keep `initialMembers`, the token and peer URLs for the life of the cluster.
 Each member keeps the founding tickets with its data so it can restore the
 mesh's `etcd-members` value after losing mesh state. Instances generate persistent
-names. Clients can use `http://aaaaaaaaaaaa.mesh:2379` to reach a ready
-member. With automatic membership, the members reach one another on both
-the peer and client ports. Without etcd authentication every service with
-access to the client port can administer the cluster.
+names. Clients can use `http://<id>.mesh:2379`, with the store's mesh ID, to
+reach a ready member. With automatic membership, the members reach one
+another on both the peer and client ports. Without etcd authentication every
+service with access to the client port can administer the cluster.
 
 To expand, start more copies with fresh storage. Each joins a running
 cluster as a non-voting learner, then requests promotion until etcd
@@ -404,8 +426,8 @@ change membership. For HTTPS, use `membership.cacert` for a private CA
 and `membership.cert` and `membership.key` for client certificates.
 
 ```nix
-# In the same role, when etcd requires a password
-system.services.app-store.idr.etcd.membership = {
+# In the app-store service, when etcd requires a password
+idr.etcd.membership = {
   user = "root";
   password = {
     sopsFile = ./membership.enc.json;
@@ -421,9 +443,9 @@ account. Here `issuer` is the role's `generate.ca` declaration. The
 membership client and the HTTPS server trust the same bundle.
 
 ```nix
-# In the same role
-system.services.app-store.idr.etcd.membership = let
-  issuer = top.config.idr.secrets."etcd-${(lib.importJSON ./meta.json).id}";
+# In the app-store service. Here config is the machine's.
+idr.etcd.membership = let
+  issuer = top.config.idr.secrets."etcd-${meta.id}";
 in {
   cacert = issuer.certificate.caBundle;
   key = {
@@ -435,7 +457,7 @@ in {
       usages = ["client"];
     };
   };
-  cert.chainOf = config.system.services.app-store.idr.etcd.membership.key;
+  cert.chainOf = config.system.services."app-store-${meta.id}".idr.etcd.membership.key;
 };
 ```
 
@@ -443,29 +465,29 @@ An outage needs no membership change. To relocate a member, stop the old
 VM and move its whole data directory, including `instance-name.json` and
 `etcd-member.json`. If you set `idr.mesh.instanceName.path`, move that
 file too. To retire a member permanently, stop it and run
-`etcdctl member remove <id>` while a quorum remains. To replace a lost
+`etcdctl member remove <member-id>` while a quorum remains. To replace a lost
 member, fence the old VM, remove its membership and start a fresh copy.
 This also applies to an abandoned learner, which can block another join.
 
 #### Explicit membership
 
-To assign names yourself, give three machines the same role, with
-`memberName` set to `alpha`, `beta` and `gamma` respectively.
+To assign names yourself, give the role a `memberName` option. Enable the
+role on three machines and set it to `alpha`, `beta` and `gamma`.
 
 ```nix
-# In the role
-system.services.app-store = {
+# In the app-store role, in place of the service above
+system.services."app-store-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.etcd];
-  idr.dataDirs.default.path = "/persist/app-store";
+  idr.dataDirs.default.path = "/persist/app-store-${meta.id}";
   idr.mesh = {
-    id = "aaaaaaaaaaaa";
-    instanceName = memberName;
-    peers."aaaaaaaaaaaa".psk = {
+    id = meta.appStoreId;
+    instanceName = cfg.memberName;
+    peers.${meta.appStoreId}.psk = {
       sopsFile = ./members.enc.json;
       key = "psk";
       generate.wireguard.psk = true;
     };
-    peers."bbbbbbbbbbbb" = {
+    peers.${top.self.idr.meta.roles.app.appId} = {
       psk = {sopsFile = ./client.enc.json; key = "psk"; generate.wireguard.psk = true;};
       inbound.client = { proto = "tcp"; port = 2379; };
     };
@@ -483,9 +505,10 @@ Use one service ID and a fresh cluster token per cluster. The members allow
 each other on `peerPort` (2380). The example also grants a client service
 access to `clientPort` (2379). Import the
 [peer module](../mesh/README.md) on the client and connect to
-`http://alpha.aaaaaaaaaaaa.mesh:2379` and the corresponding names for
-`beta` and `gamma`. The mesh encrypts the connections. By default every
-workload granted the client port has full control of this cluster.
+`http://alpha.<id>.mesh:2379`, with the store's mesh ID, and the
+corresponding names for `beta` and `gamma`. The mesh encrypts the
+connections. By default every workload granted the client port has full
+control of this cluster.
 
 Mesh members accept the same `settings`, `autoCompactionRetention`
 and `quotaBackendBytes` as host members. For HTTPS, supply `cert-file`
@@ -502,13 +525,13 @@ under its original name. Keep its entry in `members` during an outage.
 Change live membership manually with
 [etcdctl](https://etcd.io/docs/v3.7/op-guide/runtime-configuration/)
 from an authorized workload. Add one member at a time with
-`etcdctl member add delta --learner --peer-urls=http://delta.aaaaaaaaaaaa.mesh:2380`,
+`etcdctl member add delta --learner --peer-urls=http://delta.<id>.mesh:2380`,
 include `delta` in the role's `members`, start it with empty storage and
-promote it with `etcdctl member promote <id>` once caught up. The deployment
+promote it with `etcdctl member promote <member-id>` once caught up. The deployment
 that starts it can wait for that promotion, so do not wait for the
 deployment first, and check with `etcdctl member list` that the member
 votes before the next change. To retire
-a member, remove it with `etcdctl member remove <id>`, disable its service
+a member, remove it with `etcdctl member remove <member-id>`, disable its service
 and drop its name from the list. To replace a lost member, fence the old
 machine, retire the member and add a fresh one while a quorum remains.
 
@@ -517,19 +540,20 @@ machine, retire the member and add a fresh one while a quorum remains.
 Configure RBAC on one host per cluster. For example:
 
 ```nix
+# In the store role
 idr.etcd.clusters.main.rbac = {
-  caBundle = top.config.idr.secrets."etcd-${(lib.importJSON ./meta.json).id}".certificate.caBundle;
+  caBundle = top.config.idr.secrets."etcd-${top.self.idr.meta.roles.etcd-ca.id}".certificate.caBundle;
   endpoints = [
     { domain = "etcd-alpha.example.com"; }
     { domain = "etcd-beta.example.com"; }
     { domain = "etcd-gamma.example.com"; }
   ];
-  rootPassword = config.idr.secrets.etcd-root-password;
+  rootPassword = {sopsFile = ./root.enc.json; key = "root-password"; generate.password = {}; rotate = null;};
   roles.application.permissions = [
     { target = "/application/"; prefix = true; access = "readwrite"; }
   ];
   users.application = {
-    password = config.idr.secrets.etcd-application-password;
+    password = {sopsFile = ./application.enc.json; key = "application-password"; generate.password = {}; rotate = null;};
     roles = ["application"];
   };
 };
@@ -587,11 +611,13 @@ endpoint with the new one. Omit both to use system trust.
 
 ### Local proxy
 
-For example, expose a cluster locally as `http://application.etcd.internal:1023`:
+For example, expose a cluster locally as
+`http://application.etcd.internal:1023`:
 
 ```nix
+# nix/machine/<name>/configuration.nix
 idr.etcd.proxy.application = {
-  caBundle = top.config.idr.secrets."etcd-${(lib.importJSON ./meta.json).id}".certificate.caBundle;
+  caBundle = top.config.idr.secrets."etcd-${top.self.idr.meta.roles.etcd-ca.id}".certificate.caBundle;
   endpoints = [
     { domain = "etcd-alpha.example.com"; }
     { domain = "etcd-beta.example.com"; }

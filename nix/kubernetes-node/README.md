@@ -17,66 +17,77 @@ Enable this role on every machine of the pool. Each machine generates its
 own worker name at the first start, so the same configuration can run on any
 number of VMs with fresh disks. The machines share one mesh account, so leave
 its [signed access](../mesh/README.md#signed-access) unset: that is for one
-machine each.
+machine each. The role declares the pool's mesh ID in its
+[metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-# In the worker role
-top: {pkgs, ...}: let
-  psk = key: {sopsFile = ./workers.enc.json; inherit key; generate.wireguard.psk = true;};
+# nix/role/workers/flake-module.nix
+idr.meta.roles.workers.poolId = "222222222222";
+```
+
+```nix
+# In the workers role
+top: {config, lib, pkgs, ...}: let
+  roles = top.self.idr.meta.roles;
+  meta = roles.workers;
+  cfg = config.idr.roles.${meta.name};
   # The authority of every server and client in the cluster
-  root = top.config.idr.secrets."kube-<id>".certificate.caBundle;
-  registrar = top.self.nixosConfigurations.control.config.system.services.reg.idr.kubernetes-registrar;
+  root = top.config.idr.secrets."kube-${roles.kube-ca.id}".certificate.caBundle;
+  control = top.self.nixosConfigurations.control.config.system.services;
+  registrar = control."reg-${roles.administration.id}".idr.kubernetes-registrar;
 in {
-  idr.kubernetes-drain.retire.pool = registrar.retired;
-  system.services.pool = {config, ...}: {
-    imports = with top.inputs.idr.modules.service; [
-      kubernetes-node
-      kubernetes-enrollment
-    ];
-    idr.mesh = {
-      id = "222222222222";
-      instanceName.generate = true;
-      peers = {
-        # API servers, which also connect to the kubelets
-        "aaaaaaaaaaaa" = {
-          psk = psk "api-peer";
-          inbound.kubelet = {proto = "tcp"; port = 10250;};
-        };
-        # Registrar
-        "eeeeeeeeeeee".psk = psk "registrar-peer";
-        # Drain controller
-        "dddddddddddd".psk = psk "drain-peer";
-        # Other workers of the pool
-        "222222222222".psk = psk "pool-peer";
-      };
-    };
-    idr.kubernetes-node = {
-      api = {server = "https://aaaaaaaaaaaa.mesh:6443"; caFile = root;};
-      clientCAFile = root;
-      issuers = {
-        client = top.config.idr.secrets."kube-node-client-<id>".certificate.caBundle;
-        serving = top.config.idr.secrets."kube-node-serving-<id>".certificate.caBundle;
-      };
-      transport.mesh.pools = [config.idr.mesh.id];
-      enrollmentTimeout = 720; # Longer than the first cluster bootstrap
-      serviceProbe = [
-        (pkgs.writers.writeNu "probe-worker-service" ''
-          let result = ^${pkgs.curl}/bin/curl --max-time 3 -sS -o /dev/null --cacert ${root} https://10.96.0.1/version | complete
-          if $result.exit_code in [7 28 35] { exit 75 }
-          exit $result.exit_code
-        '')
+  # ... generated role declarations
+
+  config = lib.mkIf cfg.enable {
+    idr.kubernetes-drain.retire."pool-${meta.id}" = registrar.retired;
+    system.services."pool-${meta.id}" = {config, ...}: {
+      imports = with top.inputs.idr.modules.service; [
+        kubernetes-node
+        kubernetes-enrollment
+        # The PSKs that the API servers, the registrar and the drain
+        # controller have for the pool
+        control."api-${roles.control.id}".idr.mesh.peers.${meta.poolId}.module
+        control."reg-${roles.administration.id}".idr.mesh.peers.${meta.poolId}.module
+        control."maintenance-${roles.administration.id}".idr.mesh.peers.${meta.poolId}.module
       ];
+      idr.mesh = {
+        id = meta.poolId;
+        instanceName.generate = true;
+        peers = {
+          # The API servers also connect to the kubelets
+          ${roles.control.apiId}.inbound.kubelet = {proto = "tcp"; port = 10250;};
+          # Other workers of the pool
+          ${meta.poolId}.psk = {sopsFile = ./pool.enc.json; key = "psk"; generate.wireguard.psk = true;};
+        };
+      };
+      idr.kubernetes-node = {
+        api = {server = "https://${roles.control.apiId}.mesh:6443"; caFile = root;};
+        clientCAFile = root;
+        issuers = {
+          client = top.config.idr.secrets."kube-node-client-${roles.control.id}".certificate.caBundle;
+          serving = top.config.idr.secrets."kube-node-serving-${roles.control.id}".certificate.caBundle;
+        };
+        transport.mesh.pools = [config.idr.mesh.id];
+        enrollmentTimeout = 720; # Longer than the first cluster bootstrap
+        serviceProbe = [
+          (pkgs.writers.writeNu "probe-worker-service" ''
+            let result = ^${pkgs.curl}/bin/curl --max-time 3 -sS -o /dev/null --cacert ${root} https://10.96.0.1/version | complete
+            if $result.exit_code in [7 28 35] { exit 75 }
+            exit $result.exit_code
+          '')
+        ];
+      };
+      idr.kubernetes-enrollment = {
+        cluster = "blue";
+        registrar = {server = "https://${roles.administration.regId}.mesh:9443"; caFile = root;};
+      };
+      idr.kubernetes-drain.controller = {
+        host = "${roles.administration.maintenanceId}.mesh";
+        port = 9444;
+        caFile = root;
+      };
+      services.kubelet.idr.kubelet.settings.systemReserved = {cpu = "500m"; memory = "1Gi";};
     };
-    idr.kubernetes-enrollment = {
-      cluster = "blue";
-      registrar = {server = "https://eeeeeeeeeeee.mesh:9443"; caFile = root;};
-    };
-    idr.kubernetes-drain.controller = {
-      host = "dddddddddddd.mesh";
-      port = 9444;
-      caFile = root;
-    };
-    services.kubelet.idr.kubelet.settings.systemReserved = {cpu = "500m"; memory = "1Gi";};
   };
 }
 ```
@@ -91,9 +102,9 @@ and retires its own among them. If a machine takes lists from several
 clusters, keep Node names unique across them. Retirement matches by name
 alone, even across meshes.
 
-On the other side of these peers, name the same fields of `workers.enc.json` and
-open TCP 6443 on the API servers, 9443 on the registrar and 9444 on the drain
-controller to the pool.
+The API servers, the registrar and the drain controller each declare the
+pool as their peer with a PSK of their own, which the pool imports, and open
+TCP 6443, 9443 and 9444 to it.
 Configure the API servers' [access to kubelets](../kubernetes-pki/README.md#api-server-access-to-kubelets).
 Also import the worker parts of the [API network](../kubernetes-api-network/README.md),
 which connects Pods to the API, and of the [add-ons](../kubernetes-addons/README.md),
@@ -174,10 +185,9 @@ The API, registrar and drain controller stay on the mesh. In the role above,
 replace `transport.mesh` and omit the worker peer:
 
 ```nix
-system.services.pool = {
-  idr.kubernetes-node.transport.physical.interface = "fabric";
-  services.cilium.idr.cilium.settings.install-iptables-rules = true;
-};
+# In the pool service
+idr.kubernetes-node.transport.physical.interface = "fabric";
+services.cilium.idr.cilium.settings.install-iptables-rules = true;
 ```
 
 Declare the pool as `"physical"` on the registrar and use IPv4-only Pod and
@@ -223,10 +233,11 @@ default (`PodAndContainerStatsFromCRI`). Its `/metrics/cadvisor` endpoint
 reports the runtime's metrics. Leave this enabled on shared machines so
 kubelet can start while another worker has private cgroups.
 
-On the host, `systemctl show -P MainPID pool-kubelet` and
-`systemctl show -P MainPID pool-containerd` give the host PIDs of the
-daemons. For a worker with shared images, use `pool-containerd-nix-snapshotter`
-for its snapshotter. Replace `pool` with the worker service name.
+On the host, `systemctl show -P MainPID pool-<role-id>-kubelet` and
+`systemctl show -P MainPID pool-<role-id>-containerd` give the host PIDs of the
+daemons. For a worker with shared images, use
+`pool-<role-id>-containerd-nix-snapshotter` for its snapshotter. Replace
+`pool-<role-id>` with the worker service name.
 
 In this mode, Pods on the host network cannot bind ports below 1024, open raw
 sockets or change the worker's network. For a workload that needs this, or
@@ -266,8 +277,8 @@ missing or empty directory whose data you have erased.
 
 ```console
 idr-kubernetes-ids status
-idr-kubernetes-ids retire pool
-idr-kubernetes-ids retire pool --absent /persist/var/lib/idr-kubelet/pool-kubelet --confirm
+idr-kubernetes-ids retire pool-<role-id>
+idr-kubernetes-ids retire pool-<role-id> --absent /persist/var/lib/idr-kubelet/pool-<role-id>-kubelet --confirm
 ```
 
 An unmounted disk can look like a missing or empty directory. Remove empty
@@ -281,10 +292,10 @@ Keep the worker's name with its data.
 
 | Content | Location for `pool` |
 | --- | --- |
-| Generated name | `/var/lib/idr-mesh-names/pool.json` |
-| Enrollment | `/var/lib/idr-kubernetes-node/pool` |
-| Kubelet and local Pod data | `/var/lib/idr-kubelet/pool-kubelet` |
-| Containerd | `/var/lib/pool-containerd` |
+| Generated name | `/var/lib/idr-mesh-names/pool-<role-id>.json` |
+| Enrollment | `/var/lib/idr-kubernetes-node/pool-<role-id>` |
+| Kubelet and local Pod data | `/var/lib/idr-kubelet/pool-<role-id>-kubelet` |
+| Containerd | `/var/lib/pool-<role-id>-containerd` |
 | User IDs of all workers on the machine | `/var/lib/idr-kubernetes-ids` |
 
 IDR preserves them across reboots. To place them on another filesystem, set
@@ -352,17 +363,15 @@ To change `maxPods` or resource reservations without holding up a deployment,
 put them in a bundle:
 
 ```nix
-# In the worker role
-{pkgs, ...}: {
-  system.services.pool.idr.kubernetes-drain.rolling = {
-    wait = 30;
-    bundle = pkgs.writeTextDir "budget/worker.conf" (builtins.toJSON {
-      apiVersion = "kubelet.config.k8s.io/v1beta1";
-      kind = "KubeletConfiguration";
-      maxPods = 64;
-    });
-  };
-}
+# In the pool service
+idr.kubernetes-drain.rolling = {
+  wait = 30;
+  bundle = pkgs.writeTextDir "budget/worker.conf" (builtins.toJSON {
+    apiVersion = "kubelet.config.k8s.io/v1beta1";
+    kind = "KubeletConfiguration";
+    maxPods = 64;
+  });
+};
 ```
 
 The switch then gives the worker 30 seconds to get its turn before queuing
@@ -395,22 +404,19 @@ Omit the `kubernetes-enrollment` import, its settings and the registrar's list
 from the role above, and add:
 
 ```nix
-# In the worker role
-top: {...}: let
-  certificate = name: top.config.idr.secrets.${name}.certificate;
-in {
-  system.services.pool = {
-    idr.mesh.instanceName = "east";
-    idr.kubernetes-node.transport.mesh.ipv4 = "172.22.0.2";
-    services.kubelet.idr.kubelet.credentials = {
-      mode = "preissued";
-      api.client = certificate "kube-east-<id>";
-      serving = certificate "kube-east-serving-<id>";
-    };
-    services.cilium.idr.cilium.api.client = certificate "kube-east-agent-<id>";
-    idr.kubernetes-drain.rolling.enable = false;
-  };
-}
+# In the `let` of the workers role
+certificate = name: top.config.idr.secrets."${name}-${roles.kube-ca.id}".certificate;
+
+# In the pool service, with instanceName in place of its instanceName.generate
+idr.mesh.instanceName = "east";
+idr.kubernetes-node.transport.mesh.ipv4 = "172.22.0.2";
+services.kubelet.idr.kubelet.credentials = {
+  mode = "preissued";
+  api.client = certificate "kube-east";
+  serving = certificate "kube-east-serving";
+};
+services.cilium.idr.cilium.api.client = certificate "kube-east-agent";
+idr.kubernetes-drain.rolling.enable = false;
 ```
 
 Give each worker a different `ipv4`. Omit it on a private network.

@@ -63,7 +63,10 @@ top: {lib, ...}: {
       };
       mirror = nodes.beta.system.services.mirror.idr;
       replica = nodes.alpha.system.services.scanner.idr;
-      offMesh = nodes.beta.system.services.local-scanner.idr.clamav;
+      # Named as a role names its services, with its ID: with the module's
+      # prefix, longer than a user's name may be.
+      localScanner = "local-scanner-0a1b2c3d4e5f";
+      offMesh = nodes.beta.system.services.${localScanner}.idr.clamav;
       endpoint = nodes.alpha.system.services.mail.idr.clamav-client.mail;
       # Prints the names of the contents that are found, each by its own
       # signature. Only a failed connection prints "unreachable". Any other
@@ -143,7 +146,7 @@ top: {lib, ...}: {
             owner = "local scanner";
           }
         ];
-        system.services.local-scanner = {
+        system.services.${localScanner} = {
           imports = [scanner];
           idr.dataDirs.default.path = "/srv/local-scanner";
           idr.clamav.settings.LocalSocketGroup = socketGroup;
@@ -217,8 +220,10 @@ top: {lib, ...}: {
             for machine in [alpha, beta]:
                 retry(lambda _: scan(machine, socket_path) == "amber basalt", timeout=timedelta(seconds=120))
             retry(lambda _: scan(beta, "${offMesh.socket}") == "amber basalt", timeout=timedelta(seconds=120))
-            listeners = beta.succeed(inside("ss -Hltn 'sport = :${toString offMesh.port}'", "local-scanner"))
+            listeners = beta.succeed(inside("ss -Hltn 'sport = :${toString offMesh.port}'", "${localScanner}"))
             assert listeners.strip() == "", listeners
+            user = beta.succeed("systemctl show -P User ${localScanner}.service").strip()
+            assert user == "${offMesh.instance}" and user.startswith("clamav-local-scanner-0") and len(user) == 31, user
 
         with subtest("an unprivileged service needs the socket's group to scan"):
             unprivileged = "systemd-run --quiet --pipe --wait --collect -p DynamicUser=yes "

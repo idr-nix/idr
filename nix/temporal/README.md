@@ -15,33 +15,46 @@ Enable the same `engine` role on three machines in the
 [mesh](../mesh/README.md). Use a shared, highly available
 [PostgreSQL](../postgresql/README.md) cluster. Give each Temporal cluster
 its own pair of databases for workflow state and for finding executions.
+The roles declare their services' mesh IDs in their
+[metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-# In the database role, engineId is the Temporal role's mesh ID.
-system.services.db.idr.postgresql = {
+# nix/role/engine/flake-module.nix
+idr.meta.roles.engine.engineId = "aaaaaaaaaaaa";
+
+# nix/role/archive/flake-module.nix
+idr.meta.roles.archive.archiveId = "bbbbbbbbbbbb";
+
+# nix/role/workflows/flake-module.nix
+idr.meta.roles.workflows.workflowsId = "cccccccccccc";
+```
+
+```nix
+# In the db service
+idr.postgresql = {
   clients.temporal = {
-    meshId = engineId;
+    meshId = top.self.idr.meta.roles.engine.engineId;
     psk = {sopsFile = ./temporal.enc.json; key = "psk"; generate.wireguard.psk = true;};
   };
   databases.temporal_visibility.owner = "temporal";
 };
 ```
 
-The frontend serves applications and the Web UI on gRPC port 7233. The
-[Envoy ingress](../envoy/README.md#gateways) with mesh ID `edgeId` serves
-both [Authelia](../authelia/README.md) and the UI.
+The frontend serves applications and the Web UI on gRPC port 7233. An
+[Envoy ingress](../envoy/README.md#gateways) serves both
+[Authelia](../authelia/README.md) and the UI.
 
 ```nix
 # In the engine role
-system.services.engine = let
-  db = top.self.nixosConfigurations.db1.config.system.services.db;
+system.services."engine-${meta.id}" = let
+  db = top.self.nixosConfigurations.db1.config.system.services."db-${top.self.idr.meta.roles.db.id}";
 in {
   imports = [
     top.inputs.idr.modules.service.temporal
     db.idr.postgresql.clients.temporal.module
   ];
-  idr.mesh.id = engineId;
-  idr.mesh.peers.${edgeId} = {
+  idr.mesh.id = meta.engineId;
+  idr.mesh.peers.${top.self.idr.meta.roles.ingress.ingressId} = {
     names = ["auth.example.com"];
     psk = {sopsFile = ./edge.enc.json; key = "engine"; generate.wireguard.psk = true;};
   };
@@ -66,12 +79,12 @@ in {
       searchAttributes.RecordingId = "Keyword";
     };
     clients.archive = {
-      meshId = archiveId;
+      meshId = top.self.idr.meta.roles.archive.archiveId;
       psk = {sopsFile = ./archive.enc.json; key = "psk"; generate.wireguard.psk = true;};
       namespace = "archive";
     };
     clients.ui = {
-      meshId = uiId;
+      meshId = top.self.idr.meta.roles.workflows.workflowsId;
       psk = {sopsFile = ./ui.enc.json; key = "psk"; generate.wireguard.psk = true;};
       namespace = "archive";
     };
@@ -121,8 +134,8 @@ imports `top.inputs.idr.modules.nixos.oidc-tokens`.
 
 ```nix
 # In the archive role
-system.services.archive = {config, ...}: let
-  engine = top.self.nixosConfigurations.engine1.config.system.services.engine;
+system.services."archive-${meta.id}" = {config, ...}: let
+  engine = top.self.nixosConfigurations.engine1.config.system.services."engine-${top.self.idr.meta.roles.engine.id}";
   client = config.idr.temporal-client.archive;
   token = config.idr.oidc-tokens.temporal;
 in {
@@ -130,8 +143,8 @@ in {
     engine.idr.temporal.clients.archive.module
     top.inputs.idr.modules.service.oidc-tokens
   ];
-  idr.mesh.id = archiveId;
-  idr.mesh.peers.${edgeId} = {
+  idr.mesh.id = meta.archiveId;
+  idr.mesh.peers.${top.self.idr.meta.roles.ingress.ingressId} = {
     names = ["auth.example.com"];
     psk = {sopsFile = ./edge.enc.json; key = "archive"; generate.wireguard.psk = true;};
   };
@@ -161,7 +174,7 @@ in {
 The mesh resolves `client.host` to ready frontends and encrypts the
 connection. `client.namespace` selects the namespace. The token grants
 access. Confirm the [device code](../oidc-tokens/README.md#a-users-token-on-a-machine)
-from `systemctl status archive-oidc-token-temporal` as `archive-worker`
+from `systemctl status archive-<role-id>-oidc-token-temporal` as `archive-worker`
 on each new worker machine. IDR keeps both token files current.
 For another issuer that grants the worker's groups directly to a
 confidential client, use the [client credentials grant](../oidc-tokens/README.md#a-workloads-token)
@@ -187,19 +200,19 @@ Authelia and the Envoy ingress are optional. To use another OIDC issuer,
 set `settings.auth.providers[].providerUrl` and register the UI there.
 
 ```nix
-# In the UI role
-system.services.workflows = {config, ...}: let
-  engine = top.self.nixosConfigurations.engine1.config.system.services.engine;
+# In the workflows role
+system.services."workflows-${meta.id}" = {config, ...}: let
+  engine = top.self.nixosConfigurations.engine1.config.system.services."engine-${top.self.idr.meta.roles.engine.id}";
   client = config.idr.temporal-client.ui;
 in {
   imports = [
     top.inputs.idr.modules.service.temporal-ui
     engine.idr.temporal.clients.ui.module
   ];
-  idr.mesh.id = uiId;
-  idr.mesh.peers.${edgeId}.names = ["auth.example.com"];
+  idr.mesh.id = meta.workflowsId;
+  idr.mesh.peers.${top.self.idr.meta.roles.ingress.ingressId}.names = ["auth.example.com"];
   idr.envoy.gateways.public = {
-    id = edgeId;
+    id = top.self.idr.meta.roles.ingress.ingressId;
     psk = {sopsFile = ./edge.enc.json; key = "ui"; generate.wireguard.psk = true;};
   };
   idr.temporal-ui = {
@@ -232,9 +245,9 @@ with `rotate = null` until the matching registration is replaced. Use
 at the prompt and store only the digest in Authelia's `clients.enc.json`.
 
 ```nix
-# In the authentication role
-system.services.auth.idr.authelia.settings.identity_providers.oidc = let
-  ui = top.self.nixosConfigurations.ui1.config.system.services.workflows;
+# In the auth service
+idr.authelia.settings.identity_providers.oidc = let
+  ui = top.self.nixosConfigurations.ui1.config.system.services."workflows-${top.self.idr.meta.roles.workflows.id}";
   common = {
     claims_policy = "temporal";
     audience = ["temporal"];
@@ -274,27 +287,24 @@ audience and maps groups to roles on the namespace captured by
 Without `global.authorization`, every frontend client has full access.
 
 ```nix
-# In the ingress role
-system.services.ingress = let
+# In the ingress service. Here roles is top.self.idr.meta.roles.
+imports = let
   services = machine: top.self.nixosConfigurations.${machine}.config.system.services;
-  https = {proto = "tcp"; port = 443;};
-in {
-  imports = [
-    (services "engine1").engine.idr.mesh.peers.${edgeId}.module
-    (services "worker1").archive.idr.mesh.peers.${edgeId}.module
-    (services "ui1").workflows.idr.envoy.gateways.public.module
-  ];
-  idr.mesh.peers = {
-    ${engineId}.inbound.https = https;
-    ${archiveId}.inbound.https = https;
-    ${uiId}.inbound.https = https;
-  };
+in [
+  (services "engine1")."engine-${roles.engine.id}".idr.mesh.peers.${meta.ingressId}.module
+  (services "worker1")."archive-${roles.archive.id}".idr.mesh.peers.${meta.ingressId}.module
+  (services "ui1")."workflows-${roles.workflows.id}".idr.envoy.gateways.public.module
+];
+idr.mesh.peers = {
+  ${roles.engine.engineId}.inbound.https = {proto = "tcp"; port = 443;};
+  ${roles.archive.archiveId}.inbound.https = {proto = "tcp"; port = 443;};
+  ${roles.workflows.workflowsId}.inbound.https = {proto = "tcp"; port = 443;};
 };
 ```
 
 Serve both names over HTTPS. The UI contacts `auth.example.com` at
 startup. Use a certificate trusted by these services. Run the same
-UI role on several machines for rolling restarts.
+`workflows` role on several machines for rolling restarts.
 
 To rotate the UI login, generate a second password under a new SOPS key.
 Register a second client ID with its digest and the same callback, claims
@@ -325,8 +335,8 @@ Use `dynamicConfig` for live settings, for example a per-frontend request
 limit. Temporal logs these values, so keep secrets out.
 
 ```nix
-# In the engine role
-system.services.engine.idr.temporal.dynamicConfig."frontend.rps" = [{value = 2000;}];
+# In the engine service
+idr.temporal.dynamicConfig."frontend.rps" = [{value = 2000;}];
 ```
 
 Each replica runs all five server services. Use `services` to run a
@@ -373,5 +383,5 @@ With [monitoring](../../docs/monitoring.md), the collector scrapes
 metrics on loopback port `metricsPort` and samples a fraction of new
 traces set by `traceSampleRatio`. Alerts cover frontend errors, slow
 workflow starts, database latency and pool use, aging task queues and
-provisioning failures. Check `journalctl -u engine-provision` for errors
+provisioning failures. Check `journalctl -u engine-<role-id>-provision` for errors
 applying namespace and search attribute declarations.

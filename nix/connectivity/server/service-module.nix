@@ -124,7 +124,7 @@ in {
           };
         };
       };
-      example = lib.literalExpression ''top.config.idr.secrets."tls-connectivity".certificate'';
+      example = lib.literalExpression ''top.config.idr.secrets."tls-connectivity-''${meta.id}".certificate'';
       description = "Certificate for `domain`: the `certificate` attribute of a generated key, or the secrets `cert` and `certKey`. NATS and TURN load a renewed one without a restart.";
     };
     caFile = mkOption {

@@ -1,4 +1,6 @@
 top: {lib, ...}: {
+  imports = top.idr-lib.importModules ./checks top;
+
   # These join the modules of the same names from kubernetes-node, so that a
   # worker has the option wherever it is declared.
   flake.modules = {

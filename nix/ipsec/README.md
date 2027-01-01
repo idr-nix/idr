@@ -16,43 +16,50 @@ be able to read the WireGuard PSK source. Keep it separate from the IKE
 credential shared with the customer.
 [Runtime secrets](../secrets/README.md#secrets-in-module-options)
 
+The roles declare their services' mesh IDs in their
+[metadata](../../docs/mk-role.md#role-metadata).
+
 ```nix
-# On vpn-1
-top: {...}: let
-  sipId = "222222222222";
-in {
-  networking.nftables.enable = true;
-  system.services.customer-vpn = {
-    imports = [top.inputs.idr.modules.service.ipsec];
-    idr.mesh = {
-      id = "111111111111";
-      peers.${sipId}.psk = {
-        sopsFile = ./sip-mesh.enc.json;
-        key = "psk";
-        generate.wireguard.psk = true;
-      };
-    };
-    idr.ipsec = {
-      localAddress = "203.0.113.1";
-      remoteAddresses = ["198.51.100.9"];
-      localId = "@our-gateway";
-      remoteId = "@customer-gateway";
-      authentication.psk = {sopsFile = ./customer-ike.enc.json; key = "psk";};
-      localSubnets = ["100.64.10.0/24"];
-      remoteSubnets = ["192.168.40.0/24"];
-      swanctl.connection.reauth_time = "8h";
-      attachments.${sipId} = {
-        addresses = ["100.64.10.1"];
-        inbound = [
-          {proto = "udp"; port = 5060;}
-          {proto = "udp"; port = {from = 20000; to = 29999;};}
-        ];
-        outbound = [{proto = "udp"; port = 5060;}];
-        outboundLocal = [{proto = "udp"; port = {from = 20000; to = 29999;};}];
-      };
+# nix/role/vpn/flake-module.nix
+idr.meta.roles.vpn.customerVpnId = "111111111111";
+
+# nix/role/sip/flake-module.nix
+idr.meta.roles.sip.privateSipId = "222222222222";
+```
+
+```nix
+# In the vpn role on vpn-1
+networking.nftables.enable = true;
+system.services."customer-vpn-${meta.id}" = {
+  imports = [top.inputs.idr.modules.service.ipsec];
+  idr.mesh = {
+    id = meta.customerVpnId;
+    peers.${top.self.idr.meta.roles.sip.privateSipId}.psk = {
+      sopsFile = ./sip-mesh.enc.json;
+      key = "psk";
+      generate.wireguard.psk = true;
     };
   };
-}
+  idr.ipsec = {
+    localAddress = "203.0.113.1";
+    remoteAddresses = ["198.51.100.9"];
+    localId = "@our-gateway";
+    remoteId = "@customer-gateway";
+    authentication.psk = {sopsFile = ./customer-ike.enc.json; key = "psk";};
+    localSubnets = ["100.64.10.0/24"];
+    remoteSubnets = ["192.168.40.0/24"];
+    swanctl.connection.reauth_time = "8h";
+    attachments.${top.self.idr.meta.roles.sip.privateSipId} = {
+      addresses = ["100.64.10.1"];
+      inbound = [
+        {proto = "udp"; port = 5060;}
+        {proto = "udp"; port = {from = 20000; to = 29999;};}
+      ];
+      outbound = [{proto = "udp"; port = 5060;}];
+      outboundLocal = [{proto = "udp"; port = {from = 20000; to = 29999;};}];
+    };
+  };
+};
 ```
 
 | Attachment rule | Allows a new flow |
@@ -116,10 +123,11 @@ Import the generated module into the workload on any machine in the same
 mesh cluster.
 
 ```nix
-system.services.private-sip.imports = let
-  ipsec = top.self.nixosConfigurations.vpn-1.config.system.services.customer-vpn;
+# In the private-sip service
+imports = let
+  ipsec = top.self.nixosConfigurations.vpn-1.config.system.services."customer-vpn-${top.self.idr.meta.roles.vpn.id}";
 in [
-  ipsec.idr.ipsec.attachments."222222222222".module
+  ipsec.idr.ipsec.attachments.${meta.privateSipId}.module
 ];
 ```
 
@@ -151,8 +159,8 @@ Choose how the customer reaches the active IPsec gateway.
   must move delivery even if the previous machine still holds the address.
   If a systemd service moves the address, add its name without `.service`
   to `idr.mesh.singleton.units`. Order it before
-  `idr-ipsec-vpn-<service>.service` and withdraw the address on stop. The
-  uplink is in the `physical` namespace, so give the service
+  `idr-ipsec-vpn-customer-vpn-<role-id>.service` and withdraw the address
+  on stop. The uplink is in the `physical` namespace, so give the service
   `serviceConfig.NetworkNamespacePath = "/run/netns/physical"`.
   [Floating IP power-loss and handoff test](checks/failover.nix)
 
@@ -169,10 +177,10 @@ private addresses between replicas.
 Run these commands as root on the active IPsec gateway.
 
 ```sh
-systemctl status idr-ipsec-vpn-customer-vpn.service
+systemctl status idr-ipsec-vpn-customer-vpn-<role-id>.service
 swanctl --list-sas --uri unix:///run/idr-ipsec/charon.vici
-nsenter --net=/run/idr-mesh-netns/customer-vpn/namespace ip route
-nsenter --net=/run/idr-mesh-netns/customer-vpn/namespace ip -6 route
+nsenter --net=/run/idr-mesh-netns/customer-vpn-<role-id>/namespace ip route
+nsenter --net=/run/idr-mesh-netns/customer-vpn-<role-id>/namespace ip -6 route
 ```
 
 Send traffic to an allowed address, protocol and port. Check that the
@@ -186,19 +194,14 @@ takes the daemon's
 settings.
 
 ```nix
-# On vpn-1
-top: {...}: {
-  idr.ipsec.daemon.settings.charon-systemd.journal = {ike = 2; cfg = 2;};
-  system.services.customer-vpn = {
-    # ...
-  };
-}
+# In the vpn role, beside the customer-vpn service
+idr.ipsec.daemon.settings.charon-systemd.journal = {ike = 2; cfg = 2;};
 ```
 
 A [telemetry collector](../telemetry/README.md) receives the journal of
 charon, the IKE daemon of all gateways on the machine, as the source
-`idr-ipsec`, and that of `idr-ipsec-vpn-<service>.service` as the source of
-the gateway service.
+`idr-ipsec`, and that of `idr-ipsec-vpn-customer-vpn-<role-id>.service` as the
+source of the gateway service.
 
 For each gateway, `idr_ipsec_tunnel_up` is 1 while a CHILD_SA is installed
 or rekeying. An initiator that shares another site's IKE association
@@ -214,5 +217,5 @@ byte and packet counters continue across rekeys and reset when the
 controller restarts. This query shows received bytes per second.
 
 ```promql
-rate(idr_ipsec_received_bytes_total{source="customer-vpn"}[5m])
+rate(idr_ipsec_received_bytes_total{source="customer-vpn-<role-id>"}[5m])
 ```

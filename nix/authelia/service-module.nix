@@ -27,10 +27,10 @@ top: {
   unit = config.systemd.unitName or (baseNameOf (dirOf config.configData."authelia.yml".path));
   # The dynamic user and state directory, of at most 31 characters, as user
   # names are.
-  instance =
-    if builtins.match "[A-Za-z0-9_-]{1,22}" unit != null
-    then "authelia-${unit}"
-    else "authelia-${builtins.substring 0 16 (builtins.hashString "sha256" unit)}";
+  instance = top.idr-lib.boundedName {
+    prefix = "authelia-";
+    name = unit;
+  };
   state = "/var/lib/${instance}";
   credentials = "/run/credentials/${unit}.service";
 

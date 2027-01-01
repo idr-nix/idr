@@ -18,10 +18,12 @@ top: {
   inherit (systemdPackage.stdenv.hostPlatform) system;
   pkgs = top.inputs.nixpkgs.legacyPackages.${system};
   unit = config.systemd.unitName or (baseNameOf (dirOf config.configData."rustfs.json".path));
-  instance =
-    if builtins.match "[A-Za-z0-9_-]{1,25}" unit != null
-    then unit
-    else "rustfs-${builtins.substring 0 16 (builtins.hashString "sha256" unit)}";
+  instance = top.idr-lib.boundedName {
+    prefix = "rustfs-";
+    name = unit;
+    preferred = unit;
+    limit = 25;
+  };
   runtime = "/run/${instance}";
   # The drives under the same paths in every member, whatever its unit's name:
   # a pool's argument gives one path for all of them. A unit's own temporary

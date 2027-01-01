@@ -1,5 +1,5 @@
 top: {lib, ...}: {
-  imports = [(lib.modules.importApply ./worker/flake-module.nix top)];
+  imports = [(lib.modules.importApply ./worker/flake-module.nix top)] ++ top.idr-lib.importModules ./checks top;
   flake.modules.service.kubernetes-pod-mesh = lib.modules.importApply ./service-module.nix top;
   flake.modules.nixos.kubernetes-pod-mesh = {
     config,

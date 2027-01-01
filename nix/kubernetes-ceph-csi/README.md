@@ -13,12 +13,11 @@ Each driver reaches Ceph as three CephX clients, such as `blue-rbd-a`,
 [rotate](#rotate-a-key) without interruption. Declare one
 [generated secret](../secrets/README.md#generate-a-sops-value) for each driver,
 in a file of its own. IDR derives the keys of the three clients from it. The
-declaration below gives the storage role all clients of each driver. There, the pools,
-the filesystem `shared` and the [workers'](../kubernetes-node/README.md) mesh
-service `222222222222` already exist.
+example below gives the storage role all clients of each driver. There, the
+pools and the filesystem `shared` already exist.
 
-The `clients` entries also admit the workers to the monitors and daemons. On
-the workers, add the Ceph service to `idr.mesh.peers` with the same PSK. For
+The `clients` entries also admit the [workers](../kubernetes-node/README.md) to
+the monitors and daemons, and the workers import the matching peer. For
 another Ceph cluster, create the same clients and the subvolume group `csi`
 there, and open the monitors, OSDs and metadata servers to the workers. Give
 `client` the keys of that cluster in place of `key`, as secrets in `keys.a`,
@@ -26,26 +25,29 @@ there, and open the monitors, OSDs and metadata servers to the workers. Give
 
 ### Install the drivers
 
-Share one declaration between the roles that run these services and keep only
-the matching assignments in each. See
+Declare the drivers in the service that runs
+[bootstrap](../kubernetes-bootstrap/README.md#the-administration-role), which
+installs them. The services of the drain controller, the publisher, Ceph and the
+workers take their parts from there. In this example the machine `control` runs
+the administration role and `storage-a` the storage role. See
 [Kubernetes on IDR](../../docs/kubernetes.md) for the services themselves.
 
 ```nix
-top: {lib, pkgs, ...}: let
-  clusterID = "6f1c2a34-9d0e-4b7a-8c15-2e9f0a1b3c4d";
+# In the administration role
+top: {config, lib, pkgs, ...}: let
+  roles = top.self.idr.meta.roles;
+  meta = roles.administration;
+  cfg = config.idr.roles.${meta.name};
+  inherit (config.system.services."initialize-${meta.id}".idr.kubernetes-ceph-csi.drivers) rbd cephfs;
+  clusterID = top.self.nixosConfigurations.storage-a.config.system.services."ceph-${roles.storage.id}".idr.ceph.settings.global.fsid;
   client = name: {
     inherit name;
-    key = {
-      sopsFile = ./. + "/${name}.enc.json";
-      key = "key";
-      generate.random = {};
-    };
+    key = {sopsFile = ./. + "/${name}.enc.json"; key = "key"; generate.random = {};};
   };
-  csi = driver: storageClass: top.idr-lib.kubernetesCephCSI pkgs {
-    inherit driver;
+  driver = name: storageClass: {
     maintenance = true;
     hostWorkers = false;
-    client = client "blue-${driver}";
+    client = client "blue-${name}";
     values = {
       cephconf = ''
         [global]
@@ -59,63 +61,97 @@ top: {lib, pkgs, ...}: let
       storageClass = storageClass // {create = true; inherit clusterID; reclaimPolicy = "Delete";};
     };
   };
-  rbd = csi "rbd" {
-    name = "block";
-    pool = "rbd";
-    imageFeatures = "layering";
-    mapOptions = "ms_mode=prefer-crc";
-  };
-  cephfs = csi "cephfs" {
-    name = "files";
-    fsName = "shared";
-    pool = "fs_data";
-    kernelMountOptions = "ms_mode=prefer-crc";
-  };
-  workers = caps: {
-    meshId = "222222222222";
-    psk = {sopsFile = ./workers-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-    inherit caps;
-  };
 in {
-  # On the workers' machines, once per worker service
-  imports = [(rbd.host "pool") (cephfs.host "pool")];
+  # ... generated role declarations
 
-  system.services = {
-    ceph.idr.ceph = {
-      clients =
-        rbd.cephClients (workers {
-          mon = "profile rbd";
-          mgr = "profile rbd pool=rbd";
-          osd = "profile rbd pool=rbd";
-        })
-        // cephfs.cephClients (workers {
-          mon = "allow r";
-          mgr = "allow rw";
-          osd = "allow rw tag cephfs *=shared";
-          mds = "allow rw fsname=shared";
-        });
-      cluster.fs.shared.subvolume_groups.csi = {};
+  config = lib.mkIf cfg.enable {
+    system.services."initialize-${meta.id}" = {
+      imports = [top.inputs.idr.modules.service.kubernetes-ceph-csi];
+      idr.kubernetes-ceph-csi.drivers = lib.mapAttrs driver {
+        rbd = {
+          name = "block";
+          pool = "rbd";
+          imageFeatures = "layering";
+          mapOptions = "ms_mode=prefer-crc";
+        };
+        cephfs = {
+          name = "files";
+          fsName = "shared";
+          pool = "fs_data";
+          kernelMountOptions = "ms_mode=prefer-crc";
+        };
+      };
     };
-    initialize.idr.kubernetes-bootstrap.infrastructure = rbd.infrastructure ++ cephfs.infrastructure;
-    maintenance.idr.kubernetes-drain-controller = {
+    system.services."maintenance-${meta.id}".idr.kubernetes-drain-controller = {
       managedInfrastructure = rbd.managedInfrastructure // cephfs.managedInfrastructure;
       capabilities = rbd.capabilities ++ cephfs.capabilities;
     };
-    publish.idr.kubernetes-state = {...}: {
-      imports = [rbd.state cephfs.state];
+    system.services."publish-${meta.id}".idr.kubernetes-state = {...}: {
+      imports = [(rbd.state pkgs) (cephfs.state pkgs)];
       bootstrapUser = "blue:bootstrap";
     };
   };
 }
 ```
 
+```nix
+# In the storage role
+top: {config, lib, pkgs, ...}: let
+  roles = top.self.idr.meta.roles;
+  meta = roles.storage;
+  cfg = config.idr.roles.${meta.name};
+  inherit (top.self.nixosConfigurations.control.config.system.services."initialize-${roles.administration.id}".idr.kubernetes-ceph-csi.drivers) rbd cephfs;
+in {
+  # ... generated role declarations
+
+  config = lib.mkIf cfg.enable {
+    system.services."ceph-${meta.id}" = {config, ...}: let
+      # The workers as clients of Ceph
+      workers = caps: {
+        meshId = roles.workers.poolId;
+        psk = config.idr.secrets.workers-psk;
+        inherit caps;
+      };
+    in {
+      idr.secrets.workers-psk = {sopsFile = ./workers-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+      idr.ceph = {
+        clients =
+          rbd.cephClients pkgs (workers {
+            mon = "profile rbd";
+            mgr = "profile rbd pool=rbd";
+            osd = "profile rbd pool=rbd";
+          })
+          // cephfs.cephClients pkgs (workers {
+            mon = "allow r";
+            mgr = "allow rw";
+            osd = "allow rw tag cephfs *=shared";
+            mds = "allow rw fsname=shared";
+          });
+        cluster.fs.shared.subvolume_groups.csi = {};
+      };
+    };
+  };
+}
+```
+
+```nix
+# In the `let` of the workers role
+inherit (top.self.nixosConfigurations.control.config.system.services."initialize-${roles.administration.id}".idr.kubernetes-ceph-csi.drivers) rbd cephfs;
+ceph = top.self.nixosConfigurations.storage-a.config.system.services."ceph-${roles.storage.id}";
+
+# In its pool service, added to its imports
+imports = [rbd.worker cephfs.worker ceph.idr.mesh.peers.${meta.poolId}.module];
+```
+
 - `clusterID` identifies the Ceph cluster to the drivers. The monitors are
   listed by address because Pods cannot resolve `.mesh` names. The mesh
   assigns the addresses when the monitors first start, so deploy the storage
-  role first and read them there with `idr-ceph ceph ceph mon dump`. The
-  kernel clients need the `ms_mode` options for port 3300.
-- The key files are encrypted for the storage role's machines and the
-  publisher's machine.
+  role first and read them there with `idr-ceph ceph-<role-id> ceph mon dump`.
+  The kernel clients need the `ms_mode` options for port 3300.
+- The keys stay in the files of the administration role. The machines of the
+  storage role become recipients of these files. Pass each machine's own `pkgs`
+  to `cephClients` and `state`, so it can derive the CephX keys on its own
+  architecture.
 - The publisher writes only the key in use, to the separate namespaces
   `csi-rbd-keys` and `csi-cephfs-keys`. Set `bootstrapUser` once on the
   publisher so bootstrap can install grants in every imported namespace.
@@ -124,7 +160,7 @@ in {
 - `state` also admits the provisioners to update claims in the declaration's
   [namespaces](../kubernetes-state/README.md#delegate-a-namespace), as a
   resize needs. Give other declarations with claims
-  `limitedWriters = rbd.state.limitedWriters ++ cephfs.state.limitedWriters;`.
+  `limitedWriters = (rbd.state pkgs).limitedWriters ++ (cephfs.state pkgs).limitedWriters;`.
 - `hostWorkers = false` leaves out the chart's node plugin, which only
   [workers with `isolation = "host"`](#worker-isolation) run. The drivers
   then install no privileged container, and the API servers keep
@@ -135,10 +171,19 @@ in {
 [upstream Helm charts](https://ceph.github.io/csi-charts/). For volume
 snapshots, install the snapshot CRDs and controller and set `snapshots = true`.
 
-To give CephFS resizes their own access, add
-`clients = lib.optionalAttrs (driver == "cephfs") {expand = client "blue-expand";};`
-beside `client` and `controllerExpandSecret = "expand";` beside `fsName`.
-In the storage role, add `// cephfs.cephClientsFor "expand" (workers caps)`
+To give CephFS resizes their own access, add a client for them and name its
+Secret in the storage class:
+
+```nix
+# In the initialize service, in a lib.mkMerge with the drivers above
+idr.kubernetes-ceph-csi.drivers.cephfs = {
+  clients.expand = client "blue-expand";
+  values.storageClass.controllerExpandSecret = "expand";
+};
+```
+
+In the storage role, add
+`// cephfs.cephClientsFor pkgs "expand" (workers caps)`
 with the capabilities for this operation. Rotate `blue-expand.enc.json`
 independently, as below. Other operations take their own Secret the same way.
 `secrets` still accepts arbitrary Secret data. A CephX key given there
@@ -155,17 +200,19 @@ volumes keep their own reclaim policy.
 ### Choose the workers
 
 The charts place the drivers on all workers. If only some of them can use
-Ceph, import the host modules only there and set `selectWorkers = true` in
-the declaration. The
+Ceph, import the drivers' `worker` modules only there and set
+`selectWorkers = true` in the declaration. The
 [drain controller](../kubernetes-drain/README.md#worker-capabilities), which
 accepts the drivers' `capabilities` as in the example, then labels each
-worker that imports a driver's host module, such as with
+worker that imports a driver's module, such as with
 `idr.io.node-restriction.kubernetes.io/csi-rbd: "true"` after the driver's
 namespace. The driver runs only there. Use the same `nodeSelector` in Pods
 that mount its volumes.
 
 The workers need a [kernel that supports Ceph clients](../ceph/README.md#clients).
-The host modules load `rbd` and `ceph` and close the worker's device policy.
+The `worker` modules load `rbd` and `ceph` and close the worker's device
+policy, through `modules.nixos.kubernetes-ceph-csi`, which the machine imports
+with IDR's other modules.
 Grant other devices that its Pods use in the worker's slice.
 
 ### Connect the provisioners
@@ -186,9 +233,9 @@ one more eligible Node than replicas, so that a drained worker's provisioner
 has a place to go.
 
 A monitor keeps its address with its state. After you add or replace one,
-update `monitors` from `idr-ceph ceph ceph mon dump` and deploy. The drivers
-need one listed monitor that answers, so do this before all the listed ones
-have been replaced.
+update `monitors` from `idr-ceph ceph-<role-id> ceph mon dump` and deploy. The
+drivers need one listed monitor that answers, so do this before all the listed
+ones have been replaced.
 
 ### Worker isolation
 
@@ -196,10 +243,10 @@ Claims with a filesystem work on both kinds of
 [worker](../kubernetes-node/README.md#isolation) and can move between them.
 
 On a worker with its own user namespace, the default, the node plugin runs
-as services on the machine, such as `pool-csi-rbd` and `pool-csi-rbd-driver`.
-They check each request against the Kubernetes API and map the volume's
-owners to the Pod. Ceph stores the same numeric owners for both kinds of
-worker. Keep these limits in mind:
+as services on the machine, such as `pool-<role-id>-csi-rbd` and
+`pool-<role-id>-csi-rbd-driver`. They check each request against the Kubernetes
+API and map the volume's owners to the Pod. Ceph stores the same numeric owners
+for both kinds of worker. Keep these limits in mind:
 
 - File owners have to be between 0 and 65535.
 - Only the kernel clients are available. CephFS needs metadata servers that
@@ -239,12 +286,9 @@ Claims with `volumeMode: Block` need a worker with `isolation = "host"` that
 enables them:
 
 ```nix
-{
-  system.services.pool.idr = {
-    kubernetes-node.isolation = "host";
-    kubernetes-ceph-csi.rawBlock.enable = true;
-  };
-}
+# In the pool service
+idr.kubernetes-node.isolation = "host";
+idr.kubernetes-ceph-csi.rawBlock.enable = true;
 ```
 
 **Root on this worker can open every RBD device mapped on the machine**,
@@ -334,12 +378,12 @@ refuses a group of volumes the worker tries smaller groups. A disruption
 budget can still delay the group.
 
 On workers with their own user namespace, the log of the node plugin's
-service, such as `pool-csi-rbd`, names each volume that is still mounted with
-the previous client, with the Pods on the worker that use it. With telemetry,
-an alert names a volume that stays on the old client for a day, such as when
-a disruption budget never allows the move. Then stop these Pods, or move them
-yourself, before the key ends. Workers with `isolation = "host"` move Pods and
-raise the alert only for volumes of the kernel clients. For a raw block
+service, such as `pool-<role-id>-csi-rbd`, names each volume that is still
+mounted with the previous client, with the Pods on the worker that use it. With
+telemetry, an alert names a volume that stays on the old client for a day, such
+as when a disruption budget never allows the move. Then stop these Pods, or move
+them yourself, before the key ends. Workers with `isolation = "host"` move Pods
+and raise the alert only for volumes of the kernel clients. For a raw block
 volume in `ReadWriteMany`, the worker asks the controller to move only
 KubeVirt guests. Move other users yourself. The alert covers them too.
 A worker with `isolation = "host"` and without a
@@ -350,7 +394,7 @@ mapped, and of each CephFS mount of a worker such as `pool`:
 
 ```sh
 awk '{print substr($2, 1, index($2 ",", ",") - 1), $4}' /sys/bus/rbd/devices/*/config_info
-findmnt -N "$(systemctl show -P MainPID pool-kubelet)" -t ceph -o TARGET,OPTIONS
+findmnt -N "$(systemctl show -P MainPID pool-<role-id>-kubelet)" -t ceph -o TARGET,OPTIONS
 ```
 
 A PersistentVolume names its RBD image in `spec.csi.volumeAttributes.imageName`.
@@ -361,7 +405,7 @@ client, so that the workers recognise the volumes that are still mounted with a
 replaced key:
 
 ```sh
-idr-rotate-keys --generated --force --only 'nix/kubernetes/blue-rbd.enc.json#key'
+idr-rotate-keys --generated --force --only 'nix/role/administration/blue-rbd.enc.json#key'
 ```
 
 Then deploy the storage role and the publisher, in any order. Until both have
@@ -383,7 +427,7 @@ command on each worker shows whether a kernel mount still uses it. For
 workers named `pool`:
 
 ```sh
-/etc/idr-ceph-csi/pool/csi-rbd blue-rbd-c
+/etc/idr-ceph-csi/pool-<role-id>/csi-rbd blue-rbd-c
 ```
 
 Then set `current` to the next client and deploy the publisher.

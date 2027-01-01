@@ -16,29 +16,38 @@ and [schema reference](https://agentgateway.dev/docs/standalone/latest/reference
 ### Example gateway for an application
 
 The `llm-gateway` role runs a service named `gateway`. It accepts requests
-for `gpt-5.5` from application `aaaaaaaaaaaa` and uses its provider key to
+for `gpt-5.5` from the application `chat` and uses its provider key to
 forward them to OpenAI. Give the gateway a [route](../network/README.md#route-traffic)
-to the provider on TCP port 443.
+to the provider on TCP port 443. The roles declare their services' mesh IDs
+in their [metadata](../../docs/mk-role.md#role-metadata).
+
+```nix
+# nix/role/llm-gateway/flake-module.nix
+idr.meta.roles.llm-gateway.gatewayId = "cccccccccccc";
+
+# nix/role/chat/flake-module.nix
+idr.meta.roles.chat.chatId = "aaaaaaaaaaaa";
+```
 
 ```nix
 # nix/role/llm-gateway/nixos-module.nix
 top: {config, lib, ...}: let
-  roleName = "llm-gateway-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
+  meta = top.self.idr.meta.roles.llm-gateway;
+  cfg = config.idr.roles.${meta.name};
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the LLM gateway role";
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the LLM gateway role";
 
   config = lib.mkIf cfg.enable {
-    system.services.gateway = {config, ...}: {
+    system.services."gateway-${meta.id}" = {config, ...}: {
       imports = [top.inputs.idr.modules.service.agentgateway-server];
       idr.secrets = {
         app-psk = {sopsFile = ./app-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         provider-key = {sopsFile = ./provider.enc.json; key = "key";};
       };
       idr.mesh = {
-        id = "cccccccccccc";
-        peers."aaaaaaaaaaaa" = {
+        id = meta.gatewayId;
+        peers.${top.self.idr.meta.roles.chat.chatId} = {
           psk = config.idr.secrets.app-psk;
           inbound.llm = {proto = "tcp"; port = 80;};
         };
@@ -57,7 +66,7 @@ in {
             provider = "openAI";
             params.apiKey.file = config.idr.secrets.provider-key;
             authorization.rules = [
-              ''cidr("fd00:1234:5678:aaaa:aaaa:aaaa::/96").containsIP(source.address)''
+              ''cidr("${top.idr-lib.meshRange {inherit (config.idr.mesh) ipv6Prefix; id = top.self.idr.meta.roles.chat.chatId;}}").containsIP(source.address)''
             ];
           }];
         };
@@ -67,48 +76,60 @@ in {
 }
 ```
 
-On the machine, set `idr.roles."llm-gateway-<id>".enable = true` using the
-role ID from `meta.json`. See [idr-mk-role](../../docs/mk-role.md).
+On the machine, set
+`idr.roles.${top.self.idr.meta.roles.llm-gateway.name}.enable = true`.
+See [idr-mk-role](../../docs/mk-role.md).
 
-The model's rule checks the application's source address. To form its mesh
-range, append the application's twelve-digit mesh ID in three groups of four
-to the mesh's `ipv6Prefix`, then add `::/96`. Inside the application's service,
+The model's rule checks the application's source address against its mesh
+range: the mesh's `ipv6Prefix`, the application's twelve-digit mesh ID in
+three groups of four, then `::/96`. Inside the application's service,
 `top.inputs.idr.lib.meshRange config.idr.mesh` gives this range as the text
 `"<prefix>:<aaaa>:<bbbb>:<cccc>::/96"`.
 
 The peer's `inbound` lists the gateway ports that the application may
 connect to, as the mesh's [firewall](../mesh/README.md#firewall) requires.
 
-In the application service, set `idr.mesh.peers."cccccccccccc".psk` to a
-reference to the same pre-shared key and `idr.mesh.peers."cccccccccccc".names`
+In the application service, declare the gateway as the peer
+`idr.mesh.peers.${top.self.idr.meta.roles.llm-gateway.gatewayId}`.
+Set its `psk` to a reference to the same pre-shared key and its `names`
 to `["api.openai.com"]`. The application resolves that name to the gateway and
 calls `http://api.openai.com/v1/chat/completions` without a key.
 
-To add an MCP server, peer its service (`bbbbbbbbbbbb`) with the gateway
+To add an MCP server, here the `tools` service, peer it with the gateway
 using the same pre-shared key on both sides. The gateway connects to the
 MCP server, so the MCP server's service lists the port in its own entry for
 the gateway. The gateway's entry for the MCP server needs no `inbound`.
 
 ```nix
-idr.mesh.peers."cccccccccccc".inbound.http = {proto = "tcp"; port = 8000;};
+# nix/role/tools/flake-module.nix
+idr.meta.roles.tools.toolsId = "bbbbbbbbbbbb";
+
+# nix/role/tools/nixos-module.nix, in the tools service
+idr.mesh.peers.${top.self.idr.meta.roles.llm-gateway.gatewayId} = {
+  # ... pre-shared key
+  inbound.http = {proto = "tcp"; port = 8000;};
+};
 ```
 
-Add these settings inside `system.services.gateway` in the same role. They
+Add these settings to the `gateway` service in the `llm-gateway` role. They
 also open the new gateway's port to the application.
 
 ```nix
-idr.mesh.peers."bbbbbbbbbbbb".psk = {sopsFile = ./tools-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-idr.mesh.peers."aaaaaaaaaaaa".inbound.mcp = {proto = "tcp"; port = 8080;};
+# In the gateway service. Here roles is top.self.idr.meta.roles.
+idr.mesh.peers.${roles.tools.toolsId}.psk = {sopsFile = ./tools-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
 idr.agentgateway-server = {
   gateways.mcp.port = 8080;
   mcp = {
     gateways = ["mcp"];
     targets = [{
       name = "tools";
-      mcp.host = "http://bbbbbbbbbbbb.mesh:8000/mcp";
+      mcp.host = "http://${roles.tools.toolsId}.mesh:8000/mcp";
     }];
   };
 };
+
+# In the gateway service, in its peer for chat
+inbound.mcp = {proto = "tcp"; port = 8080;};
 ```
 
 ### Applications
@@ -186,25 +207,28 @@ file it reads only when the file is in one of the project's machine or role
 directories, like `./provider.enc.json` in the role below. For a gateway in
 another project, list its machine in `idr.agentgateway.recipientMachines`
 for configuration sources and in the PSK source's `recipientMachines` for
-the PSK. Files elsewhere follow their own recipient rules.
+the PSK. Files elsewhere follow their own recipient rules. That project has
+the application as its input, so the application cannot read its metadata:
+declare the gateway's mesh ID in the application's role, and read it from
+there in the gateway's role.
 
 ```nix
 # nix/role/chat/nixos-module.nix
 top: {config, lib, ...}: let
-  roleName = "chat-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
+  meta = top.self.idr.meta.roles.chat;
+  cfg = config.idr.roles.${meta.name};
 in {
   # ... generated role declarations
 
   config = lib.mkIf cfg.enable {
-    system.services.chat = {
+    system.services."chat-${meta.id}" = {
       imports = [top.inputs.chat.modules.service.chat];
-      idr.mesh.id = "aaaaaaaaaaaa";
+      idr.mesh.id = meta.chatId;
       idr.agentgateway = {
-        id = "cccccccccccc";
+        id = top.self.idr.meta.roles.llm-gateway.gatewayId;
         psk = {sopsFile = ./gateway-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         llm.models = [{
-          id = "aaaaaaaaaaaa-chat";
+          id = "${meta.chatId}-chat";
           params.apiKey.file = {sopsFile = ./provider.enc.json; key = "key";};
         }];
       };
@@ -213,11 +237,12 @@ in {
 }
 ```
 
-When both services run on the same machine, add
-`imports = [config.system.services.chat.idr.agentgateway.module];` to the
-gateway's service in its role. Here `config` is the machine's configuration.
-For `chat` on another machine in the same project, such as `chat-1`, use
-`top.self.nixosConfigurations.chat-1.config.system.services.chat.idr.agentgateway.module`
+When both services run on the same machine, bind
+`chat = config.system.services."chat-${top.self.idr.meta.roles.chat.id}";`
+in the `let` of the gateway's role and add `chat.idr.agentgateway.module` to
+the `imports` of the gateway's service. For `chat` on another machine in the
+same project, such as `chat-1`, use
+`top.self.nixosConfigurations.chat-1.config.system.services."chat-${top.self.idr.meta.roles.chat.id}".idr.agentgateway.module`
 in the gateway service's `imports` list. The application must select the
 gateway's mesh ID in the same mesh. Importing a module from an application
 that selects a different gateway or belongs to another mesh fails evaluation.
@@ -249,18 +274,17 @@ serves the certificate. The certificate exists only while an application
 lists a name in `tls`, so the role adds that gateway only then.
 
 ```nix
-# nix/role/llm-gateway/nixos-module.nix, in system.services.gateway
+# nix/role/llm-gateway/nixos-module.nix, in the gateway service
 idr.secrets.gateway-ca = {sopsFile = ./gateway-ca.enc.json; key = "passphrase"; generate.password = {};};
 idr.mesh.tls.caSecret = config.idr.secrets.gateway-ca;
-idr.agentgateway-server = let
-  issued = config.idr.mesh.tls.certificates ? agentgateway;
-in {
-  gateways.secure = lib.mkIf issued {
+idr.agentgateway-server = {
+  gateways.secure = lib.mkIf (config.idr.mesh.tls.certificates ? agentgateway) {
     port = 443;
     protocol = "HTTPS";
     tls = {inherit (config.idr.mesh.tls.certificates.agentgateway) cert key;};
   };
-  llm.gateways = ["llm"] ++ lib.optional issued "secure";
+  # In place of the list above.
+  llm.gateways = ["llm"] ++ lib.optional (config.idr.mesh.tls.certificates ? agentgateway) "secure";
 };
 ```
 
@@ -284,7 +308,8 @@ Set `config.statsAddr` to an address with a port, or to `"off"` to disable
 [Prometheus metrics](#monitoring). The default is `"[::]:15020"`.
 
 For SQLite, set `config.database.url` to a database file under the gateway's
-state directory, `/var/lib/idr-agentgateway-<service>`. Set `idr.dataDirs.default.path` to a
+state directory, `/var/lib/idr-agentgateway-gateway-<role-id>` for the
+`gateway` service above. Set `idr.dataDirs.default.path` to a
 dedicated directory on persistent storage. On the host, the database file
 is under `<idr.dataDirs.default.path>/data`.
 [Service data directories](../systemd/README.md#data-directories-of-modular-services)
@@ -303,9 +328,15 @@ its own, so that only peers whose entry on the gateway lists its port in
 those peers or an ingress sees the UI.
 
 ```nix
-# nix/role/llm-gateway/nixos-module.nix, in system.services.gateway
+# nix/role/desktop/flake-module.nix
+idr.meta.roles.desktop.desktopId = "dddddddddddd";
+
+# nix/role/llm-gateway/nixos-module.nix, in the gateway service
 # A peer whose users open the UI.
-idr.mesh.peers."dddddddddddd".inbound.ui = {proto = "tcp"; port = 8081;};
+idr.mesh.peers.${top.self.idr.meta.roles.desktop.desktopId} = {
+  # ... pre-shared key
+  inbound.ui = {proto = "tcp"; port = 8081;};
+};
 idr.agentgateway-server = {
   htpasswd.ui.users.admin = {sopsFile = ./ui.enc.json; key = "admin";};
   gateways.ui.port = 8081;
@@ -320,8 +351,8 @@ idr.agentgateway-server = {
 ```
 
 Each user's secret is its password hash, what `htpasswd -nB <user>` prints
-after the colon, and the machine writes the file. Peer
-`dddddddddddd` then opens `http://cccccccccccc.mesh:8081/ui/`. To open
+after the colon, and the machine writes the file. The `desktop` service
+then opens `http://<id>.mesh:8081/ui/`, with the gateway's ID. To open
 the UI in a browser outside the mesh, serve this gateway through an ingress,
 as in [Access from outside the mesh](#access-from-outside-the-mesh). The
 password applies there too.
@@ -331,7 +362,7 @@ Keep the generated cookie key stable across replicas. Replacing it ends
 existing sessions. Get the client secret from the identity provider.
 
 ```nix
-# nix/role/llm-gateway/nixos-module.nix, in system.services.gateway
+# nix/role/llm-gateway/nixos-module.nix, in the gateway service
 idr.secrets = {
   oidc-cookie = {
     sopsFile = ./ui.enc.json;
@@ -378,7 +409,7 @@ of its own, such as an API key for each caller, and let a model's rule admit
 the ingress's range.
 
 ```nix
-# nix/role/llm-gateway/nixos-module.nix, in system.services.gateway
+# nix/role/llm-gateway/nixos-module.nix, in the gateway service
 imports = [
   top.inputs.idr.modules.service.agentgateway-server
   top.inputs.idr.modules.service.envoy-gateways
@@ -402,9 +433,9 @@ idr.agentgateway-server = {
 idr.envoy.gateways.public = let
   name = "${config.idr.mesh.id}-llm";
 in {
-  id = "b2b2b2b2b2b2";
+  id = top.self.idr.meta.roles.ingress.ingressId;
   psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-  ingress.certificates = [top.config.idr.secrets."tls-${(lib.importJSON ./meta.json).id}".certificate];
+  ingress.certificates = [top.config.idr.secrets."tls-${meta.id}".certificate];
   ingress.envoy.resources = {
     routes = [{
       name = config.idr.envoy.gateways.public.ingress.routes;
@@ -436,8 +467,8 @@ in {
 ```
 
 The ingress's role imports
-`config.system.services.gateway.idr.envoy.gateways.public.module`, as for any
-[application of an ingress](../envoy/README.md#example-an-ingress-for-a-public-status-page).
+`config.system.services."gateway-${top.self.idr.meta.roles.llm-gateway.id}".idr.envoy.gateways.public.module`,
+as for any [application of an ingress](../envoy/README.md#example-an-ingress-for-a-public-status-page).
 A caller then sends `Authorization: Bearer <key>` to
 `https://llm.example.com/v1/chat/completions`.
 
@@ -464,12 +495,12 @@ Configure the gateway directly. Application modules that grant access by
 mesh identity require the mesh.
 
 ```nix
-# In the role
-idr.network.namespaces.tools = {};
+# In the chat role, in place of its service above
+idr.network.namespaces."tools-${meta.id}" = {};
 system.services = {
-  gateway = {
+  "gateway-${meta.id}" = {
     imports = [top.inputs.idr.modules.service.agentgateway-server];
-    idr.network.join = "tools";
+    idr.network.join = "tools-${meta.id}";
     idr.agentgateway-server = {
       gateways.mcp.port = 8080;
       mcp = {
@@ -478,8 +509,14 @@ system.services = {
       };
     };
   };
-  tools.idr.network.join = "tools";
-  chat.idr.network.join = "tools";
+  "tools-${meta.id}" = {
+    # ... process
+    idr.network.join = "tools-${meta.id}";
+  };
+  "chat-${meta.id}" = {
+    # ... process
+    idr.network.join = "tools-${meta.id}";
+  };
 };
 ```
 

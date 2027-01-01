@@ -8,9 +8,10 @@ with the group's preshared key and renews its registration.
 Add the groups to a [host member](../README.md#single-member).
 
 ```nix
-system.services.store = {
+# In the store role
+system.services."store-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.etcd];
-  idr.dataDirs.default = {path = "/p1/store"; requiredMount = true;};
+  idr.dataDirs.default = {path = "/p1/store-${meta.id}"; requiredMount = true;};
   idr.etcd = {
     mode = "host";
     cluster = "main";
@@ -44,18 +45,25 @@ Give each group a file of its own. For changing addresses use
 In the client's role, give the proxy the endpoint of each member.
 
 ```nix
-top: {...}: let
-  member = machine: machine.config.system.services.store.idr.etcd;
+# nix/role/workers/nixos-module.nix
+top: {config, lib, ...}: let
+  meta = top.self.idr.meta.roles.workers;
+  cfg = config.idr.roles.${meta.name};
+  member = machine: machine.config.system.services."store-${top.self.idr.meta.roles.store.id}".idr.etcd;
   inherit (top.self.nixosConfigurations) alpha beta;
 in {
+  # ... generated role declarations
   imports = [top.inputs.idr.modules.nixos.etcd];
-  system.services.etcd-proxy = {
-    imports = [top.inputs.idr.modules.service.etcd-proxy];
-    idr.etcd.proxy.endpoints = {
-      alpha = (member alpha).clients.workers.endpoint;
-      beta = (member beta).clients.workers.endpoint;
+
+  config = lib.mkIf cfg.enable {
+    system.services."etcd-proxy-${meta.id}" = {
+      imports = [top.inputs.idr.modules.service.etcd-proxy];
+      idr.etcd.proxy.endpoints = {
+        alpha = (member alpha).clients.workers.endpoint;
+        beta = (member beta).clients.workers.endpoint;
+      };
+      idr.network.links."jobs-${top.self.idr.meta.roles.jobs.id}".inbound.grpc = {proto = "tcp"; port = 2379;};
     };
-    idr.network.links.jobs.inbound.grpc = {proto = "tcp"; port = 2379;};
   };
 }
 ```

@@ -17,28 +17,42 @@ Enable the same `auth` role on several machines. The replicas share a mesh
 ID, a PostgreSQL or MySQL database, Redis sessions and the same users,
 storage key, session secret and any OIDC keys and HMAC secret. Provide
 the database and Redis separately. Each machine stores its filesystem
-notifications in its own `p1/authelia` dataset.
+notifications in its own `p1/authelia-<role-id>` dataset. The roles declare
+their services' mesh IDs in their [metadata](../../docs/mk-role.md#role-metadata).
+
+```nix
+# nix/role/auth/flake-module.nix
+idr.meta.roles.auth.authId = "aaaaaaaaaaaa";
+
+# nix/role/redis/flake-module.nix
+idr.meta.roles.redis.redisId = "dddddddddddd";
+
+# nix/role/database/flake-module.nix
+idr.meta.roles.database.dbId = "eeeeeeeeeeee";
+```
 
 ```nix
 # nix/role/auth/nixos-module.nix
 top: {config, lib, ...}: let
-  roleName = "auth-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
+  meta = top.self.idr.meta.roles.auth;
+  cfg = config.idr.roles.${meta.name};
+  database = top.self.idr.meta.roles.database;
+  redis = top.self.idr.meta.roles.redis;
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the authentication portal role";
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the authentication portal role";
 
   config = lib.mkIf cfg.enable {
-    system.services.auth = {
+    system.services."auth-${meta.id}" = {
       imports = [top.inputs.idr.modules.service.authelia];
-      idr.mesh.id = "aaaaaaaaaaaa";
+      idr.mesh.id = meta.authId;
       idr.mesh.rolling.enable = true;
       idr.mesh.peers = {
-        "dddddddddddd".psk = {sopsFile = ./redis-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-        "eeeeeeeeeeee".psk = {sopsFile = ./postgres-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+        ${redis.redisId}.psk = {sopsFile = ./redis-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+        ${database.dbId}.psk = {sopsFile = ./postgres-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       };
       idr.dataDirs.default = {
-        path = "/p1/authelia";
+        path = "/p1/authelia-${meta.id}";
         requiredMount = true;
       };
       idr.authelia = {
@@ -56,11 +70,11 @@ in {
         };
         settings = {
           storage.postgres = {
-            address = "tcp://eeeeeeeeeeee.mesh:5432";
+            address = "tcp://${database.dbId}.mesh:5432";
             database = "authelia";
             username = "authelia";
           };
-          session.redis = {host = "dddddddddddd.mesh"; port = 6379;};
+          session.redis = {host = "${redis.redisId}.mesh"; port = 6379;};
           session.cookies = [{
             domain = "example.com";
             authelia_url = "https://auth.example.com";
@@ -80,14 +94,15 @@ in {
       };
     };
 
-    disko.devices.zpool.p1.datasets.authelia.type = "zfs_fs";
+    disko.devices.zpool.p1.datasets."authelia-${meta.id}".type = "zfs_fs";
   };
 }
 ```
 
-Each machine sets `idr.roles."auth-<id>".enable = true`. The browser-facing
-URL is `authelia_url`, which must be HTTPS below the cookie's `domain`; mesh
-names are refused. The portal needs an [ingress](#portal-through-an-ingress).
+Each machine sets `idr.roles.${top.self.idr.meta.roles.auth.name}.enable = true`.
+The browser-facing URL is `authelia_url`, which must be HTTPS below the
+cookie's `domain`; mesh names are refused. The portal needs an
+[ingress](#portal-through-an-ingress).
 
 The database and Redis services import the corresponding mesh peer modules
 from Authelia and list the ports in their own `inbound`
@@ -110,19 +125,19 @@ existing ID, set `idr.mesh.enable = false` as well.
 
 ```nix
 # In the auth role's config
-{
-  idr.network.namespaces.login = {};
-  system.services.auth.idr.network.join = "login";
-}
+idr.network.namespaces."login-${meta.id}" = {};
+
+# In the auth service
+idr.network.join = "login-${meta.id}";
 ```
 
 Serve HTTPS through a trusted reverse proxy in the same namespace, forwarding
 requests to `http://127.0.0.1:9091`. The automatic Envoy gateway declaration
 requires the mesh.
 
-On the host, the database is `/p1/authelia/data/db.sqlite3` and the
-notification file is `/p1/authelia/data/notification.txt`. IDR binds that
-`data` directory to Authelia's state directory before starting the service.
+On the host, the database is `/p1/authelia-<role-id>/data/db.sqlite3` and the
+notification file is `/p1/authelia-<role-id>/data/notification.txt`. IDR binds
+that `data` directory to Authelia's state directory before starting the service.
 [Service data directories](../systemd/README.md#data-directories-of-modular-services)
 
 ### Settings
@@ -159,6 +174,7 @@ in `idr.authelia.secrets`. Define each secret in one place.
 `storage.encryption_key` is required.
 
 ```nix
+# In the auth service, written as {config, ...}: { ... }, with its own secret storage-key
 idr.authelia.settings.storage.encryption_key = config.idr.secrets.storage-key;
 idr.authelia.secrets."notifier.smtp.password" = {
   sopsFile = ./authelia.enc.json;
@@ -170,14 +186,12 @@ Any other secret, such as a key in a list, goes into the settings as a
 reference to a secret of the service:
 
 ```nix
-system.services.auth = {config, ...}: {
-  # ...
-  idr.secrets.oidc-jwk = {sopsFile = ./authelia.enc.json; key = "oidc_jwk";};
-  idr.authelia.settings.identity_providers.oidc.jwks = [{
-    key_id = "main";
-    key = config.idr.secrets.oidc-jwk;
-  }];
-};
+# In the auth service, written as {config, ...}: { ... }
+idr.secrets.oidc-jwk = {sopsFile = ./authelia.enc.json; key = "oidc_jwk";};
+idr.authelia.settings.identity_providers.oidc.jwks = [{
+  key_id = "main";
+  key = config.idr.secrets.oidc-jwk;
+}];
 ```
 
 Authelia reads the secrets on the machine and drops trailing newlines.
@@ -212,32 +226,20 @@ route table, a cluster named `<mesh id>-authelia`, and the ingress's
 `inbound` entry for its port.
 
 ```nix
-# nix/role/auth/nixos-module.nix
-top: {config, lib, ...}: let
-  roleName = "auth-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
-in {
-  # ... generated role declarations
-
-  config = lib.mkIf cfg.enable {
-    system.services.auth = {
-      # ... the instance as above
-      idr.envoy.gateways.public = {
-        id = "b2b2b2b2b2b2";
-        psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-        ingress.certificates = [top.config.idr.secrets."tls-${(lib.importJSON ./meta.json).id}".certificate];
-      };
-    };
-  };
-}
+# nix/role/auth/nixos-module.nix, in the auth service
+idr.envoy.gateways.public = {
+  id = top.self.idr.meta.roles.ingress.ingressId;
+  psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
+  ingress.certificates = [top.config.idr.secrets."tls-${meta.id}".certificate];
+};
 ```
 
 The ingress role imports
-`top.self.nixosConfigurations.auth-1.config.system.services.auth.idr.envoy.gateways.public.module`.
+`top.self.nixosConfigurations.auth-1.config.system.services."auth-${top.self.idr.meta.roles.auth.id}".idr.envoy.gateways.public.module`.
 To serve the same portal through several gateways, declare an
 `idr.envoy.gateways.<name>.ingress` block for each. Each gateway imports
-`auth.idr.envoy.gateways.<name>.module`. Authelia adds its portal to that
-entry's route table and opens its mesh port to that gateway.
+`idr.envoy.gateways.<name>.module` from the `auth` service. Authelia adds its
+portal to that entry's route table and opens its mesh port to that gateway.
 
 Browsers reach the ingress over HTTPS. The ingress reaches Authelia over the
 mesh, whose WireGuard tunnel encrypts and authenticates the connection; it
@@ -267,13 +269,14 @@ authorization filter, off unless a route turns it on.
 ```nix
 # nix/role/ingress/nixos-module.nix
 top: {config, lib, ...}: let
-  roleName = "ingress-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
+  meta = top.self.idr.meta.roles.ingress;
+  cfg = config.idr.roles.${meta.name};
+  auth = top.self.idr.meta.roles.auth;
 in {
   # ... generated role declarations
 
   config = lib.mkIf cfg.enable {
-    system.services.ingress = {config, lib, ...}: let
+    system.services."ingress-${meta.id}" = {config, lib, ...}: let
       typed = type: {"@type" = "type.googleapis.com/envoy.extensions.${type}";};
       identity = ["remote-user" "remote-groups" "remote-email" "remote-name"];
       manager = options: {
@@ -310,8 +313,8 @@ in {
                     http_service = {
                       path_prefix = "/api/authz/ext-authz/";
                       server_uri = {
-                        uri = "http://aaaaaaaaaaaa.mesh:9091";
-                        cluster = "aaaaaaaaaaaa-authelia";
+                        uri = "http://${auth.authId}.mesh:9091";
+                        cluster = "${auth.authId}-authelia";
                         timeout = "3s";
                       };
                       retry_policy = {retry_on = "connect-failure,reset"; num_retries = 2;};
@@ -338,8 +341,8 @@ in {
     in {
       imports = [
         top.inputs.idr.modules.service.envoy
-        top.self.nixosConfigurations.auth-1.config.system.services.auth.idr.envoy.gateways.public.module
-        top.self.nixosConfigurations.app-1.config.system.services.app.idr.envoy.gateways.public.module
+        top.self.nixosConfigurations.auth-1.config.system.services."auth-${auth.id}".idr.envoy.gateways.public.module
+        top.self.nixosConfigurations.app-1.config.system.services."app-${top.self.idr.meta.roles.app.id}".idr.envoy.gateways.public.module
       ];
       # ... mesh ID, published ports, certificates, and the HTTPS listeners,
       # whose filter chains use (manager {stat_prefix = "https";})
@@ -403,39 +406,34 @@ example, omit `users` and use the following backend. The reader account
 is outside `ou=users`, so it cannot sign in at the portal.
 
 ```nix
-# nix/role/auth/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.auth = {config, ...}: let
-  directory = top.self.nixosConfigurations.db1.config.system.services.directory;
+# nix/role/auth/nixos-module.nix, in the auth service, written as {config, ...}: { ... }
+imports = [
+  top.inputs.idr.modules.service.authelia
+  top.self.nixosConfigurations.db1.config.system.services."directory-${top.self.idr.meta.roles.directory.id}".idr.ldap.clients.authelia.module
+];
+idr.authelia.settings.password_policy.standard = {enabled = true; min_length = 15;};
+idr.authelia.settings.authentication_backend = let
   ldap = config.idr.ldap-client.authelia;
 in {
-  imports = [
-    top.inputs.idr.modules.service.authelia
-    directory.idr.ldap.clients.authelia.module
-  ];
-  idr.mesh.id = (lib.importJSON ./meta.json).id;
-  # ... storage, session cookies, access rules and ingress
-  idr.authelia.settings.password_policy.standard = {enabled = true; min_length = 15;};
-  idr.authelia.settings.authentication_backend = {
-    password_reset.disable = true;
-    password_change.disable = false;
-    ldap = {
-      implementation = "custom";
-      inherit (ldap) address;
-      base_dn = ldap.baseDN;
-      additional_users_dn = "ou=users";
-      additional_groups_dn = "ou=groups";
-      user = ldap.bindDN;
-      password = ldap.password;
-      users_filter = "(&({username_attribute}={input})(objectClass=inetOrgPerson))";
-      groups_filter = "(&(uniqueMember={dn})(objectClass=groupOfUniqueNames))";
-      group_search_mode = "filter";
-      attributes = {
-        username = "uid";
-        display_name = "cn";
-        mail = "mail";
-        member_of = "memberOf";
-        group_name = "cn";
-      };
+  password_reset.disable = true;
+  password_change.disable = false;
+  ldap = {
+    implementation = "custom";
+    inherit (ldap) address;
+    base_dn = ldap.baseDN;
+    additional_users_dn = "ou=users";
+    additional_groups_dn = "ou=groups";
+    user = ldap.bindDN;
+    password = ldap.password;
+    users_filter = "(&({username_attribute}={input})(objectClass=inetOrgPerson))";
+    groups_filter = "(&(uniqueMember={dn})(objectClass=groupOfUniqueNames))";
+    group_search_mode = "filter";
+    attributes = {
+      username = "uid";
+      display_name = "cn";
+      mail = "mail";
+      member_of = "memberOf";
+      group_name = "cn";
     };
   };
 };
@@ -475,33 +473,30 @@ matching digest from one gateway's configuration. Only the gateway
 machines need to decrypt the client secret.
 
 ```nix
-# nix/role/auth/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.auth = {config, ...}: let
-  gateway = top.self.nixosConfigurations.gateway1.config.system.services.gateway;
-in {
-  # ...
-  idr.secrets.oidc-jwk = {sopsFile = ./authelia.enc.json; key = "oidc_jwk";};
-  idr.authelia = {
-    secrets."identity_providers.oidc.hmac_secret" = {sopsFile = ./authelia.enc.json; key = "oidc_hmac"; generate.password.length = 64; rotate = null;};
-    settings.identity_providers.oidc = {
-      jwks = [{key_id = "main"; key = config.idr.secrets.oidc-jwk;}];
-      authorization_policies.operators = {
-        default_policy = "deny";
-        rules = [{subject = "group:admins"; policy = "one_factor";}];
-      };
-      clients = [{
-        client_id = "agentgateway";
-        client_name = "agentgateway";
-        client_secret = gateway.idr.authelia-client.agentgateway.digest;
-        authorization_policy = "operators";
-        redirect_uris = ["https://gateway.example.com/oauth/callback"];
-        scopes = ["openid" "profile" "email" "groups"];
-        require_pkce = true;
-        pkce_challenge_method = "S256";
-        consent_mode = "implicit";
-        token_endpoint_auth_method = "client_secret_basic";
-      }];
+# nix/role/auth/nixos-module.nix, in the auth service, written as {config, ...}: { ... },
+# with the signing key as under Secrets
+idr.secrets.oidc-jwk = {sopsFile = ./authelia.enc.json; key = "oidc_jwk";};
+idr.authelia = {
+  secrets."identity_providers.oidc.hmac_secret" = {sopsFile = ./authelia.enc.json; key = "oidc_hmac"; generate.password.length = 64; rotate = null;};
+  settings.identity_providers.oidc = {
+    jwks = [{key_id = "main"; key = config.idr.secrets.oidc-jwk;}];
+    authorization_policies.operators = {
+      default_policy = "deny";
+      rules = [{subject = "group:admins"; policy = "one_factor";}];
     };
+    clients = [{
+      client_id = "agentgateway";
+      client_name = "agentgateway";
+      client_secret =
+        top.self.nixosConfigurations.gateway1.config.system.services."gateway-${top.self.idr.meta.roles.llm-gateway.id}".idr.authelia-client.agentgateway.digest;
+      authorization_policy = "operators";
+      redirect_uris = ["https://gateway.example.com/oauth/callback"];
+      scopes = ["openid" "profile" "email" "groups"];
+      require_pkce = true;
+      pkce_challenge_method = "S256";
+      consent_mode = "implicit";
+      token_endpoint_auth_method = "client_secret_basic";
+    }];
   };
 };
 ```
@@ -512,7 +507,7 @@ the ingress's certificate.
 
 ```nix
 # nix/role/llm-gateway/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.gateway = {config, ...}: {
+system.services."gateway-${meta.id}" = {config, ...}: {
   imports = [
     top.inputs.idr.modules.service.agentgateway-server
     top.inputs.idr.modules.service.authelia-client
@@ -556,8 +551,8 @@ SOPS references for the application's `clientSecret` and Authelia's
 `client_secret`, each in its own role.
 
 In the ingress role, add
-`idr.mesh.peers."<gateway mesh id>".inbound.https = {proto = "tcp"; port = 443;};`
-to `system.services.ingress`. agentgateway fetches the issuer's discovery
+`idr.mesh.peers.${top.self.idr.meta.roles.llm-gateway.gatewayId}.inbound.https = {proto = "tcp"; port = 443;};`
+to the `ingress` service. agentgateway fetches the issuer's discovery
 document and keys when it loads the policy, so Authelia and the ingress must
 answer then.
 
@@ -575,10 +570,11 @@ Keep the matching `storage.encryption_key` recoverable for each database
 backup. Authelia uses that key to read stored second factors.
 For a [single instance](#a-single-instance) with SQLite, take a consistent
 backup before an upgrade, as root while Authelia is running. The copy stays in
-the root-only directory on the `p1/authelia` dataset and survives a reboot.
+the root-only directory on the `p1/authelia-<role-id>` dataset and survives a
+reboot.
 
 ```console
-# sqlite3 -readonly /p1/authelia/data/db.sqlite3 ".backup /p1/authelia/authelia-auth.sqlite3"
+# sqlite3 -readonly /p1/authelia-<role-id>/data/db.sqlite3 ".backup /p1/authelia-<role-id>/authelia-auth.sqlite3"
 ```
 
 To restore, stop the service, restore `db.sqlite3` and its matching
@@ -603,19 +599,19 @@ before the upgrade, or migrate down with the newer version's
 
 To replace `storage.encryption_key`, encrypt the database with the new key
 first, as the instance's user, then deploy the new key. The command reads the
-current key from its file, which `systemctl cat auth.service` names in
-`LoadCredential`, and asks for the new one:
+current key from its file, which `systemctl cat auth-<role-id>.service` names
+in `LoadCredential`, and asks for the new one:
 
 ```console
-# systemctl stop auth.service
-# authelia=$(systemctl cat auth.service | grep --only-matching '/nix/store/[^ ]*/bin/authelia' | head -1)
-# key=$(systemctl cat auth.service | sed --quiet 's/^LoadCredential=authelia-storage-encryption-key://p' | head -1)
-# systemd-run --pty --wait --collect --unit=auth-rekey \
-    --property=DynamicUser=yes --property=User=authelia-auth --property=StateDirectory=authelia-auth \
-    --property=RequiresMountsFor=/var/lib/private/authelia-auth \
+# systemctl stop auth-<role-id>.service
+# authelia=$(systemctl cat auth-<role-id>.service | grep --only-matching '/nix/store/[^ ]*/bin/authelia' | head -1)
+# key=$(systemctl cat auth-<role-id>.service | sed --quiet 's/^LoadCredential=authelia-storage-encryption-key://p' | head -1)
+# systemd-run --pty --wait --collect --unit=auth-rekey-<role-id> \
+    --property=DynamicUser=yes --property=User=authelia-auth-<role-id> --property=StateDirectory=authelia-auth-<role-id> \
+    --property=RequiresMountsFor=/var/lib/private/authelia-auth-<role-id> \
     --property=LoadCredential=current:$key \
-    --setenv=AUTHELIA_STORAGE_ENCRYPTION_KEY_FILE=/run/credentials/auth-rekey.service/current \
-    $authelia storage encryption change-key --sqlite.path /var/lib/authelia-auth/db.sqlite3
+    --setenv=AUTHELIA_STORAGE_ENCRYPTION_KEY_FILE=/run/credentials/auth-rekey-<role-id>.service/current \
+    $authelia storage encryption change-key --sqlite.path /var/lib/authelia-auth-<role-id>/db.sqlite3
 Enter New Storage Encryption Key:
 ```
 
@@ -623,9 +619,9 @@ Authelia refuses to start with a key that does not match its database.
 
 ### Monitoring
 
-`systemctl status auth.service` and its journal show the instance's state.
-Inside the workload, `http://[::1]:9091/api/health` answers while it serves.
-To export Prometheus metrics, set `telemetry.metrics.enabled = true`. A
+`systemctl status auth-<role-id>.service` and its journal show the instance's
+state. Inside the workload, `http://[::1]:9091/api/health` answers while it
+serves. To export Prometheus metrics, set `telemetry.metrics.enabled = true`. A
 [telemetry collector](../telemetry/README.md) on the machine reads them at
 `telemetry.metrics.address`, by default TCP port 9959, unless that is a Unix
 socket or has a host name other than `localhost`.

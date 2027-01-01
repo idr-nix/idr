@@ -19,25 +19,25 @@ Kubernetes to move applications during maintenance.
 3. Configure the [worker pool](../nix/kubernetes-node/README.md) with the
    [API network](../nix/kubernetes-api-network/README.md) and
    [add-ons](../nix/kubernetes-addons/README.md) for Cilium and cluster DNS.
-   Evaluate each shared declaration with the local `pkgs` so that workers
-   get images for their architecture.
 
-The examples use these mesh IDs and TCP ports. Both sides of a connection
-name the same field of one SOPS file as their preshared key, which IDR
+The examples declare these mesh IDs in the roles'
+[metadata](mk-role.md#role-metadata), as `<role>.<attribute>` here, and use
+these TCP ports. Both sides of a connection name the same field of one SOPS
+file as their preshared key, which IDR
 [generates](../nix/secrets/README.md#generate-a-sops-value). Allow incoming
 connections on the service that receives them.
 
 | Service | Mesh ID | Port | Clients |
 | --- | --- | ---: | --- |
-| etcd | `bbbbbbbbbbbb` | 2379 | API servers |
-| Kubernetes API | `aaaaaaaaaaaa` | 6443 | Other control plane services, workers and cluster administration |
-| step-ca | `777777777777` | 9000 | Services with a certificate of `idr.certificates` |
-| API callback gateway | `cccccccccccc` | 8131 | API servers |
-| Kubelet | `222222222222` | 10250 | API servers |
-| Registrar | `eeeeeeeeeeee` | 9443 | Workers |
-| Drain controller | `dddddddddddd` | 9444 | Workers |
-| Bootstrap | `666666666666` | | |
-| Application publisher | `ffffffffffff` | | |
+| etcd | `kube-etcd.etcdId` | 2379 | API servers |
+| Kubernetes API | `control.apiId` | 6443 | Other control plane services, workers and cluster administration |
+| step-ca | `control.caId` | 9000 | Services with a certificate of `idr.certificates` |
+| API callback gateway | `workers.callbacksId` | 8131 | API servers |
+| Kubelet | `workers.poolId` | 10250 | API servers |
+| Registrar | `administration.regId` | 9443 | Workers |
+| Drain controller | `administration.maintenanceId` | 9444 | Workers |
+| Bootstrap | `administration.initializeId` | | |
+| Application publisher | `administration.publishId` | | |
 
 ### Three servers
 
@@ -119,8 +119,8 @@ Each bound Pod gets its own mesh address. Cilium policies govern the primary
 Pod network. Mesh grants govern the additional WireGuard interface.
 
 For [Ceph volumes](../nix/kubernetes-ceph-csi/README.md) and
-[KubeVirt](../nix/kubevirt/README.md), add the worker modules and give
-bootstrap the infrastructure declarations. For privileged node agents,
+[KubeVirt](../nix/kubevirt/README.md), add the worker modules and import
+their modules in the bootstrap service. For privileged node agents,
 enable `idr.kube-apiserver.flags.allow-privileged` on each API server and
 limit writes to the agents' namespaces to trusted administrators.
 

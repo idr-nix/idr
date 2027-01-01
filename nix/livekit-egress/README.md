@@ -13,21 +13,27 @@ Declare a client for the recorder's mesh ID on each of LiveKit,
 [Valkey](../valkey/README.md#replicas-and-failover) and
 [RustFS](../rustfs/README.md#applications). Give the RustFS client write
 access to the recordings bucket. Here the role uses Sentinel and runs
-on several machines.
+on several machines. It declares the recorder's mesh ID in its
+[metadata](../../docs/mk-role.md#role-metadata).
+
+```nix
+# nix/role/recordings/flake-module.nix
+idr.meta.roles.recordings.recorderId = "cccccccccccc";
+```
 
 ```nix
 # nix/role/recordings/nixos-module.nix
 top: {config, lib, ...}: let
-  inherit (lib.importJSON ./meta.json) id;
-  role = "recordings-${id}";
-  media = top.self.nixosConfigurations.media-1.config.system.services.media;
-  database = top.self.nixosConfigurations.db1.config.system.services.database;
-  storage = top.self.nixosConfigurations.storage-1.config.system.services.storage;
+  meta = top.self.idr.meta.roles.recordings;
+  cfg = config.idr.roles.${meta.name};
+  media = top.self.nixosConfigurations.media-1.config.system.services."media-${top.self.idr.meta.roles.media.id}";
+  database = top.self.nixosConfigurations.db1.config.system.services."database-${top.self.idr.meta.roles.database.id}";
+  storage = top.self.nixosConfigurations.storage-1.config.system.services."storage-${top.self.idr.meta.roles.storage.id}";
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${role}.enable = lib.mkEnableOption "recording workers";
-  config = lib.mkIf config.idr.roles.${role}.enable {
-    system.services.recorder = {config, ...}: let
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "recording workers";
+  config = lib.mkIf cfg.enable {
+    system.services."recorder-${meta.id}" = {config, ...}: let
       lk = config.idr.livekit-client.recorder;
       db = config.idr.valkey-client.recorder;
       s3 = config.idr.rustfs-client.recorder;
@@ -38,7 +44,7 @@ in {
         database.idr.valkey.clients.recorder.module
         storage.idr.rustfs.clients.recorder.module
       ];
-      idr.mesh.id = id;
+      idr.mesh.id = meta.recorderId;
       idr.livekit-egress = {
         replicas = {
           enable = true;
@@ -91,11 +97,11 @@ imports. Here LiveKit and Redis already run in the same private
 enabled, give the recorder a different metrics port from LiveKit.
 
 ```nix
-# In the role
-idr.network.namespaces.studio = {};
-system.services.recorder = {config, lib, ...}: {
+# In the studio role
+idr.network.namespaces."studio-${meta.id}" = {};
+system.services."recorder-${meta.id}" = {config, lib, ...}: {
   imports = [top.inputs.idr.modules.service.livekit-egress];
-  idr.network.join = "studio";
+  idr.network.join = "studio-${meta.id}";
   idr.livekit-egress.settings = {
     api_key = "recorder";
     api_secret = {sopsFile = ./studio.enc.json; key = "recorder";};
@@ -123,17 +129,16 @@ boot, map `idr.dataDirs.default` to persistent storage to keep the
 recordings. Each worker also needs scratch space for concurrent recordings
 and pending uploads. Give it a dedicated volume with `idr.dataDirs.scratch`.
 For example, add this to the
-role above, with both [mounts](../systemd/README.md#data-directories-of-modular-services)
+recorder above, with both [mounts](../systemd/README.md#data-directories-of-modular-services)
 available on every worker.
 
 ```nix
-system.services.recorder = {
-  idr.dataDirs = {
-    default = {path = "/p1/recordings"; requiredMount = true;};
-    scratch = {path = "/p1/scratch"; requiredMount = true;};
-  };
-  idr.livekit-egress.settings.backup.prefix = "/var/lib/livekit-egress-recorder/";
+# nix/role/recordings/nixos-module.nix, in the recorder service
+idr.dataDirs = {
+  default = {path = "/p1/recordings-${meta.id}"; requiredMount = true;};
+  scratch = {path = "/p1/scratch-${meta.id}"; requiredMount = true;};
 };
+idr.livekit-egress.settings.backup.prefix = "/var/lib/livekit-egress-recorder-${meta.id}/";
 ```
 
 ### Operations
@@ -166,11 +171,12 @@ tenant. To alert before the scratch volume fills, set a threshold for
 its mount point in the role. This example uses the mount above.
 
 ```nix
-system.services.recorder.idr.telemetry.alerts.recordings.rules.ScratchLow = {
+# nix/role/recordings/nixos-module.nix, in the recorder service
+idr.telemetry.alerts.recordings.rules.ScratchLow = {
   expr = ''
-    node_filesystem_avail_bytes{source="host", endpoint="node", mountpoint="/p1/scratch"}
+    node_filesystem_avail_bytes{source="host", endpoint="node", mountpoint="/p1/scratch-${meta.id}"}
     / node_filesystem_size_bytes < 0.1
-    and on (machine) up{source="recorder", endpoint="livekit-egress"}
+    and on (machine) up{source="recorder-${meta.id}", endpoint="livekit-egress"}
   '';
   for = "5m";
   annotations.summary = "Recording scratch space below 10% on {{ $labels.machine }}";

@@ -13,36 +13,39 @@ Import `modules.service.niks3` into a modular service. Write the flags of
 The `cache` role serves `cache.example.com` through an
 [Envoy ingress](../envoy/README.md#gateways), and reaches its database and its
 bucket as mesh peers. Give it an empty PostgreSQL database that its user owns,
-and a bucket.
+and a bucket. The role declares its service's mesh ID in its
+[metadata](../../docs/mk-role.md#role-metadata).
+
+```nix
+# nix/role/cache/flake-module.nix
+idr.meta.roles.cache.cacheId = "aaaaaaaaaaaa";
+```
 
 ```nix
 # nix/role/cache/nixos-module.nix
 top: {config, lib, ...}: let
-  inherit (lib.importJSON ./meta.json) id;
-  roleName = "cache-${id}";
-  cfg = config.idr.roles.${roleName};
-  ingressId = top.self.nixosConfigurations.ingress-1.config.system.services.ingress.idr.mesh.id;
-  postgresId = top.self.nixosConfigurations.postgres-1.config.system.services.postgres.idr.mesh.id;
-  objectsId = top.self.nixosConfigurations.objects-1.config.system.services.objects.idr.mesh.id;
+  meta = top.self.idr.meta.roles.cache;
+  cfg = config.idr.roles.${meta.name};
+  inherit (top.self.idr.meta.roles) ingress postgres objects;
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the binary cache";
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the binary cache";
 
   config = lib.mkIf cfg.enable {
-    system.services.cache = {
+    system.services."cache-${meta.id}" = {
       imports = [top.inputs.idr.modules.service.niks3];
-      idr.mesh.id = id;
+      idr.mesh.id = meta.cacheId;
       idr.mesh.rolling.enable = true;
-      idr.mesh.peers.${postgresId} = {
+      idr.mesh.peers.${postgres.postgresId} = {
         psk = {sopsFile = ./postgres-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         names = ["postgres.internal.example.com"];
       };
-      idr.mesh.peers.${objectsId} = {
+      idr.mesh.peers.${objects.objectsId} = {
         psk = {sopsFile = ./objects-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
         names = ["objects.internal.example.com"];
       };
       idr.envoy.gateways.public = {
-        id = ingressId;
+        id = ingress.ingressId;
         psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
       };
 
@@ -74,10 +77,10 @@ in {
 }
 ```
 
-Set `idr.roles."cache-<id>".enable = true;` on each cache machine,
-such as `cache-1` and `cache-2`.
+Set `idr.roles.${top.self.idr.meta.roles.cache.name}.enable = true;` on each
+cache machine, such as `cache-1` and `cache-2`.
 The ingress role imports
-`top.self.nixosConfigurations.cache-1.config.system.services.cache.idr.envoy.gateways.public.module`.
+`top.self.nixosConfigurations.cache-1.config.system.services."cache-${top.self.idr.meta.roles.cache.id}".idr.envoy.gateways.public.module`.
 
 The development shell generates a named Nix signing key and prepares
 its successor in `signing.enc.json`. Give only the cache machines and
@@ -177,7 +180,8 @@ informational alert when this happens in the last hour, enable the rule
 in the cache role.
 
 ```nix
-system.services.cache.idr.telemetry.alerts.idr-niks3.rules = {
+# nix/role/cache/nixos-module.nix, in the cache service
+idr.telemetry.alerts.idr-niks3.rules = {
   IdrNiks3UploadsSkipped.enable = true;
 };
 ```
@@ -198,13 +202,13 @@ and one that its ingress serves, as `auth.example.com` below, through the
 ingress:
 
 ```nix
-# nix/role/cache/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.cache.idr.mesh.peers.${ingressId}.names = ["auth.example.com"];
+# nix/role/cache/nixos-module.nix, in the cache service
+idr.mesh.peers.${ingress.ingressId}.names = ["auth.example.com"];
 ```
 
 In the ingress role, add
-`idr.mesh.peers."<cache mesh id>".inbound.https = {proto = "tcp"; port = 443;};`
-to `system.services.ingress`.
+`idr.mesh.peers.${top.self.idr.meta.roles.cache.cacheId}.inbound.https = {proto = "tcp"; port = 443;};`
+to the `ingress` service.
 
 The read proxy serves everyone who reaches the cache until a rule grants
 `read`. From then on it asks every reader for a token, which Nix sends as the
@@ -221,11 +225,11 @@ no access to the signing secrets.
 ```nix
 # nix/role/workstation/nixos-module.nix
 top: {lib, config, ...}: let
-  inherit (lib.importJSON ./meta.json) id;
-  cache = top.self.nixosConfigurations.cache-1.config.system.services.cache;
+  meta = top.self.idr.meta.roles.workstation;
+  cache = top.self.nixosConfigurations.cache-1.config.system.services."cache-${top.self.idr.meta.roles.cache.id}";
 in {
   # ... role options
-  config = lib.mkIf config.idr.roles."workstation-${id}".enable {
+  config = lib.mkIf config.idr.roles.${meta.name}.enable {
     nix.settings = cache.idr.niks3.reader // {
       # For a cache that asks its readers for a token.
       netrc-file = "/home/alice/.config/nix/netrc";
@@ -272,8 +276,8 @@ It puts the user's groups into the ID token, which the command asks for with
 of one:
 
 ```nix
-# nix/role/auth/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.auth.idr.authelia.settings.identity_providers.oidc = {
+# nix/role/auth/nixos-module.nix, in the auth service
+idr.authelia.settings.identity_providers.oidc = {
   claims_policies.cache.id_token = ["groups"];
   lifespans.custom.cache.id_token = "8 hours";
   clients = [{
@@ -304,8 +308,8 @@ tokens, and grants by group. With [LDAP](../ldap/README.md) behind Authelia,
 these are the `groups` of the [team input](../../docs/team-input.md):
 
 ```nix
-# nix/role/cache/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.cache.idr.niks3.oidc.providers.team = {
+# nix/role/cache/nixos-module.nix, in the cache service
+idr.niks3.oidc.providers.team = {
   issuer = "https://auth.example.com";
   jwks_url = "https://auth.example.com/jwks.json";
   audience = "cache";
@@ -328,8 +332,8 @@ Each replica has a timer. Only the ready replica holding the
 [mesh lease](../mesh/README.md#workload-details) `gc` starts collection
 against its local server. If it goes offline, another replica takes the
 lease for future runs. To collect now, run
-`systemctl start cache-gc.service` on the holder. Other replicas skip
-the request.
+`systemctl start cache-<role-id>-gc.service` on the holder. Other replicas
+skip the request.
 
 ### Several machines
 
@@ -350,11 +354,11 @@ Here PostgreSQL serves the machine's Unix socket and S3 shares the namespace
 with the cache and its clients.
 
 ```nix
-# In the cache role
-idr.network.namespaces.local-cache = {};
-system.services.cache = {
+# In the cache role, in place of the service above
+idr.network.namespaces."local-cache-${meta.id}" = {};
+system.services."cache-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.niks3];
-  idr.network.join = "local-cache";
+  idr.network.join = "local-cache-${meta.id}";
   idr.niks3 = {
     public = true;
     databasePassword = {sopsFile = ./cache.enc.json; key = "database-password";};
@@ -388,27 +392,27 @@ not wait for the uploads.
 ```nix
 # nix/role/builder/nixos-module.nix
 top: {config, lib, ...}: let
-  roleName = "builder-${(lib.importJSON ./meta.json).id}";
-  cfg = config.idr.roles.${roleName};
-  cache = top.self.nixosConfigurations.cache-1.config.system.services.cache;
+  meta = top.self.idr.meta.roles.builder;
+  cfg = config.idr.roles.${meta.name};
+  cache = top.self.nixosConfigurations.cache-1.config.system.services."cache-${top.self.idr.meta.roles.cache.id}";
 in {
   key = toString ./nixos-module.nix;
   imports = with top.inputs.idr.modules.nixos; [niks3-upload oidc-tokens];
-  options.idr.roles.${roleName}.enable = lib.mkEnableOption "the builder role";
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the builder role";
 
   config = lib.mkIf cfg.enable {
     # The machine is a client of its own at the issuer.
-    idr.oidc-tokens.builder = {
+    idr.oidc-tokens."builder-${meta.id}" = {
       issuer = "https://auth.example.com";
       clientId = "builder";
       clientSecret = {sopsFile = ./builder.enc.json; key = "client-secret";};
       files.token.template = "$ACCESS_TOKEN";
     };
-    idr.niks3-upload.targets.cache = {
+    idr.niks3-upload.targets."cache-${meta.id}" = {
       derivationPattern = "-project-[^/]+[.]drv$";
       settings = {
         server-url = cache.idr.niks3.client.url;
-        auth-token-path = config.idr.oidc-tokens.builder.files.token;
+        auth-token-path = config.idr.oidc-tokens."builder-${meta.id}".files.token;
       };
     };
   };
@@ -429,8 +433,8 @@ more, beside the rules for its [readers](#log-in-to-read) if it has them.
 That scope uploads, and also creates and moves pins:
 
 ```nix
-# nix/role/cache/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.cache.idr.niks3.oidc.providers.team = {
+# nix/role/cache/nixos-module.nix, in the cache service
+idr.niks3.oidc.providers.team = {
   issuer = "https://auth.example.com";
   jwks_url = "https://auth.example.com/jwks.json";
   audience = "cache";

@@ -25,10 +25,10 @@ top: {
   unit = config.systemd.unitName or (baseNameOf (dirOf config.configData."alertmanager.json".path));
   # The dynamic user and state directory, of at most 31 characters, as user
   # names are.
-  instance =
-    if builtins.match "[A-Za-z0-9_-]{1,18}" unit != null
-    then "alertmanager-${unit}"
-    else "alertmanager-${builtins.substring 0 16 (builtins.hashString "sha256" unit)}";
+  instance = top.idr-lib.boundedName {
+    prefix = "alertmanager-";
+    name = unit;
+  };
   # Silences and the notification log.
   state = "/var/lib/${instance}";
   http = "http://127.0.0.1:${toString cfg.port}";

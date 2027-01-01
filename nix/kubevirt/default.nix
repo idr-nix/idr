@@ -1,8 +1,6 @@
 pkgs: {
-  spec ? {},
-  # For each guest namespace, whether guests can attach file system volumes
-  # while they run (hotplug).
-  guests ? {},
+  spec,
+  guests,
 }: let
   inherit (pkgs) lib;
   package = pkgs.callPackage ./package.nix {};
@@ -64,7 +62,6 @@ pkgs: {
   placement = spec.workloads.nodePlacement.nodeSelector.${label} or null;
   pci = spec.configuration.permittedHostDevices.pciHostDevices or [];
   controller = "system:serviceaccount:kubevirt:kubevirt-controller";
-  grants = lib.mapAttrs (_: {hotplug ? false}: {inherit hotplug;}) guests;
   # Bootstrap recognizes the Pods that the controller creates in the guest
   # namespaces by their shape.
   created = namespaces:
@@ -74,7 +71,6 @@ pkgs: {
     })
     namespaces;
 in rec {
-  inherit (package) images;
   # The handler and the launchers it enters have to share the worker's user
   # namespace. KubeVirt cannot give a launcher one of its own.
   hostUsers = [
@@ -83,8 +79,8 @@ in rec {
       serviceAccount = "kubevirt-handler";
     }
   ];
-  launchers = created (lib.attrNames grants);
-  hotplug = created (lib.attrNames (lib.filterAttrs (_: guest: guest.hotplug) grants));
+  launchers = created (lib.attrNames guests);
+  hotplug = created (lib.attrNames (lib.filterAttrs (_: guest: guest.hotplug) guests));
   # KubeVirt's controller, handlers and API all write in the guest namespaces.
   # The API marks a guest for migration when a drain evicts its launcher. RBAC
   # limits what each account can do.
@@ -94,7 +90,7 @@ in rec {
       # `restricted` refuses launchers, which by default set no seccomp profile.
       podSecurity = lib.mkDefault "baseline";
     })
-    grants;
+    guests;
   # Workers that import kubevirt-worker prove these to the drain controller.
   capabilities = [capability];
   # Admission isolates a launcher outside the guest namespaces. The handler
@@ -125,7 +121,7 @@ in rec {
         validations = [
           {
             expression = "!has(object.spec.hostUsers) || object.spec.hostUsers";
-            message = "List this namespace in the guests argument of the KubeVirt declaration";
+            message = "List this namespace in idr.kubevirt-cluster.guests of the bootstrap service";
           }
         ];
       };

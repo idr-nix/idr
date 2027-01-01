@@ -17,32 +17,38 @@ since repository names can coincide.
 
 This cache serves the `acme/site` pool in the
 [runner example](../forgejo-runner/README.md#run-trusted-workflows-locally).
-Use that pool's mesh ID for `runnerId`.
+The cache role declares its service's mesh ID in its
+[metadata](../../docs/mk-role.md#role-metadata).
+
+```nix
+# nix/role/cache/flake-module.nix
+idr.meta.roles.cache.siteCacheId = "caac00000001";
+```
 
 ```nix
 # In the cache role on cache1
-system.services.site-cache = {
+system.services."site-cache-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.forgejo-runner-cache];
-  idr.mesh.id = "caac00000001";
-  idr.dataDirs.default.path = "/p1/site-cache";
+  idr.mesh.id = meta.siteCacheId;
+  idr.dataDirs.default.path = "/p1/site-cache-${meta.id}";
   idr.forgejo-runner-cache = {
     port = 8088;
     secret = {sopsFile = ./site-cache.enc.json; key = "secret"; generate.random.bytes = 32; rotate = null;};
     clients.builds = {
-      meshId = runnerId;
+      meshId = top.self.idr.meta.roles.ci.buildsId;
       psk = {sopsFile = ./builds-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
     };
   };
 };
 ```
 
-Add this entry to `system.services.builds.imports` in the CI role.
+Add this entry to the `imports` of the `builds` service in the CI role.
 The example uses host steps and supplies the archive tools for
 `actions/cache`. Use the same compression tools on all workers.
 
 ```nix
 ({config, options, ...}: let
-  cache = top.self.nixosConfigurations.cache1.config.system.services.site-cache;
+  cache = top.self.nixosConfigurations.cache1.config.system.services."site-cache-${top.self.idr.meta.roles.cache.id}";
   client = config.idr.forgejo-runner-cache-client.builds;
 in {
   imports = [cache.idr.forgejo-runner-cache.clients.builds.module];
@@ -66,7 +72,8 @@ each get a free port.
 ### Other placements
 
 On the same machine, the cache can join the runner's mesh namespace.
-Replace the cache's `idr.mesh.id` with `idr.network.join = "builds";`
+Replace the cache's `idr.mesh.id` with
+`idr.network.join = "builds-${top.self.idr.meta.roles.ci.id}";`
 and its client grant with `clients.builds = {};`. Import the client
 module from that machine for a loopback URL. If neither service owns
 a namespace, have both join the same [private namespace](../network/README.md#place-a-service).
@@ -79,9 +86,9 @@ grant import on the dispatcher and give it the worker's cache settings
 to stage with each job.
 
 ```nix
-# In the CI role, for workers on builder1
-system.services.builds.idr.forgejo-runner.settings.cache = let
-  worker = top.self.nixosConfigurations.builder1.config.system.services.worker;
+# In the CI role's builds service, for the worker role on builder1
+idr.forgejo-runner.settings.cache = let
+  worker = top.self.nixosConfigurations.builder1.config.system.services."worker-${top.self.idr.meta.roles.worker.id}";
   client = worker.idr.forgejo-runner-cache-client.builds;
 in {
   enabled = true;

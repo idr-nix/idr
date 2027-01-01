@@ -1,4 +1,6 @@
 top: {lib, ...}: {
+  imports = top.idr-lib.importApplyAll top [./checks/webhook.nix];
+
   flake.modules.service.forgejo-runner = lib.modules.importApply ./service-module.nix top;
 
   perSystem = {

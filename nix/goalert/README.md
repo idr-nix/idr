@@ -15,33 +15,38 @@ the same encryption key and a dedicated database on a highly available
 GoAlert needs `pgcrypto` and [recommends PostgreSQL 17 or newer](https://github.com/target/goalert/blob/v0.35.0/docs/getting-started.md#database)
 for new installations.
 
-The example sends notifications through a [KumoMTA gateway](../kumomta/README.md#applications).
-Use the mesh IDs of GoAlert and the [Envoy ingress](../envoy/README.md#gateways)
-for `oncallId` and `edgeId`.
+The example sends notifications through a [KumoMTA gateway](../kumomta/README.md#applications)
+and serves the UI through an [Envoy ingress](../envoy/README.md#gateways).
+The role declares GoAlert's mesh ID in its [metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-# In the database role
-system.services.db.idr.postgresql = {
+# nix/role/oncall/flake-module.nix
+idr.meta.roles.oncall.oncallId = "3e3e3e3e3e3e";
+```
+
+```nix
+# nix/role/database/nixos-module.nix, in the db service
+idr.postgresql = {
   clients.oncall = {
-    meshId = oncallId;
+    meshId = top.self.idr.meta.roles.oncall.oncallId;
     psk = {sopsFile = ./oncall-db.enc.json; key = "psk"; generate.wireguard.psk = true;};
   };
   databases.oncall.extensions = ["pgcrypto"];
 };
 
-# In the mail role
-system.services.mail.idr.kumomta.clients.oncall = {
-  meshId = oncallId;
+# nix/role/mail/nixos-module.nix, in the mail service
+idr.kumomta.clients.oncall = {
+  meshId = top.self.idr.meta.roles.oncall.oncallId;
   psk = {sopsFile = ./oncall-mail.enc.json; key = "psk"; generate.wireguard.psk = true;};
   senders = ["oncall@example.com"];
 };
 ```
 
 ```nix
-# In the on-call role
-system.services.oncall = {config, ...}: let
-  db = top.self.nixosConfigurations.db1.config.system.services.db;
-  mail = top.self.nixosConfigurations.mail1.config.system.services.mail;
+# In the oncall role
+system.services."oncall-${meta.id}" = {config, ...}: let
+  db = top.self.nixosConfigurations.db1.config.system.services."db-${top.self.idr.meta.roles.database.id}";
+  mail = top.self.nixosConfigurations.mail1.config.system.services."mail-${top.self.idr.meta.roles.mail.id}";
   smtp = config.idr.kumomta-client.oncall;
 in {
   imports = [
@@ -50,11 +55,11 @@ in {
     mail.idr.kumomta.clients.oncall.module
   ];
   idr.mesh = {
-    id = oncallId;
+    id = meta.oncallId;
     singleton.enable = true;
   };
   idr.envoy.gateways.public = {
-    id = edgeId;
+    id = top.self.idr.meta.roles.ingress.ingressId;
     psk = {sopsFile = ./edge.enc.json; key = "psk"; generate.wireguard.psk = true;};
     ingress.tlsListeners = ["https"];
   };
@@ -87,9 +92,9 @@ in {
   };
 };
 
-# In the ingress role, with HTTPS and a certificate for oncall.example.com
-system.services.ingress.imports = [
-  top.self.nixosConfigurations.oncall1.config.system.services.oncall.idr.envoy.gateways.public.module
+# In the ingress service, with HTTPS and a certificate for oncall.example.com
+imports = [
+  top.self.nixosConfigurations.oncall1.config.system.services."oncall-${top.self.idr.meta.roles.oncall.id}".idr.envoy.gateways.public.module
 ];
 ```
 
@@ -122,40 +127,38 @@ Limit access at the issuer. Here [Authelia](../authelia/README.md) uses
 the same ingress as GoAlert.
 
 ```nix
-# In the on-call role
-system.services.oncall = {config, ...}: {
-  idr.mesh.peers.${edgeId}.names = ["auth.example.com"];
-  idr.secrets.oidc = {
-    sopsFile = ./oidc.enc.json;
-    key = "client";
-    generate.password.length = 72;
-    rotate = null;
-  };
-  idr.goalert.settings.OIDC = {
-    Enable = true;
-    NewUsers = true;
-    IssuerURL = "https://auth.example.com";
-    ClientID = "goalert";
-    ClientSecret = config.idr.secrets.oidc;
-  };
+# In the oncall service
+idr.mesh.peers.${top.self.idr.meta.roles.ingress.ingressId}.names = ["auth.example.com"];
+idr.secrets.oidc = {
+  sopsFile = ./oidc.enc.json;
+  key = "client";
+  generate.password.length = 72;
+  rotate = null;
+};
+idr.goalert.settings.OIDC = {
+  Enable = true;
+  NewUsers = true;
+  IssuerURL = "https://auth.example.com";
+  ClientID = "goalert";
+  ClientSecret = config.idr.secrets.oidc;
 };
 
-# In the ingress role
-system.services.ingress.idr.mesh.peers.${oncallId}.inbound.https = {
+# In the ingress service
+idr.mesh.peers.${top.self.idr.meta.roles.oncall.oncallId}.inbound.https = {
   proto = "tcp";
   port = 443;
 };
 
-# In the authentication role
-system.services.auth.idr.authelia.settings.identity_providers.oidc = let
-  oncall = top.self.nixosConfigurations.oncall1.config.system.services.oncall;
-in {
+# In the auth service
+idr.authelia.settings.identity_providers.oidc = {
   claims_policies.goalert.id_token = ["name" "email" "email_verified"];
   authorization_policies.responders = {
     default_policy = "deny";
     rules = [{subject = "group:responders"; policy = "two_factor";}];
   };
-  clients = [
+  clients = let
+    oncall = top.self.nixosConfigurations.oncall1.config.system.services."oncall-${top.self.idr.meta.roles.oncall.id}";
+  in [
     (oncall.idr.goalert.oidc.autheliaClient // {
       client_secret = {sopsFile = ./clients.enc.json; key = "goalert-digest";};
       claims_policy = "goalert";
@@ -186,7 +189,7 @@ in the UI or declare them. For declarations, get the GraphQL document for
 the installed module.
 
 ```sh
-nix eval --raw .#nixosConfigurations.oncall1.config.system.services.oncall.idr.goalert.provisionQuery
+nix eval --raw .#nixosConfigurations.oncall1.config.system.services.oncall-<role-id>.idr.goalert.provisionQuery
 ```
 
 In **Admin → API Keys**, create a key with the **User** role and that
@@ -195,8 +198,8 @@ responder's profile in **Users** and copy the ID after `/users/` in the
 URL into `userIDs`.
 
 ```nix
-# In the on-call role
-system.services.oncall.idr.goalert.provision = {
+# In the oncall service
+idr.goalert.provision = {
   apiKey = {sopsFile = ./oncall.enc.json; key = "provision";};
   services.checkout = {
     description = "Checkout API";
@@ -225,25 +228,27 @@ policies and services in place. The team can change shifts without deploying.
 
 Under **Services → checkout → Integration Keys**, add a
 [Prometheus Alertmanager key](https://goalert.me/docs/alerting/alerting-from-prometheus/).
-Store only the value after `?token=` on the Alertmanager machines. Give
-the Alertmanager role's mesh ID as `alertingId`. Add this route ahead of
-the [existing pager route](../alertmanager/README.md#three-replicas).
+Store only the value after `?token=` on the Alertmanager machines. Add this
+route ahead of the [existing pager route](../alertmanager/README.md#three-replicas).
+The role `checkout` runs the service of that name.
 
 ```nix
-# In the on-call role
-system.services.oncall.idr.goalert.alertmanagers.checkout = {
-  meshId = alertingId;
+# In the oncall service
+idr.goalert.alertmanagers.checkout = {
+  meshId = top.self.idr.meta.roles.alerting.alertmanagerId;
   psk = {sopsFile = ./alerting.enc.json; key = "psk"; generate.wireguard.psk = true;};
 };
+```
 
-# In the alerting role
-system.services.alertmanager = {config, lib, ...}: let
-  oncall = top.self.nixosConfigurations.oncall1.config.system.services.oncall;
+```nix
+# In the imports of the alertmanager service
+({config, lib, ...}: let
+  oncall = top.self.nixosConfigurations.oncall1.config.system.services."oncall-${top.self.idr.meta.roles.oncall.id}";
 in {
   imports = [oncall.idr.goalert.alertmanagers.checkout.module];
   idr.alertmanager.settings = {
     route.routes = lib.mkBefore [{
-      matchers = [''severity="page"'' ''source="checkout"''];
+      matchers = [''severity="page"'' ''source="checkout-${top.self.idr.meta.roles.checkout.id}"''];
       group_by = ["alertname" "instance"];
       receiver = "checkout";
     }];
@@ -259,7 +264,7 @@ in {
       }];
     }];
   };
-};
+})
 ```
 
 The private endpoint accepts only the Alertmanager webhook. Give each
@@ -277,11 +282,11 @@ and an HTTPS proxy for `publicUrl` forwards to `[::1]:8081`. Keep any URL
 prefix when forwarding requests.
 
 ```nix
-# In the standalone role
-idr.network.namespaces.oncall = {};
-system.services.oncall = {
+# In the oncall role, in place of the oncall service above
+idr.network.namespaces."oncall-${meta.id}" = {};
+system.services."oncall-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.goalert];
-  idr.network.join = "oncall";
+  idr.network.join = "oncall-${meta.id}";
   idr.goalert = {
     publicUrl = "https://oncall.example.com";
     dataEncryptionKey = {sopsFile = ./oncall.enc.json; key = "data";};
@@ -310,9 +315,10 @@ before retiring the old login.
 ### Operation and rotation
 
 To add a standby, start another machine with the same role. Replace one by
-adding its successor first. Stop `idr-mesh-netns@oncall.service` on the
-retiring machine and check `systemctl is-active idr-mesh-active@oncall.target`
-on the new owner before disabling the old role. Allow a brief interruption at
+adding its successor first. Stop `idr-mesh-netns@oncall-<role-id>.service`
+on the retiring machine and check
+`systemctl is-active idr-mesh-active@oncall-<role-id>.target` on the new
+owner before disabling the old role. Allow a brief interruption at
 takeover. Keep PostgreSQL and the matching encryption key together when
 backing up or restoring.
 

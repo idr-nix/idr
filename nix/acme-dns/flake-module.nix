@@ -1,4 +1,6 @@
 top: {lib, ...}: {
+  imports = top.idr-lib.importApplyAll top [./checks/service.nix];
+
   flake.modules.service.acme-dns = lib.modules.importApply ./service-module.nix top;
 
   idr.reminders.acme-dns-postgresql = {

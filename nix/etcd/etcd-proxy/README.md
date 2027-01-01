@@ -8,14 +8,24 @@ etcd login, so users and roles apply as without it.
 ### Reach a cluster in the mesh
 
 Declare the etcd service by its mesh ID, which covers all its instances.
-Applications on the machine then share one mesh workload.
+Applications on the machine then share one mesh workload. The roles declare
+their services' mesh IDs in their
+[metadata](../../../docs/mk-role.md#role-metadata).
 
 ```nix
-# In the application's role
-system.services.etcd-app-client = {
+# nix/role/app/flake-module.nix
+idr.meta.roles.app.etcdAppClientId = "cccccccccccc";
+
+# nix/role/app-store/flake-module.nix
+idr.meta.roles.app-store.appStoreId = "aaaaaaaaaaaa";
+```
+
+```nix
+# In the app role
+system.services."etcd-app-client-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.etcd-proxy];
-  idr.mesh.id = "bbbbbbbbbbbb";
-  idr.etcd.proxy.endpoints."aaaaaaaaaaaa".psk = {
+  idr.mesh.id = meta.etcdAppClientId;
+  idr.etcd.proxy.endpoints.${top.self.idr.meta.roles.app-store.appStoreId}.psk = {
     sopsFile = ./etcd-client.enc.json;
     key = "psk";
     generate.wireguard.psk = true;
@@ -23,26 +33,26 @@ system.services.etcd-app-client = {
   idr.network.links = let
     grpc = { proto = "tcp"; port = 2379; };
   in {
-    service-a.inbound = { inherit grpc; };
-    service-b.inbound = { inherit grpc; };
+    "service-a-${meta.id}".inbound = { inherit grpc; };
+    "service-b-${meta.id}".inbound = { inherit grpc; };
   };
 };
 ```
 
-`service-a` and `service-b` are the
-[namespaces](../../network/README.md) of the applications, such as mesh
-services. Both connect to `http://etcd-app-client.link.idr:2379`, each with
-its own etcd user.
+The links name the [namespaces](../../network/README.md) of the applications,
+here those of the role's mesh services `service-a` and `service-b`. Both
+connect to `http://etcd-app-client-<role-id>.link.idr:2379`, each with its own
+etcd user.
 
 On the etcd [members](../README.md#mesh-members), import the module that the
 proxy provides for them. It declares the proxy as a peer with the same PSK and
 opens the client port to it.
 
 ```nix
-# In the etcd role
-system.services.app-store.imports = [
+# In the app-store service
+imports = [
   top.inputs.idr.modules.service.etcd
-  top.self.nixosConfigurations.beta.config.system.services.etcd-app-client.idr.etcd.proxy.endpoints."aaaaaaaaaaaa".module
+  top.self.nixosConfigurations.beta.config.system.services."etcd-app-client-${top.self.idr.meta.roles.app.id}".idr.etcd.proxy.endpoints.${meta.appStoreId}.module
 ];
 ```
 
@@ -54,12 +64,13 @@ Give each member's `endpoint` for this machine's client group, by member name.
 The proxy then runs outside the mesh and needs no `idr.mesh.id`.
 
 ```nix
-system.services.etcd-main = let
-  member = top.self.nixosConfigurations.alpha.config.system.services.store.idr.etcd;
+# In the app role
+system.services."etcd-main-${meta.id}" = let
+  member = top.self.nixosConfigurations.alpha.config.system.services."store-${top.self.idr.meta.roles.store.id}".idr.etcd;
 in {
   imports = [top.inputs.idr.modules.service.etcd-proxy];
   idr.etcd.proxy.endpoints.alpha = member.clients.beta.endpoint;
-  idr.network.links.service-a.inbound.grpc = { proto = "tcp"; port = 2379; };
+  idr.network.links."service-a-${meta.id}".inbound.grpc = { proto = "tcp"; port = 2379; };
 };
 ```
 
@@ -72,10 +83,11 @@ only its own machine uses needs no client group and no keys. Give the proxy its
 `localEndpoint`.
 
 ```nix
-system.services.etcd-main = {
+# In the app role on the member's machine, in place of the service above
+system.services."etcd-main-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.etcd-proxy];
-  idr.etcd.proxy.endpoints.alpha = config.system.services.store.idr.etcd.localEndpoint;
-  idr.network.links.service-a.inbound.grpc = { proto = "tcp"; port = 2379; };
+  idr.etcd.proxy.endpoints.alpha = config.system.services."store-${top.self.idr.meta.roles.store.id}".idr.etcd.localEndpoint;
+  idr.network.links."service-a-${meta.id}".inbound.grpc = { proto = "tcp"; port = 2379; };
 };
 ```
 
@@ -85,6 +97,7 @@ The [mesh](../../mesh/README.md) runs such a proxy itself for each cluster that
 lists `endpoints`.
 
 ```nix
+# Here member is the store service's idr.etcd on alpha, as above.
 idr.mesh.etcd.main = {
   ipv6Prefix = "fd5a:1c3e:9b27";
   endpoints.alpha = member.clients.beta.endpoint;
@@ -99,7 +112,7 @@ idr.mesh.etcd.main = {
 ```
 
 The machine that runs the member joins the mesh in the same way, with
-`endpoints.alpha = config.system.services.store.idr.etcd.clients.beta.endpoint`
+`endpoints.alpha = config.system.services."store-${top.self.idr.meta.roles.store.id}".idr.etcd.clients.beta.endpoint`
 or the member's `localEndpoint`.
 
 The proxy `idr-etcd-mesh-main` and the mesh agent each run in a private

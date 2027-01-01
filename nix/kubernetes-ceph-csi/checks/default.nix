@@ -29,45 +29,47 @@ top: {lib, ...}: {
     };
     client = current: name: {
       inherit name current;
-      keys = lib.genAttrs ["a" "b" "c"] (slot: file "${name}-${slot}");
+      # With their sources, by which other machines provide them too.
+      keys = lib.genAttrs ["a" "b" "c"] (slot: {inherit (file "${name}-${slot}") path group;});
     };
-    mk = packages: current: driver: provisioner: params:
-      top.idr-lib.kubernetesCephCSI packages {
-        inherit driver;
-        maintenance = true;
-        selectWorkers = true;
-        client = client current driver;
-        clients = lib.optionalAttrs (driver == "cephfs") {expand = client current "expand";};
-        values = {
-          provisioner = provisioner // {replicaCount = 2;};
-          csiConfig = [
-            {
-              clusterID = fsid;
-              monitors = ["${ip}:6789"];
-            }
-          ];
-          storageClass =
-            {
-              create = true;
-              name = driver;
-              clusterID = fsid;
-            }
-            // params;
-        };
-      };
-    drivers = packages: current: {
-      # RBD keeps the default, a provisioner on the Pod network.
-      block = mk packages current "rbd" {} {pool = "rbd";};
-      files = mk packages current "cephfs" {enableHostNetwork = true;} {
-        controllerExpandSecret = "expand";
-        fsName = "shared";
-        pool = "data";
+    declare = import ./fixtures/declaration.nix {inherit top lib pkgs;};
+    settings = current: driver: provisioner: params: {
+      maintenance = true;
+      selectWorkers = true;
+      client = client current driver;
+      values = {
+        provisioner = provisioner // {replicaCount = 2;};
+        csiConfig = [
+          {
+            clusterID = fsid;
+            monitors = ["${ip}:6789"];
+          }
+        ];
+        storageClass =
+          {
+            create = true;
+            name = driver;
+            clusterID = fsid;
+          }
+          // params;
       };
     };
+    bootstrap = current:
+      declare {
+        # RBD keeps the default, a provisioner on the Pod network.
+        rbd = settings current "rbd" {} {pool = "rbd";};
+        cephfs =
+          settings current "cephfs" {enableHostNetwork = true;} {
+            controllerExpandSecret = "expand";
+            fsName = "shared";
+            pool = "data";
+          }
+          // {clients.expand = client current "expand";};
+      };
+    inherit ((bootstrap "a").kubernetes-ceph-csi.drivers) rbd cephfs;
     # A client with a generated secret, by the public metadata of one rotation.
-    rotated = top.idr-lib.kubernetesCephCSI pkgs {
-      driver = "rbd";
-      client = {
+    rotatedOwner = declare {
+      rbd.client = {
         name = "rbd";
         key = {
           sopsFile = ./fixtures/rotated.enc.json;
@@ -76,20 +78,21 @@ top: {lib, ...}: {
         };
       };
     };
+    rotated = rotatedOwner.kubernetes-ceph-csi.drivers.rbd;
     # The field of the SOPS file behind a derived key.
     field = key: let
-      inherit (key.source.secrets.KEY) source;
+      source = key.secrets.KEY;
     in
-      if source.previousOf != null
-      then "previous ${source.previousOf.source.key}"
+      if source ? previousOf
+      then "previous ${source.previousOf.key}"
       else source.key;
-    published = (lib.head rotated.state.namespaces.csi-rbd-keys.resources).stringData;
+    published = (lib.head (rotated.state pkgs).namespaces.csi-rbd-keys.resources).stringData;
     # The publisher of each client.
     publish = current: let
-      chosen = drivers pkgs current;
+      chosen = (bootstrap current).kubernetes-ceph-csi.drivers;
     in
       top.idr-lib.kubernetesState pkgs {
-        imports = [chosen.block.state chosen.files.state];
+        imports = [(chosen.rbd.state pkgs) (chosen.cephfs.state pkgs)];
         name = "storage";
         publisher = "publisher";
         api = api // {client = leaf "publisher";};
@@ -114,9 +117,10 @@ top: {lib, ...}: {
         };
       };
     in {
-      # What the host modules give the drain, whose controller the test
-      # replaces.
       imports = [
+        rbd.worker
+        cephfs.worker
+        # What the drivers give the drain, whose controller the test replaces.
         {
           options.idr.kubernetes-drain = {
             capabilities = lib.mkOption {
@@ -191,13 +195,8 @@ top: {lib, ...}: {
           config,
           pkgs,
           ...
-        }: let
-          # Roles import the host modules before the machine's pkgs is available.
-          inherit (drivers pkgs "a") block files;
-        in {
-          imports =
-            (with self.modules.nixos; [sops secrets systemd network containerd containerd-images kubelet])
-            ++ lib.concatMap (name: [(block.host name) (files.host name)]) (lib.attrNames workers) ++ [module];
+        }: {
+          imports = (with self.modules.nixos; [sops secrets systemd network containerd containerd-images kubelet kubernetes-ceph-csi]) ++ [module];
           virtualisation = {
             memorySize = 11264;
             cores = 6;
@@ -214,20 +213,20 @@ top: {lib, ...}: {
               "admin".source = top.idr-lib.kubernetes.kubeconfigFile pkgs (api // {client = leaf "admin";});
               "bootstrap".source = state.bootstrap;
               "clients.json".text = builtins.toJSON (lib.mapAttrs (_: c: c.key.path) (
-                block.cephClients {} // files.cephClients {} // files.cephClientsFor "expand" {}
+                rbd.cephClients pkgs {} // cephfs.cephClients pkgs {} // cephfs.cephClientsFor pkgs "expand" {}
               ));
               # What the deployments of rotations to clients b and c publish.
               "publish-b".source = lib.getExe (publish "b").command;
               "publish-c".source = lib.getExe (publish "c").command;
               "operator".source = pkgs.symlinkJoin {
                 name = "operator";
-                paths = [block.operator files.operator];
+                paths = lib.unique (map dirOf (lib.concatMap (wave: wave.files) (bootstrap "a").kubernetes-bootstrap.infrastructure));
               };
               "cephx-key".source = pkgs.writers.writeNu "cephx-key" (builtins.readFile ../cephx-key.nu);
               "box".text = "${pkgs.busybox}/bin/busybox";
               # The drivers' worker capabilities, as each worker proves them.
               "capabilities.json".text = builtins.toJSON (lib.mapAttrs (name: _:
-                lib.genAttrs (block.capabilities ++ files.capabilities) (capability: config.system.services.${name}.idr.kubernetes-drain.capabilities.${capability}))
+                lib.genAttrs (rbd.capabilities ++ cephfs.capabilities) (capability: config.system.services.${name}.idr.kubernetes-drain.capabilities.${capability}))
               workers);
               # The commands that tell each worker's drain which volumes to stage again.
               "restage.json".text = builtins.toJSON (lib.mapAttrs (name: _: config.system.services.${name}.idr.kubernetes-drain.restageChecks) workers);
@@ -353,14 +352,17 @@ top: {lib, ...}: {
   in {
     # The rotation switched to the client whose key Ceph already had, and
     # keeps the replaced one.
-    checks = assert lib.mapAttrs (_: c: field c.key) (rotated.cephClients {})
+    checks = assert lib.mapAttrs (_: c: field c.key) (rotated.cephClients pkgs {})
     == {
       rbd-a = "previous key";
       rbd-b = "key";
       rbd-c = "key_next";
     }
     && published.userID == "rbd-b"
-    && field published.userKey == "key"; {
+    && field published.userKey == "key"
+    # Ceph and the publisher get derived keys alone. Only the secret that the
+    # owner's machine provides says how the key is generated and rotated.
+    && map (request: lib.attrNames (request.generate or {})) (lib.concatMap (secret: top.idr-lib.secretGenerationRequests secret.source) rotatedOwner.secrets-used) == [["random"]]; {
       kubernetes-ceph-csi = scenario {
         name = "kubernetes-ceph-csi";
         script = ./volumes.py;

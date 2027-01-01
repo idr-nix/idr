@@ -1,4 +1,6 @@
 top: {lib, ...}: {
+  imports = top.idr-lib.importModules ./checks top;
+
   flake.modules = {
     service.local-pods = lib.modules.importApply ./local-pods.nix top;
     service.kubelet = lib.modules.importApply ./service-module.nix top;

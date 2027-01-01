@@ -73,25 +73,35 @@ ignoring DHCP time, set `dhcpV4Config.UseNTP` and `dhcpV6Config.UseNTP` to
 
 ### Serve a mesh
 
-On a machine called `tardis`, give `clock` a [mesh](../mesh/README.md)
-identity and declare the clients allowed to use it. Both sides need access
-to the [PSK source](../secrets/README.md#secrets-in-module-options).
+In the role of a machine called `tardis`, give `clock` a
+[mesh](../mesh/README.md) identity and declare the clients allowed to use
+it. Both sides need access to the
+[PSK source](../secrets/README.md#secrets-in-module-options). The gateway's
+role and the role of its clients declare the IDs in their
+[metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-{
-  system.services.clock = {
-    idr.mesh.id = "111111111111";
-    idr.time = {
-      servers = ["time.cloudflare.com nts"];
-      uplink = false;
-      port = 123;
-      clients.cluster = {
-        meshId = "222222222222";
-        psk = {sopsFile = ./time.enc.json; key = "psk"; generate.wireguard.psk = true;};
-      };
+# nix/role/time/flake-module.nix
+idr.meta.roles.time.clockId = "111111111111";
+
+# nix/role/cluster/flake-module.nix
+idr.meta.roles.cluster.clockId = "222222222222";
+```
+
+```nix
+# nix/role/time/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+system.services.clock = {
+  idr.mesh.id = meta.clockId;
+  idr.time = {
+    servers = ["time.cloudflare.com nts"];
+    uplink = false;
+    port = 123;
+    clients.cluster = {
+      meshId = top.self.idr.meta.roles.cluster.clockId;
+      psk = {sopsFile = ./time.enc.json; key = "psk"; generate.wireguard.psk = true;};
     };
   };
-}
+};
 ```
 
 The gateway grants the client's mesh ID access to its UDP port and lets
@@ -103,21 +113,18 @@ clock close enough to validate the server's certificate.
 On each client, import the gateway's client declaration into `clock`.
 
 ```nix
-top: {...}: let
-  gateway = top.self.nixosConfigurations.tardis.config.system.services.clock;
-in {
-  system.services.clock = {
-    imports = [gateway.idr.time.clients.cluster.module];
-    idr.time = {
-      servers = ["10.20.0.10"];
-      uplink = false;
-    };
+# nix/role/cluster/nixos-module.nix, in config = lib.mkIf cfg.enable { ... }
+system.services.clock = {
+  imports = [top.self.nixosConfigurations.tardis.config.system.services.clock.idr.time.clients.cluster.module];
+  idr.time = {
+    servers = ["10.20.0.10"];
+    uplink = false;
   };
-}
+};
 ```
 
 The client declaration sets the client's mesh ID, peers it with the
-gateway and sets `idr.time.meshServers."111111111111".port`
+gateway and sets `idr.time.meshServers.<id>.port`, with the gateway's ID,
 from the gateway. To add replicas, run the same gateway role on more
 machines. The client follows all ready instances of that ID.
 

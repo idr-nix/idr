@@ -12,51 +12,55 @@ on the mirror and scanners. For the official feed, FreshClam checks the
 TXT record at `current.cvd.clamav.net` and downloads updates through an
 [Envoy egress](../envoy/README.md#gateways). Give the mirror a client
 on a [PowerDNS Recursor](../pdns-recursor/README.md#dns-for-mesh-workloads)
-that resolves public names.
+that resolves public names. The `mirror` role declares the mirror's mesh ID
+in its [metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-# In the resolver role on dns1
-system.services.resolver.idr.pdns-recursor.clients.mirror = {
-  meshId = mirrorId;
+# nix/role/mirror/flake-module.nix
+idr.meta.roles.mirror.mirrorId = "444444444444";
+```
+
+```nix
+# In the resolver service on dns1
+idr.pdns-recursor.clients.mirror = {
+  meshId = top.self.idr.meta.roles.mirror.mirrorId;
   psk = {sopsFile = ./mirror-dns.enc.json; key = "psk"; generate.wireguard.psk = true;};
 };
 
 # In the mirror role on mirror1
-system.services.mirror = {
+system.services."mirror-${meta.id}" = {
   imports = [
     top.inputs.idr.modules.service.clamav-mirror
     top.inputs.idr.modules.service.envoy-gateways
-    top.self.nixosConfigurations.dns1.config.system.services.resolver.idr.pdns-recursor.clients.mirror.module
+    top.self.nixosConfigurations.dns1.config.system.services."resolver-${top.self.idr.meta.roles.resolver.id}".idr.pdns-recursor.clients.mirror.module
   ];
-  idr.mesh.id = mirrorId;
+  idr.mesh.id = meta.mirrorId;
   idr.pdns-recursor-client.mirror.forward = ["current.cvd.clamav.net"];
   idr.envoy.gateways.outbound = {
-    id = egressId;
+    id = top.self.idr.meta.roles.egress.egressId;
     psk = {sopsFile = ./mirror-egress.enc.json; key = "psk"; generate.wireguard.psk = true;};
     egress.hosts = ["database.clamav.net:443"];
   };
-  idr.dataDirs.default = {path = "/persist/clamav-mirror"; requiredMount = "/persist";};
+  idr.dataDirs.default = {path = "/persist/clamav-mirror-${meta.id}"; requiredMount = "/persist";};
   idr.clamav-mirror = {
     port = 8080;
     seed = top.inputs.clamav-seed.outPath;
     interval = "4h";
     settings = {};
     clients.scanner = {
-      meshId = antivirusId;
+      meshId = top.self.idr.meta.roles.antivirus.antivirusId;
       psk = {sopsFile = ./scanners.enc.json; key = "psk"; generate.wireguard.psk = true;};
     };
   };
 };
 
-# In the Envoy egress role, alongside its existing gateway settings
-system.services.egress = {
-  imports = [
-    top.self.nixosConfigurations.mirror1.config.system.services.mirror.idr.envoy.gateways.outbound.module
-  ];
-  idr.network = {
-    dns.upstream = "physical";
-    links.physical.routes = top.idr-lib.uplinkRoutes {https = {proto = "tcp"; port = 443;};};
-  };
+# In the egress service, alongside its existing gateway settings
+imports = [
+  top.self.nixosConfigurations.mirror1.config.system.services."mirror-${top.self.idr.meta.roles.mirror.id}".idr.envoy.gateways.outbound.module
+];
+idr.network = {
+  dns.upstream = "physical";
+  links.physical.routes = top.idr-lib.uplinkRoutes {https = {proto = "tcp"; port = 443;};};
 };
 ```
 
@@ -78,15 +82,13 @@ Import the client module into the
 It sets `PrivateMirror` and turns off patch downloads on the scanners.
 
 ```nix
-# In the antivirus role, alongside the scanner's existing settings
-system.services.antivirus = {
-  imports = [
-    top.self.nixosConfigurations.mirror1.config.system.services.mirror.idr.clamav-mirror.clients.scanner.module
-  ];
-  idr.clamav.feed = {
-    seed = top.inputs.clamav-seed.outPath;
-    interval = "4h";
-  };
+# In the antivirus service, whose feed this replaces
+imports = [
+  top.self.nixosConfigurations.mirror1.config.system.services."mirror-${top.self.idr.meta.roles.mirror.id}".idr.clamav-mirror.clients.scanner.module
+];
+idr.clamav.feed = {
+  seed = top.inputs.clamav-seed.outPath;
+  interval = "4h";
 };
 ```
 
@@ -100,7 +102,7 @@ databases when a newer version is available.
 Keep the mirror's [data directory](../systemd/README.md#data-directories-of-modular-services)
 across boots. To replace the machine, move that directory with the role or
 start the replacement with a recent seed. For an immediate update, run
-`systemctl start mirror-freshclam.service` on the mirror, then
-`systemctl start antivirus-freshclam.service` on a scanner.
+`systemctl start mirror-<role-id>-freshclam.service` on the mirror, then
+`systemctl start antivirus-<role-id>-freshclam.service` on a scanner.
 With [monitoring](../../docs/monitoring.md), watch for failed updates
 and stale signatures on both the mirror and scanners.

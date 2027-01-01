@@ -17,11 +17,10 @@ def prepare_certificates(role_module):
     operator("nix flake update team")
     operator("direnv allow")
     operator("direnv exec . idr-mk-role tls </dev/null")
-    role = "tls-" + json.loads(operator("cat nix/role/tls/meta.json"))["id"]
     operator(
-        "sed -i '/networking.hostName =/a\\      idr.roles.\""
-        + role
-        + "\".enable = true;' nix/machine/test-machine/configuration.nix"
+        "sed -i '/networking.hostName =/a\\      "
+        "idr.roles.${top.self.idr.meta.roles.tls.name}.enable = true;' "
+        "nix/machine/test-machine/configuration.nix"
     )
     operator(
         "direnv exec . bash -euo pipefail <<'COMMANDS'\n"

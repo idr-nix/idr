@@ -14,14 +14,15 @@ login, and keeps it current in files:
 ```nix
 # nix/role/ci/nixos-module.nix
 top: {config, lib, pkgs, ...}: let
-  cfg = config.my-project.ci;
-  token = config.idr.oidc-tokens.ci;
+  meta = top.self.idr.meta.roles.ci;
+  cfg = config.idr.roles.${meta.name};
+  token = config.idr.oidc-tokens."ci-${meta.id}";
 in {
   imports = [top.inputs.idr.modules.nixos.oidc-tokens];
-  options.my-project.ci.enable = lib.mkEnableOption "the CI runner";
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "the CI runner";
 
   config = lib.mkIf cfg.enable {
-    idr.oidc-tokens.ci = {
+    idr.oidc-tokens."ci-${meta.id}" = {
       issuer = "https://auth.example.com";
       clientId = "ci-1";
       clientSecret = {sopsFile = ./secrets.enc.json; key = "oidc_client_secret";};
@@ -79,19 +80,17 @@ the audience they expect. In [Authelia](../authelia/README.md#openid-connect-and
 which keeps the digest of the client's secret:
 
 ```nix
-# nix/role/auth/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.auth = {config, ...}: {
-  idr.secrets.ci-client-digest = {sopsFile = ./authelia.enc.json; key = "ci_digest";};
-  idr.authelia.settings.identity_providers.oidc.clients = [{
-    client_id = "ci-1";
-    client_secret = config.idr.secrets.ci-client-digest;
-    grant_types = ["client_credentials"];
-    audience = ["cache"];
-    requested_audience_mode = "implicit";
-    access_token_signed_response_alg = "RS256";
-    token_endpoint_auth_method = "client_secret_basic";
-  }];
-};
+# nix/role/auth/nixos-module.nix, in the auth service, written as {config, ...}: { ... }
+idr.secrets.ci-client-digest = {sopsFile = ./authelia.enc.json; key = "ci_digest";};
+idr.authelia.settings.identity_providers.oidc.clients = [{
+  client_id = "ci-1";
+  client_secret = config.idr.secrets.ci-client-digest;
+  grant_types = ["client_credentials"];
+  audience = ["cache"];
+  requested_audience_mode = "implicit";
+  access_token_signed_response_alg = "RS256";
+  token_endpoint_auth_method = "client_secret_basic";
+}];
 ```
 
 The service `idr-oidc-token-<name>` gets the next token when two thirds of
@@ -111,10 +110,10 @@ workload's machine imports `modules.nixos.oidc-tokens`:
 ```nix
 # nix/role/farm/nixos-module.nix, with top.inputs.idr.modules.nixos.oidc-tokens among its imports
 config = lib.mkIf cfg.enable {
-  system.services.farm-node = {config, ...}: {
+  system.services."farm-node-${meta.id}" = {config, ...}: {
     imports = with top.inputs.idr.modules.service; [nix-grpc-store oidc-tokens];
     idr.envoy.gateways.outbound = {
-      id = "e2e2e2e2e2e2";
+      id = top.self.idr.meta.roles.egress.egressId;
       psk = {sopsFile = ./outbound-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
     };
     idr.oidc-tokens.niks3 = {
@@ -130,10 +129,10 @@ config = lib.mkIf cfg.enable {
 };
 ```
 
-The unit `<service>-oidc-token-<name>`, here `farm-node-oidc-token-niks3`,
-runs in the workload's network, with the workload's names. Only this unit
-reads the client's secret. It reaches the issuer as the workload's other
-programs do:
+The unit `<service>-oidc-token-<name>`, here
+`farm-node-<role-id>-oidc-token-niks3`, runs in the workload's network, with
+the workload's names. Only this unit reads the client's secret. It reaches the
+issuer as the workload's other programs do:
 
 - outside the mesh, through an issuer in the workload's
   [network namespace](../network/README.md). Omit `egress`.
@@ -207,8 +206,8 @@ machine may be off before it asks again: in Authelia 90 minutes after each
 renewal, unless the client gets more.
 
 ```nix
-# nix/role/auth/nixos-module.nix, in the role's config = lib.mkIf cfg.enable { ... }
-system.services.auth.idr.authelia.settings.identity_providers.oidc = {
+# nix/role/auth/nixos-module.nix, in the auth service
+idr.authelia.settings.identity_providers.oidc = {
   lifespans.custom.cache.refresh_token = "30 days";
   claims_policies.cache.id_token = ["preferred_username" "groups"];
   clients = [{

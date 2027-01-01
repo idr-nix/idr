@@ -12,8 +12,8 @@ containerd's namespace `k8s.io`. This role adds an image built with Nix and
 one from a registry to the worker `pool`.
 
 ```nix
-# In the worker role
-top: {pkgs, ...}: let
+# In the pool service of the workers role, whose module takes pkgs as an argument
+services.containerd.idr.containerd.images."k8s.io" = let
   report = pkgs.dockerTools.buildImage {
     name = "idr.invalid/report";
     config.Entrypoint = ["${pkgs.hello}/bin/hello"];
@@ -25,11 +25,9 @@ top: {pkgs, ...}: let
     finalImageTag = "v1.12.0";
   };
 in {
-  system.services.pool.services.containerd.idr.containerd.images."k8s.io" = {
-    "${report.imageName}:${report.imageTag}" = report;
-    "${dns.imageName}:${dns.imageTag}" = dns;
-  };
-}
+  "${report.imageName}:${report.imageTag}" = report;
+  "${dns.imageName}:${dns.imageTag}" = dns;
+};
 ```
 
 Any Docker or OCI archive for the machine's platform works. `imageDigest`
@@ -92,23 +90,32 @@ namespace. Have the service that starts containers wait for the import. Here
 `scheduler` is an existing service.
 
 ```nix
-# In the role's NixOS module
-top: {config, pkgs, ...}: let
+# In the batch role
+top: {config, lib, pkgs, ...}: let
+  meta = top.self.idr.meta.roles.batch;
+  cfg = config.idr.roles.${meta.name};
   report = pkgs.dockerTools.buildImage {
     name = "idr.invalid/report";
     config.Entrypoint = ["${pkgs.hello}/bin/hello"];
   };
-  ready = config.system.services.batch.idr.containerd.imagesReadyUnit;
+  ready = config.system.services."batch-${meta.id}".idr.containerd.imagesReadyUnit;
 in {
-  system.services = {
-    batch = {
-      imports = with top.inputs.idr.modules.service; [containerd containerd-images];
-      idr.containerd.images.jobs."${report.imageName}:${report.imageTag}" = report;
-    };
-    scheduler.systemd.service = {
-      wants = [ready];
-      after = [ready];
-      serviceConfig.ExecStartPre = "${pkgs.systemd}/bin/systemctl is-active --quiet ${ready}";
+  # ... generated role declarations
+
+  config = lib.mkIf cfg.enable {
+    system.services = {
+      "batch-${meta.id}" = {
+        imports = with top.inputs.idr.modules.service; [containerd containerd-images];
+        idr.containerd.images.jobs."${report.imageName}:${report.imageTag}" = report;
+      };
+      "scheduler-${meta.id}" = {
+        # ... its process
+        systemd.service = {
+          wants = [ready];
+          after = [ready];
+          serviceConfig.ExecStartPre = "${pkgs.systemd}/bin/systemctl is-active --quiet ${ready}";
+        };
+      };
     };
   };
 }
@@ -129,12 +136,11 @@ these images. CRI reports the first digest for the whole ID, even for a
 container started by tag.
 
 ```nix
-# In the worker role
-top: {pkgs, ...}: {
-  system.services.pool.services.containerd.idr.containerd.images."k8s.io"."idr.invalid/guest:v1" =
-    top.inputs.idr.containerdImages.withRepoDigest
-    top.self.packages.${pkgs.stdenv.hostPlatform.system}.guest-image;
-}
+# In the pool service, in services.containerd.idr.containerd.images."k8s.io".
+# The workers role's module takes pkgs as an argument.
+"idr.invalid/guest:v1" =
+  top.inputs.idr.containerdImages.withRepoDigest
+  top.self.packages.${pkgs.stdenv.hostPlatform.system}.guest-image;
 ```
 
 ### Pull images from a registry
@@ -145,13 +151,11 @@ Workers refuse registry pulls until you allow a registry. Declare it in
 Other registries stay refused.
 
 ```nix
-# In the worker role
-{
-  system.services.pool.services.containerd.idr.containerd.registries."images.example.com" = {
-    server = "https://images.example.com";
-    capabilities = ["pull" "resolve"];
-  };
-}
+# In the pool service of the workers role
+services.containerd.idr.containerd.registries."images.example.com" = {
+  server = "https://images.example.com";
+  capabilities = ["pull" "resolve"];
+};
 ```
 
 Pulls leave through the worker's network, where NetworkPolicies of Pods do
@@ -176,18 +180,16 @@ Keep other workloads on separate workers, and enforce that placement and the
 allowed image sources at admission.
 
 ```nix
-# In the worker role
-top: {pkgs, ...}: let
+# In the pool service of the workers role, whose module takes pkgs as an argument
+services.containerd.idr.containerd.nixSnapshotter = let
   report = top.inputs.idr.containerdImages.buildImage pkgs {
     config.Entrypoint = ["${pkgs.hello}/bin/hello"];
     copyToRoot = [pkgs.cacert];
   };
 in {
-  system.services.pool.services.containerd.idr.containerd.nixSnapshotter = {
-    enable = true;
-    images."k8s.io"."idr.invalid/report:${report.imageTag}" = report;
-  };
-}
+  enable = true;
+  images."k8s.io"."idr.invalid/report:${report.imageTag}" = report;
+};
 ```
 
 `config` is the image's OCI configuration. The packages it refers to become
@@ -229,36 +231,37 @@ Register the client with the audience `cache` and let it read only. Omit
 since it can upload and delete too.
 
 ```nix
-# In the cache role, alongside the rules for publishers
-{
-  system.services.cache.idr.niks3.oidc.providers.team = {
-    issuer = "https://auth.example.com";
-    jwks_url = "https://auth.example.com/jwks.json";
-    audience = "cache";
-    rules = [{bound_claims.client_id = ["pool-reader"]; scopes = ["read"];}];
-  };
-}
+# In the cache service of the cache role, alongside the rules for publishers
+idr.niks3.oidc.providers.team = {
+  issuer = "https://auth.example.com";
+  jwks_url = "https://auth.example.com/jwks.json";
+  audience = "cache";
+  rules = [{bound_claims.client_id = ["pool-reader"]; scopes = ["read"];}];
+};
 ```
 
 ```nix
-# In the worker role
-top: {config, ...}: {
-  imports = [top.inputs.idr.modules.nixos.oidc-tokens];
-  idr.oidc-tokens.reader = {
-    issuer = "https://auth.example.com";
-    clientId = "pool-reader";
-    clientSecret = {sopsFile = ./cache.enc.json; key = "reader-client-secret";};
-    files.netrc.template = "machine cache.example.com login pool-reader password $ACCESS_TOKEN";
+# In the `let` of the workers role
+inherit (config.idr.oidc-tokens."reader-${meta.id}".files) netrc;
+
+# In the workers role
+imports = [top.inputs.idr.modules.nixos.oidc-tokens];
+idr.oidc-tokens."reader-${meta.id}" = {
+  issuer = "https://auth.example.com";
+  clientId = "pool-reader";
+  clientSecret = {sopsFile = ./cache.enc.json; key = "reader-client-secret";};
+  files.netrc.template = "machine cache.example.com login pool-reader password $ACCESS_TOKEN";
+};
+
+# In the pool service
+services.containerd.idr.containerd.nixSnapshotter = {
+  enable = true;
+  cache = {
+    url = "https://cache.example.com";
+    publicKeys = ["cache.example.com-1:<base64 public key>"];
+    netrcFile = netrc;
   };
-  system.services.pool.services.containerd.idr.containerd.nixSnapshotter = {
-    enable = true;
-    cache = {
-      url = "https://cache.example.com";
-      publicKeys = ["cache.example.com-1:<base64 public key>"];
-      netrcFile = config.idr.oidc-tokens.reader.files.netrc;
-    };
-  };
-}
+};
 ```
 
 Allow the worker to reach the cache at its egress gateway and the machine
@@ -314,9 +317,9 @@ install it.
 1. Drain the worker and keep new Pods and pulls away. Remove its Nix images
    from the configuration and deploy with the snapshotter still enabled.
 2. Delete the unused images of `k8s.io` with
-   `ctr -a /run/pool-containerd/containerd.sock -n k8s.io images rm --sync <reference>`.
+   `ctr -a /run/pool-<role-id>-containerd/containerd.sock -n k8s.io images rm --sync <reference>`.
    The deployment has deleted those of native namespaces.
-3. Repeat `ctr -a /run/pool-containerd/containerd.sock -n k8s.io snapshots --snapshotter nix ls`
+3. Repeat `ctr -a /run/pool-<role-id>-containerd/containerd.sock -n k8s.io snapshots --snapshotter nix ls`
    until no snapshots are listed. Remove containers and leases that still
    hold some.
 4. Deploy with `nixSnapshotter.enable = false`.

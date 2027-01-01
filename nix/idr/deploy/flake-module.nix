@@ -51,9 +51,6 @@ in {
     '';
   };
 
-  config.flake.modules.devshell.idr = lib.modules.importApply ./devshell.nix top;
-  config.flake.modules.nixos.deploy = ./nixos-module.nix;
-
   config.flake.deploy = {
     sshUser = lib.mkDefault "root";
     fastConnection = lib.mkDefault true;

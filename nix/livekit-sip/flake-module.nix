@@ -1,4 +1,6 @@
 top: {lib, ...}: {
+  imports = top.idr-lib.importApplyAll top [./checks/bridge.nix];
+
   flake.modules.service.livekit-sip = lib.modules.importApply ./service-module.nix top;
 
   perSystem = {pkgs, ...}: {

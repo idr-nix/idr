@@ -8,22 +8,28 @@ same private namespace.
 
 ### Serve a LAN through mesh recursors
 
-Point `dns.example.com` at the gateway's LAN address. In the gateway
-role, [issue a certificate](../idr/certs/README.md#issue-and-update)
-for that name as `tls-<id>`. Use a certificate authority the clients
-trust. Add a client grant to the
+Point `dns.example.com` at the gateway's LAN address. In the gateway's
+role, `edge`, [issue a certificate](../idr/certs/README.md#issue-and-update)
+for that name as `tls-<role-id>`. Use a certificate authority the clients
+trust. Declare the gateway's mesh ID in the role's
+[metadata](../../docs/mk-role.md#role-metadata) and add a client grant to the
 [resolver role](../pdns-recursor/README.md#dns-for-mesh-workloads).
 Generate the peer key in a separate SOPS file accessible to both roles.
 
 ```nix
-# In the resolver role on dns1 and its replicas
-system.services.resolver.idr.pdns-recursor.clients.edge = {
-  meshId = "d05000000003";
+# nix/role/edge/flake-module.nix
+idr.meta.roles.edge.edgeId = "d05000000003";
+```
+
+```nix
+# In the resolver service on dns1 and its replicas
+idr.pdns-recursor.clients.edge = {
+  meshId = top.self.idr.meta.roles.edge.edgeId;
   psk = {sopsFile = ./edge.enc.json; key = "psk"; generate.wireguard.psk = true;};
 };
 
-# In the gateway role
-system.services.edge = {config, ...}: let
+# In the edge role
+system.services."edge-${meta.id}" = {config, ...}: let
   sources = ["10.24.0.0/16"];
   tls = {
     certificates = [{
@@ -34,10 +40,10 @@ system.services.edge = {config, ...}: let
 in {
   imports = [
     top.inputs.idr.modules.service.dnsdist
-    top.self.nixosConfigurations.dns1.config.system.services.resolver.idr.pdns-recursor.clients.edge.module
+    top.self.nixosConfigurations.dns1.config.system.services."resolver-${top.self.idr.meta.roles.resolver.id}".idr.pdns-recursor.clients.edge.module
   ];
   idr.pdns-recursor-client.edge.forward = ["."];
-  idr.secrets.key = top.config.idr.secrets."tls-${(lib.importJSON ./meta.json).id}";
+  idr.secrets.key = top.config.idr.secrets."tls-${meta.id}";
   idr.secrets.chain.chainOf = config.idr.secrets.key;
   idr.dnsdist.settings = {
     acl = sources;
@@ -78,18 +84,15 @@ the resolver can answer, such as `"api.corp.example."`.
 ### Forward locally
 
 With the [standalone resolver](../pdns-recursor/README.md#a-standalone-forwarder)
-in the `cache` namespace, omit the mesh grant and forwarder.
-Keep the certificate, ACL, listeners and publications above, and
-replace the imports and backends as follows.
+in the `cache-<role-id>` namespace of the `worker` role, omit the mesh
+grant and forwarder. Keep the certificate, ACL, listeners and publications
+above, and replace the imports and backends as follows.
 
 ```nix
-# In the gateway role
-system.services.edge = {config, ...}: {
-  imports = [top.inputs.idr.modules.service.dnsdist];
-  idr.network.join = "cache";
-  # ... certificate, ACL, binds and publications
-  idr.dnsdist.settings.backends = [{protocol = "Do53"; address = "127.0.0.1:53";}];
-};
+# In the edge service, in place of its imports and backends
+imports = [top.inputs.idr.modules.service.dnsdist];
+idr.network.join = "cache-${top.self.idr.meta.roles.worker.id}";
+idr.dnsdist.settings.backends = [{protocol = "Do53"; address = "127.0.0.1:53";}];
 ```
 
 ### Operation

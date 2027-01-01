@@ -9,21 +9,27 @@ refuse delivery.
 Enable the same role on two or more machines. Each scanner serves requests
 and keeps its own history and caches. Give each a separate
 [persistent directory](../systemd/README.md#data-directories-of-modular-services).
-Here `scanId` and `mailId` are the mesh IDs of the scanner and mail roles.
 Scanning mail from the internet also requires the
 [resolver](#dns-and-shared-state) below. Without it, every such message
 starts with 4.5 points, and SPF, DKIM and DMARC cannot be checked.
+The `scan` role declares the scanners' mesh ID in its
+[metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-# In the scanner role, on machines with /persist
-system.services.scan = {
+# nix/role/scan/flake-module.nix
+idr.meta.roles.scan.scanId = "111111111111";
+```
+
+```nix
+# In the scan role, on machines with /persist
+system.services."scan-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.rspamd];
   idr.mesh = {
-    id = scanId;
+    id = meta.scanId;
     rolling.enable = true;
   };
   idr.dataDirs.default = {
-    path = "/persist/scan";
+    path = "/persist/scan-${meta.id}";
     requiredMount = "/persist";
   };
   idr.rspamd = {
@@ -33,7 +39,7 @@ system.services.scan = {
     };
     files."rspamd.local.lua" = ./rules.lua;
     clients.mail = {
-      meshId = mailId;
+      meshId = top.self.idr.meta.roles.mail.mailId;
       psk = {
         sopsFile = ./mail.enc.json;
         key = "psk";
@@ -65,13 +71,11 @@ Add the scanner's policy to the existing [KumoMTA role](../kumomta/README.md#a-g
 Take the client module from any one of the scanner machines.
 
 ```nix
-# In the mail role
-system.services.mail = let
-  scan = top.self.nixosConfigurations.scan1.config.system.services.scan;
-in {
-  imports = [scan.idr.rspamd.clients.mail.kumomtaModule];
-  idr.rspamd-kumomta.timeout = "15s";
-};
+# nix/role/mail/nixos-module.nix, in the mail service
+imports = [
+  top.self.nixosConfigurations.scan1.config.system.services."scan-${top.self.idr.meta.roles.scan.id}".idr.rspamd.clients.mail.kumomtaModule
+];
+idr.rspamd-kumomta.timeout = "15s";
 ```
 
 KumoMTA scans once per SMTP transaction, including submissions from
@@ -101,11 +105,11 @@ get a 451 response. Set Rspamd's `local."options.inc".max_message` at
 least as high as the listener's `max_message_size`.
 
 For a gateway with its own `smtp_server_data` handler or another HTTP
-client, import `scan.idr.rspamd.clients.mail.module` instead. Inside the
-service, `config.idr.rspamd-client.mail.url` gives the
+client, import the scanner's `idr.rspamd.clients.mail.module` instead.
+Inside the service, `config.idr.rspamd-client.mail.url` gives the
 [scan endpoint](https://docs.rspamd.com/developers/protocol/).
-The host `<scanId>.mesh` resolves to ready scanners. Resolve again and
-retry another instance if a connection fails.
+The host `<id>.mesh`, with the scanners' ID, resolves to ready scanners.
+Resolve again and retry another instance if a connection fails.
 
 From the client's namespace, send the whole message and supply the
 original SMTP peer and envelope. Repeat `Rcpt` for each recipient.
@@ -114,7 +118,7 @@ original SMTP peer and envelope. Repeat `Rcpt` for each recipient.
 curl --fail --data-binary @message.eml \
   -H 'IP: 192.0.2.41' -H 'Helo: mx.example.com' \
   -H 'From: alice@example.com' -H 'Rcpt: bob@example.net' \
-  "http://${scanId}.mesh:11333/checkv2"
+  "http://<id>.mesh:11333/checkv2"
 ```
 
 Read the JSON `action` even on HTTP 200. Only trusted senders should have
@@ -123,18 +127,16 @@ access to the scan port since they supply this information.
 ### DNS and shared state
 
 For mail from the internet, give the scanner a resolver that can answer
-for public names. For example, grant `scanId` a client named `scan` on a
-[PowerDNS Recursor](../pdns-recursor/README.md#dns-for-mesh-workloads)
+for public names. For example, grant the scanners' mesh ID a client named
+`scan` on a [PowerDNS Recursor](../pdns-recursor/README.md#dns-for-mesh-workloads)
 and import it on the scanners.
 
 ```nix
-# In the scanner role
-system.services.scan = {
-  imports = [
-    top.self.nixosConfigurations.dns1.config.system.services.resolver.idr.pdns-recursor.clients.scan.module
-  ];
-  idr.pdns-recursor-client.scan.forward = ["."];
-};
+# In the scan service
+imports = [
+  top.self.nixosConfigurations.dns1.config.system.services."resolver-${top.self.idr.meta.roles.resolver.id}".idr.pdns-recursor.clients.scan.module
+];
+idr.pdns-recursor-client.scan.forward = ["."];
 ```
 
 The proxy worker and the external checks `rbl`, `asn` and `fuzzy_check`
@@ -148,28 +150,27 @@ scanners the same one. This example uses a dedicated
 [Valkey server](../valkey/README.md#a-single-server).
 
 ```nix
-# In the storage role
-system.services.store.idr.valkey.clients.scan = {
-  meshId = scanId;
+# In the store service
+idr.valkey.clients.scan = {
+  meshId = top.self.idr.meta.roles.scan.scanId;
   psk = {sopsFile = ./scan.enc.json; key = "psk"; generate.wireguard.psk = true;};
   passwords = [{sopsFile = ./scan.enc.json; key = "password"; generate.password = {};}];
 };
 
-# In the scanner role
-system.services.scan = {config, ...}: let
-  store = top.self.nixosConfigurations.store1.config.system.services.store;
-  redis = config.idr.valkey-client.scan;
-in {
-  imports = [store.idr.valkey.clients.scan.module];
-  idr.valkey-client.scan.onChange = "reload";
-  idr.rspamd.local = {
-    "redis.conf" = {
-      servers = "${redis.host}:${toString redis.port}";
-      username = redis.user;
-      password = redis.password;
-    };
-    "classifier-bayes.conf".autolearn = true;
+# In the scan service, written as {config, ...}: { ... }
+imports = [
+  top.self.nixosConfigurations.store1.config.system.services."store-${top.self.idr.meta.roles.store.id}".idr.valkey.clients.scan.module
+];
+idr.valkey-client.scan.onChange = "reload";
+idr.rspamd.local = {
+  "redis.conf" = let
+    redis = config.idr.valkey-client.scan;
+  in {
+    servers = "${redis.host}:${toString redis.port}";
+    username = redis.user;
+    password = redis.password;
   };
+  "classifier-bayes.conf".autolearn = true;
 };
 ```
 
@@ -182,16 +183,17 @@ To train Bayes with `rspamc` or use the web interface, open the controller
 to a [mesh peer](../mesh/README.md) and give it a password.
 
 ```nix
-# In the scanner role
-system.services.scan.idr = {
-  rspamd.local."worker-controller.inc" = {
-    bind_socket = "*:11334";
-    password = {sopsFile = ./controller.enc.json; key = "password"; generate.password = {};};
-  };
-  mesh.peers.${trainerId} = {
-    psk = {sopsFile = ./trainer.enc.json; key = "psk"; generate.wireguard.psk = true;};
-    inbound.controller = {proto = "tcp"; port = 11334;};
-  };
+# nix/role/trainer/flake-module.nix
+idr.meta.roles.trainer.trainerId = "666666666666";
+
+# In the scan service
+idr.rspamd.local."worker-controller.inc" = {
+  bind_socket = "*:11334";
+  password = {sopsFile = ./controller.enc.json; key = "password"; generate.password = {};};
+};
+idr.mesh.peers.${top.self.idr.meta.roles.trainer.trainerId} = {
+  psk = {sopsFile = ./trainer.enc.json; key = "psk"; generate.wireguard.psk = true;};
+  inbound.controller = {proto = "tcp"; port = 11334;};
 };
 ```
 
@@ -208,19 +210,19 @@ processor. Here the existing processor reads the scan URL from
 `RSPAMD_URL`. The outer `config` is the machine configuration.
 
 ```nix
-# In a role on one machine
-idr.network.namespaces.filter = {};
-system.services.scan = {
+# In the processor role, on one machine
+idr.network.namespaces."filter-${meta.id}" = {};
+system.services."scan-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.rspamd];
-  idr.network.join = "filter";
-  idr.dataDirs.default = {path = "/persist/scan"; requiredMount = "/persist";};
+  idr.network.join = "filter-${meta.id}";
+  idr.dataDirs.default = {path = "/persist/scan-${meta.id}"; requiredMount = "/persist";};
   idr.rspamd.clients.processor = {};
 };
-system.services.processor = let
-  scan = config.system.services.scan;
+system.services."processor-${meta.id}" = let
+  scan = config.system.services."scan-${meta.id}";
 in {config, ...}: {
   imports = [scan.idr.rspamd.clients.processor.module];
-  idr.network.join = "filter";
+  idr.network.join = "filter-${meta.id}";
   systemd.service.environment.RSPAMD_URL = config.idr.rspamd-client.processor.url;
 };
 ```

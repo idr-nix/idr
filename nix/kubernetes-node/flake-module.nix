@@ -1,4 +1,6 @@
 top: {lib, ...}: {
+  imports = top.idr-lib.importModules ./checks top;
+
   flake.modules = {
     service.kubernetes-node = lib.modules.importApply ./service-module.nix top;
     nixos.kubernetes-node = lib.modules.importApply ./nixos-module.nix top;

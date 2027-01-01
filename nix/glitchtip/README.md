@@ -8,26 +8,32 @@ PostgreSQL database, object store, signing key and configuration.
 ### An HA deployment
 
 Declare a client in a [PostgreSQL cluster](../postgresql/README.md) running
-PostgreSQL 15 or newer. Use the application role's mesh ID.
+PostgreSQL 15 or newer. Use the application's mesh ID from its role's
+[metadata](../../docs/mk-role.md#role-metadata).
 
 ```nix
-# In the database role
-system.services.errors-db.idr.postgresql = {
+# nix/role/errors/flake-module.nix
+idr.meta.roles.errors.errorsId = "e7e7e7e7e7e7";
+```
+
+```nix
+# nix/role/errors-db/nixos-module.nix, in the errors-db service
+idr.postgresql = {
   clients.errors = {
-    meshId = "aaaaaaaaaaaa";
+    meshId = top.self.idr.meta.roles.errors.errorsId;
     psk = {sopsFile = ./errors.enc.json; key = "psk"; generate.wireguard.psk = true;};
   };
   databases.errors.extensions = ["pg_trgm"];
 };
 ```
 
-For shared uploads, give GlitchTip its own S3 user and bucket. In the Ceph
+For shared uploads, give GlitchTip its own S3 user and bucket. In the storage
 role, use the URL of the [RADOS gateway](../ceph/README.md#rados-gateways).
 
 ```nix
-# In the Ceph role
-system.services.ceph.idr.ceph.cluster.rgw = {
-  endpoint = "http://b2b2b2b2b2b2.mesh";
+# nix/role/storage/nixos-module.nix, in the ceph service
+idr.ceph.cluster.rgw = {
+  endpoint = "http://${top.self.idr.meta.roles.gateway.s3Id}.mesh";
   users.errors.keys.GLITCHTIP00000000001 = {sopsFile = ./errors-s3.enc.json; key = "secret"; generate.password.length = 40; rotate = null;};
   buckets.errors.owner = "errors";
 };
@@ -37,9 +43,9 @@ Declare the client on the gateway. Include every GlitchTip replica's
 machine among the recipients of the S3 key and the gateway peer PSK.
 
 ```nix
-# In the RADOS gateway role
-system.services.gateway.idr.ceph-rgw.clients.errors = {
-  meshId = "aaaaaaaaaaaa";
+# nix/role/gateway/nixos-module.nix, in the s3 service
+idr.ceph-rgw.clients.errors = {
+  meshId = top.self.idr.meta.roles.errors.errorsId;
   psk = {sopsFile = ./errors-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
   user = "errors";
   accessKey = "GLITCHTIP00000000001";
@@ -52,15 +58,17 @@ Import both client modules in the application role.
 ```nix
 # nix/role/errors/nixos-module.nix
 top: {config, lib, ...}: let
-  role = "errors-${(lib.importJSON ./meta.json).id}";
-  db = top.self.nixosConfigurations.db-1.config.system.services.errors-db;
-  storage = top.self.nixosConfigurations.storage-1.config.system.services.gateway;
+  meta = top.self.idr.meta.roles.errors;
+  cfg = config.idr.roles.${meta.name};
+  inherit (top.self.idr.meta) roles;
+  db = top.self.nixosConfigurations.db-1.config.system.services."errors-db-${roles.errors-db.id}";
+  storage = top.self.nixosConfigurations.gateway-a.config.system.services."s3-${roles.gateway.id}";
   secret = key: {sopsFile = ./errors.enc.json; inherit key;};
 in {
   key = toString ./nixos-module.nix;
-  options.idr.roles.${role}.enable = lib.mkEnableOption "GlitchTip";
-  config = lib.mkIf config.idr.roles.${role}.enable {
-    system.services.errors = {config, ...}: let
+  options.idr.roles.${meta.name}.enable = lib.mkEnableOption "GlitchTip";
+  config = lib.mkIf cfg.enable {
+    system.services."errors-${meta.id}" = {config, ...}: let
       s3 = config.idr.ceph-rgw-client.errors;
     in {
       imports = [
@@ -68,12 +76,12 @@ in {
         db.idr.postgresql.clients.errors.module
         storage.idr.ceph-rgw.clients.errors.module
       ];
-      idr.mesh.id = "aaaaaaaaaaaa";
-      idr.mesh.peers."bbbbbbbbbbbb".names = ["auth.example.com"];
+      idr.mesh.id = meta.errorsId;
+      idr.mesh.peers.${roles.ingress.ingressId}.names = ["auth.example.com"];
       idr.envoy.gateways.public = {
-        id = "bbbbbbbbbbbb";
+        id = roles.ingress.ingressId;
         psk = {sopsFile = ./ingress-psk.enc.json; key = "psk"; generate.wireguard.psk = true;};
-        ingress.certificates = [top.config.idr.secrets."tls-${(lib.importJSON ./meta.json).id}".certificate];
+        ingress.certificates = [top.config.idr.secrets."tls-${meta.id}".certificate];
       };
       idr.glitchtip = {
         port = 8000;
@@ -135,13 +143,11 @@ Enable the role on at least two separate machines. Import the application's
 application to reach the issuer over port 443 on the ingress.
 
 ```nix
-# In the ingress role
-system.services.ingress = {
-  imports = [
-    top.self.nixosConfigurations.errors-1.config.system.services.errors.idr.envoy.gateways.public.module
-  ];
-  idr.mesh.peers."aaaaaaaaaaaa".inbound.https = {proto = "tcp"; port = 443;};
-};
+# In the ingress service
+imports = [
+  top.self.nixosConfigurations.errors-1.config.system.services."errors-${top.self.idr.meta.roles.errors.id}".idr.envoy.gateways.public.module
+];
+idr.mesh.peers.${top.self.idr.meta.roles.errors.errorsId}.inbound.https = {proto = "tcp"; port = 443;};
 ```
 
 For another S3 provider, omit the Ceph client import and supply the same
@@ -154,8 +160,9 @@ omit the AWS settings and Ceph client import and map the
 [data directory](../systemd/README.md#data-directories-of-modular-services).
 
 ```nix
-system.services.errors.idr.dataDirs.default = {
-  path = "/persist/errors";
+# In the errors service
+idr.dataDirs.default = {
+  path = "/persist/errors-${meta.id}";
   requiredMount = "/persist";
 };
 ```
@@ -173,12 +180,12 @@ HTTP client share the [network namespace](../network/README.md) with
 GlitchTip, which listens on port 8000.
 
 ```nix
-# In the role
-idr.network.namespaces.errors = {};
-system.services.errors = {
+# In the errors role, in place of the errors service above
+idr.network.namespaces."errors-${meta.id}" = {};
+system.services."errors-${meta.id}" = {
   imports = [top.inputs.idr.modules.service.glitchtip];
-  idr.network.join = "errors";
-  idr.dataDirs.default.path = "/persist/errors";
+  idr.network.join = "errors-${meta.id}";
+  idr.dataDirs.default.path = "/persist/errors-${meta.id}";
   idr.glitchtip.settings = {
     GLITCHTIP_DOMAIN = "https://errors.example.com";
     SECRET_KEY = {sopsFile = ./errors.enc.json; key = "signing";};
@@ -198,18 +205,16 @@ secret file. The issuer must supply a verified email in UserInfo. With
 Authelia, keep the directory's email addresses under administrator control.
 
 ```nix
-# In the authentication role
-system.services.auth = {config, ...}: let
-  errors = top.self.nixosConfigurations.errors-1.config.system.services.errors;
-in {
-  idr.secrets.errors-digest = {sopsFile = ./clients.enc.json; key = "errors";};
-  idr.authelia.settings.identity_providers.oidc.clients = [
-    (errors.idr.glitchtip.oidc.autheliaClient // {
-      client_secret = config.idr.secrets.errors-digest;
-      authorization_policy = "two_factor";
-    })
-  ];
-};
+# In the auth service, written as {config, ...}: { ... }
+idr.secrets.errors-digest = {sopsFile = ./clients.enc.json; key = "errors";};
+idr.authelia.settings.identity_providers.oidc.clients = let
+  errors = top.self.nixosConfigurations.errors-1.config.system.services."errors-${top.self.idr.meta.roles.errors.id}";
+in [
+  (errors.idr.glitchtip.oidc.autheliaClient // {
+    client_secret = config.idr.secrets.errors-digest;
+    authorization_policy = "two_factor";
+  })
+];
 ```
 
 For another issuer register `oidc.callback` as the redirect URI, use
@@ -226,7 +231,8 @@ Remove the bootstrap settings after deployment. Further password changes
 happen in GlitchTip. Configure mail for recovery.
 
 ```nix
-system.services.errors.idr.glitchtip.settings = {
+# In the errors service
+idr.glitchtip.settings = {
   INITIAL_USER_EMAIL = "alice@example.com";
   INITIAL_USER_PASSWORD = {sopsFile = ./bootstrap.enc.json; key = "password"; generate.password = {}; rotate = null;};
   EMAIL_HOST = "mail.example.com";
@@ -256,9 +262,9 @@ across deployments. Generate each public key with `openssl rand -hex 16`.
 An application can read its public DSN before either service starts.
 
 ```nix
-# In the orders role
-system.services.orders.systemd.service.environment.SENTRY_DSN = let
-  errors = top.self.nixosConfigurations.errors-1.config.system.services.errors;
+# In the orders service
+systemd.service.environment.SENTRY_DSN = let
+  errors = top.self.nixosConfigurations.errors-1.config.system.services."errors-${top.self.idr.meta.roles.errors.id}";
 in errors.idr.glitchtip.provision.organizations.example.projects.orders.keys.production.dsn;
 ```
 
@@ -269,15 +275,14 @@ monitor, take the generated heartbeat URL from GlitchTip. Email recipients
 follow project subscriptions. For a webhook, keep the secret part separate.
 
 ```nix
-system.services.errors = {config, ...}: {
-  idr.secrets.hook = {
-    template = "https://notify.example.com/hooks/$TOKEN";
-    secrets.TOKEN = {sopsFile = ./hook.enc.json; key = "token";};
-  };
-  idr.glitchtip.provision.organizations.example.projects.orders.alerts.errors.alertRecipients = [
-    {recipientType = "webhook"; url = config.idr.secrets.hook;}
-  ];
+# In the errors service, beside the email recipient above
+idr.secrets.hook = {
+  template = "https://notify.example.com/hooks/$TOKEN";
+  secrets.TOKEN = {sopsFile = ./hook.enc.json; key = "token";};
 };
+idr.glitchtip.provision.organizations.example.projects.orders.alerts.errors.alertRecipients = [
+  {recipientType = "webhook"; url = config.idr.secrets.hook;}
+];
 ```
 
 GlitchTip stores recipient settings in PostgreSQL and exposes them to users
@@ -291,8 +296,8 @@ other private targets, scope access with the mesh firewall, then enable
 ### Operations
 
 A ready replica applies the current declaration every 30 seconds. Observe
-`errors-provision.service` and the provisioning alerts. Remove a project
-or organization from the declaration to retire it. The service retains
+`errors-<role-id>-provision.service` and the provisioning alerts. Remove a
+project or organization from the declaration to retire it. The service retains
 projects, organizations and events. Removing an organization revokes its
 managed access. Deploy removals before retiring the last service instance.
 

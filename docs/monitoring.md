@@ -101,8 +101,8 @@ Give a team access only to data sources for the tenants it may read.
    log why a send fails:
 
    ```sh
-   nsenter --net=/run/idr-mesh-netns/alloy/namespace curl -s http://127.0.0.1:9099/-/healthy
-   journalctl -u alloy.service -u alloy-ebpf.service -u alloy-beyla.service
+   nsenter --net=/run/idr-mesh-netns/alloy-<role-id>/namespace curl -s http://127.0.0.1:9099/-/healthy
+   journalctl -u alloy-<role-id>.service -u alloy-<role-id>-ebpf.service -u alloy-<role-id>-beyla.service
    ```
 
 4. Check that `idr-mesh status` shows the collector registered, with the

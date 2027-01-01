@@ -1,4 +1,6 @@
 top: {lib, ...}: {
+  imports = top.idr-lib.importApplyAll top [./checks/cluster.nix ./checks/rotation.nix ./checks/standalone.nix];
+
   flake.modules.service.livekit = lib.modules.importApply ./service-module.nix top;
 
   perSystem = {pkgs, ...}: {

@@ -1,43 +1,54 @@
 ## Kubernetes add-ons
 
 The add-ons are the Cilium operator, CoreDNS and a DNS cache on each worker.
-One declaration gives every role its part. [Workers](../kubernetes-node/README.md)
-get the images and the matching kubelet and [Cilium](../cilium/README.md)
-settings. [Bootstrap](../kubernetes-bootstrap/README.md) gets the CRDs, grants
-and workloads.
+Declare them in the [bootstrap service](../kubernetes-bootstrap/README.md),
+which installs the CRDs, grants and workloads. The other services take their
+parts from there: [workers](../kubernetes-node/README.md) get the images and
+the matching kubelet and [Cilium](../cilium/README.md) settings.
 
 ### Install
 
-Evaluate the same declaration on every machine, with the machine's own `pkgs`.
-This example extends existing roles with a worker `pool`, the
+This example extends four services of the role `administration`, which the
+machine `control` runs as in the
+[bootstrap guide](../kubernetes-bootstrap/README.md#the-administration-role):
+the bootstrap service `initialize`, the
 [registrar](../kubernetes-enrollment/README.md) `reg`, the
-[drain controller](../kubernetes-drain/README.md) `maintenance`, the bootstrap
-service `initialize` and the
-[publisher](../kubernetes-state/README.md#apply-from-a-machine) `publish`. Add
-each part where its service runs. If bootstrap runs on another machine than the
-drain controller, read `drain` from
-`top.self.nixosConfigurations.<machine>.config`.
+[drain controller](../kubernetes-drain/README.md) `maintenance` and the
+[publisher](../kubernetes-state/README.md#apply-from-a-machine) `publish`. It
+also extends the worker `pool` of the role `workers`.
 
 ```nix
-top: {config, pkgs, ...}: let
-  drain = config.system.services.maintenance.idr.kubernetes-drain-controller;
-  addons = top.idr-lib.kubernetesAddons pkgs {
-    dnsIPs = ["10.96.0.10" "fd44::a"];
-    localDNSIPs = ["10.96.0.11" "fd44::b"];
-  };
-in {
-  system.services = {
-    pool.imports = [addons.worker];
-    reg.idr.kubernetes-registrar.agentRole = addons.agentRole;
-    maintenance.idr.kubernetes-drain-controller.managedDaemonSets = addons.managedDaemonSets;
-    initialize.idr.kubernetes-bootstrap = {
-      isolation = drain.isolation;
-      infrastructure = addons.infrastructure ++ drain.infrastructure;
-    };
-    publish.idr.kubernetes-state = addons.state;
-  };
-}
+# In the initialize service, added to its imports
+imports = [top.inputs.idr.modules.service.kubernetes-addons];
+idr.kubernetes-addons = {
+  dnsIPs = ["10.96.0.10" "fd44::a"];
+  localDNSIPs = ["10.96.0.11" "fd44::b"];
+};
 ```
+
+```nix
+# In the `let` of the administration role, with control as in the bootstrap guide
+addons = control."initialize-${meta.id}".idr.kubernetes-addons;
+
+# In the reg service, in place of its agentRole
+idr.kubernetes-registrar.agentRole = addons.agentRole;
+
+# In the maintenance service
+idr.kubernetes-drain-controller.managedDaemonSets = addons.managedDaemonSets;
+
+# In the publish service, in the imports of its idr.kubernetes-state
+imports = [addons.state];
+```
+
+```nix
+# In the `let` of the workers role, with control as in the worker guide
+addons = control."initialize-${roles.administration.id}".idr.kubernetes-addons;
+
+# In the pool service, added to its imports
+imports = [addons.worker];
+```
+
+The module adds the add-ons to bootstrap's `infrastructure`, ahead of the rest.
 
 `addons.state` adds to the publisher's
 [state declaration](../kubernetes-state/README.md). It lets the Cilium agents
@@ -114,25 +125,22 @@ is Ready.
 and lists are replaced. Keep the images, which the workers have preloaded.
 
 ```nix
-# In the `let` of the role above
-spread = matchLabels: [
-  {
-    topologyKey = "kubernetes.io/hostname";
-    minDomains = 2;
-    maxSkew = 1;
-    nodeTaintsPolicy = "Honor";
-    whenUnsatisfiable = "DoNotSchedule";
-    labelSelector = {inherit matchLabels;};
-    matchLabelKeys = ["pod-template-hash"];
-  }
-];
-addons = top.idr-lib.kubernetesAddons pkgs {
-  dnsIPs = ["10.96.0.10" "fd44::a"];
-  localDNSIPs = ["10.96.0.11" "fd44::b"];
-  patches.Deployment = {
-    coredns.spec.template.spec.topologySpreadConstraints = spread {k8s-app = "kube-dns";};
-    cilium-operator.spec.template.spec.topologySpreadConstraints = spread {name = "cilium-operator";};
-  };
+# In the initialize service
+idr.kubernetes-addons.patches.Deployment = let
+  spread = matchLabels: [
+    {
+      topologyKey = "kubernetes.io/hostname";
+      minDomains = 2;
+      maxSkew = 1;
+      nodeTaintsPolicy = "Honor";
+      whenUnsatisfiable = "DoNotSchedule";
+      labelSelector = {inherit matchLabels;};
+      matchLabelKeys = ["pod-template-hash"];
+    }
+  ];
+in {
+  coredns.spec.template.spec.topologySpreadConstraints = spread {k8s-app = "kube-dns";};
+  cilium-operator.spec.template.spec.topologySpreadConstraints = spread {name = "cilium-operator";};
 };
 ```
 
