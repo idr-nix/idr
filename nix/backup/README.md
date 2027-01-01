@@ -121,9 +121,6 @@ Inspect failures with `systemctl --failed` and:
 journalctl -u 'idr-backup-*'
 ```
 
-A [telemetry collector](../telemetry/README.md) receives the journal of these
-units and of Sanoid as the source `idr-backup`.
-
 In local QEMU, the backup server uses each source VM's IPv6 address and SSH
 port. IDR derives the individual address from the workspace ID at boot.
 No workspace route is installed on production hosts.
@@ -131,3 +128,36 @@ No workspace route is installed on production hosts.
 After source host-key rotation, update the corresponding project input and deploy
 the backup server. After rotating the backup server's host key, update its team
 public key and deploy the source machines.
+
+### Monitoring
+
+With a [telemetry collector](../telemetry/README.md), the source `idr-backup`
+includes the journal and metrics of the backup jobs. Once a minute
+`idr-backup-metrics` reads their status and schedules from systemd. The
+`backup_job` label names the source machine and its ID for replication,
+or `sanoid` for local snapshots and retention.
+
+The [default alerts](../telemetry/README.md#alerts) in the `idr-backup`
+group use [Mimir](../mimir/README.md#rules-and-alerts).
+
+| Alert | Condition |
+|---|---|
+| `IdrBackupReplicationFailing` | A replication job failed and no later success was observed for 15 minutes |
+| `IdrBackupSanoidFailing` | The Sanoid service failed and no later success was observed for 15 minutes |
+| `IdrBackupMissed` | For 15 minutes a timer has been inactive, over five minutes late or unable to start its job |
+| `IdrBackupSlow` | A job has run for an hour or appeared busy at every sample for an hour |
+| `IdrBackupMetricsMissing` | The report has been absent or over five minutes old for five minutes |
+
+Sanoid can finish successfully while reporting a failed snapshot or
+prune in its journal. In [Loki](../loki/README.md#rules-and-alerts), the
+`idr-backup-logs` group reports a snapshot failure in the last 15 minutes
+as `IdrBackupSnapshotFailed`. `IdrBackupPruningFailing` fires when the
+previous ten minutes contain a pruning warning at every evaluation for
+15 minutes. This covers repeated failures on the default five-minute
+schedule. Warnings more than ten minutes apart let the alert reset.
+Check `journalctl -u sanoid` and whether a transfer still holds the snapshot.
+
+On a backup server the groups belong to
+`system.services.idr-backup.idr.telemetry.alerts`. On a machine with local
+snapshots alone they belong to `idr.telemetry.sources.idr-backup.alerts`.
+Any override must agree across the machines that declare the group.

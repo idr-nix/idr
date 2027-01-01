@@ -1,4 +1,4 @@
-_: {
+top: {
   config,
   lib,
   options,
@@ -161,5 +161,11 @@ in {
       idr.telemetry.helperUnits.idr-backup =
         lib.mapAttrsToList (_: target: "${target.alias}.timer") targets;
     })
+    (lib.optionalAttrs (options ? idr.telemetry) (import ./telemetry.nix top {
+      inherit config lib pkgs;
+      server = true;
+      sanoid = config.services.sanoid.enable;
+      replication = lib.mapAttrs (_: target: target.alias) targets;
+    }))
   ]);
 }

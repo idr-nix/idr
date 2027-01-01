@@ -1,7 +1,8 @@
-_: {
+top: {
   config,
   lib,
   options,
+  pkgs,
   ...
 }: let
   pools = config.disko.devices.zpool or {};
@@ -59,5 +60,10 @@ in {
         then {helperUnits.idr-backup = ["sanoid.service" "sanoid.timer"];}
         else {sources.idr-backup.units = ["sanoid.service" "sanoid.timer"];};
     }))
+    (lib.optionalAttrs (options ? idr.telemetry) (lib.mkIf (runsSanoid && !config.idr.backup.server.enable) (import ./telemetry.nix top {
+      inherit config lib pkgs;
+      server = false;
+      sanoid = config.services.sanoid.enable;
+    })))
   ];
 }
