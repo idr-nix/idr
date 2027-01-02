@@ -114,6 +114,8 @@ top: {lib, ...}: {
         };
         idr.network.physical.enable = true;
         networking.firewall.filterForward = true;
+        imports = [top.self.modules.nixos.qemu-host];
+        idr.qemu-host.enable = true;
         idr.network.physical.extraForwardRules = ''
           iifname "hotspot" oifname "uplink0" ip saddr 198.18.1.2 ip protocol icmp accept
           iifname "uplink0" oifname "hotspot" ct state established,related accept
@@ -507,6 +509,25 @@ top: {lib, ...}: {
                       f"ip -n {link} addr add {subnet}.3/24 dev client",
                   )
                   beta.fail(f"ip netns exec {link} ping -I {subnet}.3 -c1 -W1 192.168.1.1")
+          with subtest("the host reaches the local VMs on its bridge, and they reach each other"):
+              vms = {"vm-a": "${nodes.beta.idr.qemu.networkPrefix}::a", "vm-b": "${nodes.beta.idr.qemu.networkPrefix}::b"}
+              lab = "${top.idr-lib.lab.networkPrefix nodes.beta.idr.qemu.networkPrefix}::b"
+              # Another component of a host can pass bridged packets to its firewall.
+              beta.succeed("modprobe br_netfilter")
+              for name, address in vms.items():
+                  beta.succeed(
+                      f"ip netns add {name}",
+                      f"ip link add {name} type veth peer name eth0 netns {name}",
+                      f"ip link set {name} master idr0 up",
+                      f"ip -n {name} addr add {address}/48 dev eth0 nodad",
+                      f"ip -n {name} link set eth0 up",
+                  )
+              beta.succeed(f"ip -n vm-b addr add {lab}/48 dev eth0 nodad")
+              for address in [*vms.values(), lab]:
+                  beta.wait_until_succeeds(f"ping -6 -c1 -W2 {address}", timeout=30)
+              beta.succeed("systemd-run --unit=vm-listener ip netns exec vm-b ${pkgs.socat}/bin/socat TCP6-LISTEN:8090,reuseaddr,fork EXEC:${pkgs.coreutils}/bin/cat")
+              beta.wait_until_succeeds(f"echo vm | ip netns exec vm-a ${pkgs.socat}/bin/socat -T2 - TCP6:[{vms['vm-b']}]:8090 | grep -Fx vm", timeout=30)
+              beta.succeed("systemctl stop vm-listener", "ip netns delete vm-a", "ip netns delete vm-b", "rmmod br_netfilter")
           beta.wait_until_succeeds("getent ahostsv4 physical.test | grep 192.168.1.1")
           beta.fail("ip address show idr-dns | grep 192.0.2.87", "ip -n physical address show idr-dns | grep 192.0.2.87")
           with subtest("DNS delegates survive replacement of both DNS links"):

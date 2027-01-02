@@ -55,7 +55,7 @@ in {
           member = cfg.name;
           group = name;
           serverAddress = network.address;
-          inherit (network) publicKey wireguardPort registrationPort addresses lan port;
+          inherit (network) publicKey wireguardPort registrationPort addresses lan workspaceAddress port;
           psk = top.idr-lib.secretSourceOf config.psk;
           inherit (config) previousPskSeconds;
         };
@@ -99,6 +99,11 @@ in {
         type = types.nullOr types.raw;
         default = null;
         description = "Endpoint that idr.connectivity exports for clients on the machine's own LAN.";
+      };
+      workspaceAddress = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Address that idr.connectivity exports for clients that run beside this machine as local or lab VMs.";
       };
       port = mkOption {
         type = types.port;

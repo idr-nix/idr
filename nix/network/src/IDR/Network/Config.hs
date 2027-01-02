@@ -23,6 +23,8 @@ import Data.Ord (Down (..))
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import GHC.Generics (Generic)
+import IDR.Common.Workspace (Workspace)
+import IDR.Common.Workspace qualified as Workspace
 import Network.URI (isIPv4address, isIPv6address)
 import Text.Read (readMaybe)
 
@@ -179,17 +181,16 @@ routesFrom = withObject "route" $ \o -> do
 
 -- A workspace is chosen at boot. Never grant an entire QEMU prefix or
 -- install the placeholder address on a production machine.
-workspaceRoutes :: Maybe (Int, Int) -> Config -> Config
-workspaceRoutes ident cfg = cfg {namespaces = fmap space cfg.namespaces}
+workspaceRoutes :: Maybe Workspace -> Config -> Config
+workspaceRoutes current cfg = cfg {namespaces = fmap space cfg.namespaces}
   where
     space ns = ns {links = fmap link ns.links}
     link e = e {routes = mapMaybe expand e.routes}
     expand r
       | not r.workspace = Just r
-      | Just (hi, lo) <- ident,
+      | Just workspace <- current,
         IPv6 ip <- network r.destination =
-          let parts = fromIPv6 ip
-              vm = toIPv6 (take 3 parts ++ [hi, lo] ++ drop 5 parts)
+          let vm = toIPv6 (Workspace.place workspace (fromIPv6 ip))
            in Just r {destination = V6Range (makeAddrRange vm 128)}
       | otherwise = Nothing
 

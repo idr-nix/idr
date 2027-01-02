@@ -21,12 +21,19 @@ in {
     update = import ./package.nix {
       inherit pkgs;
       certs = plan.certificates;
+      labRoot =
+        if top.idr-lib.lab.enable
+        then {
+          certificate = top.idr-lib.lab.root.caCert;
+          key = "${top.idr-lib.lab.files.rootKey}";
+        }
+        else null;
     };
     command = "${update}/bin/idr-update-certs";
     locked = pkgs.writers.writeNuBin "idr-update-certs" ''
-      def --wrapped main [...args: string] {
-        exec idr-with-project-lock ${command} ...$args
-      }
+      const name = "idr-update-certs"
+      const tool = "${command}"
+      source ${../../scripts}/idr-rotation.nu
     '';
   in {
     devshells.default = {

@@ -212,6 +212,7 @@ in {
               "previous-${credential}:${pair.previous.path}"
             ])
             credentials);
+          ImportCredential = ["idr.workspace-id"];
           RuntimeDirectory = name;
           RuntimeDirectoryMode = "0755";
           RuntimeDirectoryPreserve = true;

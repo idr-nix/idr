@@ -1,7 +1,7 @@
 -- One tunnel for each etcd member. Its key is made here and stays in the
 -- kernel, so replicas of one configuration differ, and a restart keeps the
 -- session. Registering again renews the peer and finds the working address.
-module Client (follow) where
+module Client (follow, Addresses, watch, readAddresses) where
 
 import Control.Concurrent (newEmptyMVar, takeMVar, threadDelay, tryPutMVar)
 import Control.Concurrent.Async (forConcurrently_, race_)
@@ -92,7 +92,7 @@ watch addresses = forever $ N.withINotify $ \notify -> do
           <$> trySync
             ( N.addWatch
                 notify
-                [N.MoveIn, N.Create, N.MoveSelf, N.DeleteSelf]
+                [N.MoveIn, N.Create, N.Delete, N.MoveSelf, N.DeleteSelf]
                 (B.pack directory)
                 (\event -> when (relevant event) (void (tryPutMVar changed ())))
             )

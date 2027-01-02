@@ -59,11 +59,11 @@ def microvm-ipv4-address [machine_name: string] {
   [24 16 8 0] | each {|shift| ($chosen // (2 ** $shift)) mod 256} | str join "."
 }
 
-# The directory of the machine's local VM disks. A data directory inherited from
-# another project's shell, or a link, can lead to the disks and the bootstrap key
-# of another machine.
-def local-vm-dir [machine_name: string] {
-  let relative = [(host-data-dir | path basename) $machine_name "qemu"]
+# The directory of the disks of the machine's local VM, or of its lab VM. A
+# data directory inherited from another project's shell, or a link, can lead to
+# the disks and the bootstrap key of another machine.
+def local-vm-dir [machine_name: string, lab: bool] {
+  let relative = [(host-data-dir | path basename) $"(if $lab { 'lab-' })($machine_name)" "qemu"]
   let own_data_dir = $env.PRJ_ROOT | path expand | path join ".data"
   # Only the line end goes: a name can end in a blank.
   let data_dir = ^realpath --canonicalize-missing $env.PRJ_DATA_DIR | str trim --right --char "\n"
@@ -100,6 +100,13 @@ def --wrapped main [
 
   cd $env.PRJ_ROOT
 
+  # lab-<machine> names the lab VM of a machine, and its disk directory.
+  let namesake = [$"lab-($machine_name)"] ++ ($machine_name | parse --regex '^lab-(?<machine>.+)$' | get machine)
+    | where {|name| "nix" | path join "machine" $name | path exists }
+  if ($namesake | is-not-empty) {
+    error make {msg: $"($machine_name) cannot be a machine beside ($namesake | first): lab-<machine> names the lab VM of a machine. Rename one of them."}
+  }
+
   let arguments = (["--system" $system "--template" $template]
     ++ (if $recreate { ["--recreate"] } else { [] }) ++ [$machine_name] ++ $copier_args)
   if $template == "microvm" and $env.IDR_MK_MACHINE_INTERNAL_LOCKED? != $env.PRJ_ROOT {
@@ -109,12 +116,15 @@ def --wrapped main [
     exec flock --close --timeout 30 ($env.PRJ_DATA_DIR | path join ".idr-mk-machine.lock") $nu.current-exe -n --no-std-lib --no-history $script_path ...$arguments
   }
 
-  let vm_dir = if $recreate { local-vm-dir $machine_name }
-  if $recreate and $env.IDR_MK_MACHINE_INTERNAL_VM_DIR? != $vm_dir {
+  # The lab VM gets new keys as well.
+  let vm_dirs = if $recreate { [false true] | each {|lab| local-vm-dir $machine_name $lab } } else { [] }
+  let locked = $env.IDR_MK_MACHINE_INTERNAL_VM_DIRS? | default "[]" | from json
+  let vm_dir = $vm_dirs | where {|dir| $dir not-in $locked } | get -o 0
+  if $vm_dir != null {
     # The VM and image exports hold this lock while they use the disks. Keep it
     # until the new keys exist: a VM started earlier would build disks with the old.
     mkdir $vm_dir
-    $env.IDR_MK_MACHINE_INTERNAL_VM_DIR = $vm_dir
+    $env.IDR_MK_MACHINE_INTERNAL_VM_DIRS = $locked | append $vm_dir | to json --raw
     try {
       (run-external "flock" "--close" "--nonblock" "--conflict-exit-code" "75" ($vm_dir | path join ".idr-qemu.lock")
         $nu.current-exe "-n" "--no-std-lib" "--no-history" $script_path ...$arguments)
@@ -142,8 +152,10 @@ def --wrapped main [
     }
 
     # The new keys cannot unlock the VM's disks. A new lock file would not be held.
-    print $"Clearing the VM disk directory: ($vm_dir)"
-    ^find $vm_dir -mindepth 1 -maxdepth 1 "!" -name ".idr-qemu.lock" -exec rm -rf "{}" "+"
+    for vm_dir in $vm_dirs {
+      print $"Clearing the VM disk directory: ($vm_dir)"
+      ^find $vm_dir -mindepth 1 -maxdepth 1 "!" -name ".idr-qemu.lock" -exec rm -rf "{}" "+"
+    }
 
     if "PRJ_DATA_DIR" in $env {
       let host_key_dir = $env.PRJ_DATA_DIR | path join "machine-host-key"

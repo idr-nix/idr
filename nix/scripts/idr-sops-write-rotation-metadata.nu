@@ -1,4 +1,4 @@
-use idr-common.nu [save-atomic]
+use idr-common.nu [save-atomic sops-infix]
 use idr-sops.nu [patch]
 
 def main [] {
@@ -32,7 +32,7 @@ def main [] {
   let changed_files = if ($changed_files_path | path exists) {open $changed_files_path | get files} else {[]}
   let files = ($pending_files ++ $changed_files
     | uniq
-    | where ($it | str ends-with ".enc.json") or ($it | str ends-with ".enc.yaml")
+    | where ($it | str ends-with $".(sops-infix).json") or ($it | str ends-with $".(sops-infix).yaml")
     | where ($it | path exists)
   )
 

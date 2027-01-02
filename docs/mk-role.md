@@ -142,11 +142,14 @@ If the role uses secrets, add the machine to the team used by the role repositor
 ["<machine-name>-<machine-id>"]
 system = true
 agePublicKey = "<machine-age-public-key>"
+lab.agePublicKey = "<lab-machine-age-public-key>"
 groups = ["role-some-role-0a1b2c3d4e5f"]
 ```
 
 Use `ssh_host_ed25519_key_age_pub_unencrypted` from the machine's `secrets.enc.json`
-as `agePublicKey`. Update this entry when the machine's SSH host key rotates.
+as `agePublicKey`, and from its `secrets.lab.json` as `lab.agePublicKey`, which
+the machine's [lab VM](lab-vms.md) reads the role's lab files with. Update this
+entry when the machine's SSH host key rotates.
 
 After publishing the team change, run `nix flake update team` in the role
 repository. Re-enter its development shell with an identity that can decrypt the

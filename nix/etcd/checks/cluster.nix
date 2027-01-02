@@ -1,7 +1,12 @@
 top: {lib, ...}: {
   perSystem = {pkgs, ...}: {
     checks.etcd-cluster = pkgs.testers.runNixOSTest {
-      imports = [(lib.modules.importApply ./fixture.nix {inherit top;})];
+      imports = [
+        (lib.modules.importApply ./fixture.nix {
+          inherit top;
+          apart = ["beta" "gamma"];
+        })
+      ];
       name = "etcd-cluster";
       defaults = {pkgs, ...}: {environment.systemPackages = [pkgs.curl];};
       nodes =
@@ -10,10 +15,25 @@ top: {lib, ...}: {
           extendModules,
           ...
         }: {
-          imports = lib.optional (name == "gamma") {
-            virtualisation.writableStore = true;
-            specialisation.join.configuration.system.services."idr-etcd-main@gamma".idr.etcd.initialClusterState = "existing";
-          };
+          imports =
+            lib.optional (name == "gamma") {
+              virtualisation.writableStore = true;
+              specialisation.join.configuration.system.services."idr-etcd-main@gamma".idr.etcd.initialClusterState = "existing";
+            }
+            # As local VMs of one workspace, which is where these two find each other.
+            ++ lib.optional (name != "alpha") {
+              virtualisation.credentials."idr.workspace-id" = {
+                mechanism = "fw_cfg";
+                text = "12ab34cd";
+              };
+              idr.connectivity.workspaceAddress = "fd42:8844:1234:0:0:0:0:${lib.toLower (lib.toHexString (lib.stringLength name * 2))}";
+              networking.interfaces.eth1.ipv6.addresses = [
+                {
+                  address = "fd42:8844:1234:12ab:34cd::${lib.toLower (lib.toHexString (lib.stringLength name * 2))}";
+                  prefixLength = 48;
+                }
+              ];
+            };
           system.build.misnamedPeer = (extendModules {modules = [{system.services.second.idr.etcd.peers.gama = {};}];}).config.assertions;
           idr.network.wireguardMTU.enable = true;
           system.services."idr-etcd-main@${name}".idr.etcd = {
@@ -127,6 +147,13 @@ top: {lib, ...}: {
                     f"ETCDCTL_ENDPOINTS=https://etcd-{name}.example.test:2379 etcdctl "
                     "get /application/persistent --print-value-only"
                 ).strip() == "before-reboot"
+
+        with subtest("members that get no answer at each other's address meet as VMs of one workspace"):
+            found = lambda machine: "[${nodes.alpha.idr.connectivity.ipv6Prefix}:" in machine.succeed("wg show idr-etcd-wg endpoints")
+            assert found(beta) and found(gamma)
+            # Connectivity lists no host while it starts, and the tunnel still answers.
+            beta.succeed("systemctl restart idr-connectivity.service && sleep 10")
+            assert found(beta)
 
         with subtest("isolate clusters with the same member names on one WireGuard interface"):
             for name, machine in members.items():

@@ -36,6 +36,11 @@ in
         default = null;
         description = "The LAN endpoint of the member's machine for idr.connectivity.";
       };
+      workspaceAddress = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "The address of the member's machine as a local or lab VM for idr.connectivity.";
+      };
       port = mkOption {
         type = types.port;
         default = 61009;

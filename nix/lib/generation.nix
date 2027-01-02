@@ -176,8 +176,25 @@
   none = {
     generate = null;
     rotate = {};
+    lab = {};
   };
   extras = lib.attrNames relations ++ lib.attrNames none;
+  generator = description: optional (types.submodule {options = choices;}) description;
+  # A script reads the operator's credentials and may create a credential at
+  # a provider. Anyone can read a lab file, so a script only runs for a lab
+  # value when lab.generate says so. Otherwise the declaration stays, for
+  # what relates to it, and the lab value is written by hand.
+  inLab = source:
+    if !idr-lib.lab.enable
+    then
+      # rotate is then the schedule of the lab value alone.
+      if source.generate == null && source.lab.generate != null
+      then source // {rotate.interval = null;}
+      else source
+    else if source.lab.generate != null
+    then source // {generate = source.lab.generate;}
+    else source;
+  written = source: idr-lib.lab.enable && source.lab.generate == null && (source.generate.script or null) != null;
   absent = source:
     source.exec == null && source.template == null && source.previousOf == null && source.secrets == {};
   named = options: lib.attrNames (lib.filterAttrs (_: v: v != null) options);
@@ -189,14 +206,16 @@
     rel = lib.head selected;
     base = source.${rel}.generation or (invalid name "${rel} requires a generated secret.");
     generate = lib.filterAttrs (_: v: v != null) (removeAttrs source.generate ["public"]);
-    owner = {
-      inherit generate;
-      inherit (source.generate) public;
-      inherit (source) key rotate;
-      file = source.sopsFile;
-      next = false;
-      part = "private";
-    };
+    owner =
+      {
+        inherit generate;
+        inherit (source.generate) public;
+        inherit (source) key rotate;
+        file = source.sopsFile;
+        next = false;
+        part = "private";
+      }
+      // lib.optionalAttrs (written source) {written = true;};
     generation =
       if selected == []
       then
@@ -326,7 +345,19 @@ in {
   options =
     relations
     // {
-      generate = optional (types.submodule {options = choices;}) "Generate a persistent SOPS credential in the owning checkout.";
+      generate = generator "Generate a persistent SOPS credential in the owning checkout.";
+      lab = mkOption {
+        type = types.submodule {
+          options.generate = generator ''
+            Generate the lab value in another way. By default it is generated
+            as generate says. A generate.script is not run for it: without
+            this option, write the lab value with sops. For a secret without
+            generate, rotate is the schedule of the lab value.
+          '';
+        };
+        default = {};
+        description = "What differs for the value that lab machines read.";
+      };
       rotate = mkOption {
         type = types.nullOr (types.submodule {options.interval = optional types.str "Rotation interval as a Nushell duration. Defaults to the SOPS annotation or generator interval.";});
         default = {};
@@ -343,7 +374,9 @@ in {
         description = "What an option of type secretSource resolved generate and rotate to.";
       };
     };
-  secret = name: source:
+  secret = name: declared: let
+    source = inLab declared;
+  in
     if source.generate == null && (source.rotate == null || source.rotate.interval != null)
     then invalid name "set rotate on the generating declaration."
     else if source.generate != null || lib.any (k: source.${k} != null) (lib.attrNames relations)

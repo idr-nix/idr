@@ -373,7 +373,7 @@ in {
           lib.mapAttrs (connection: endpoint: {
             psk = config.idr.secrets."${connection}-psk";
             previousPsk = lib.last (peerSecrets endpoint);
-            inherit (endpoint) addresses lan port;
+            inherit (endpoint) addresses lan workspaceAddress port;
             ports = [endpoint.wireguardPort];
             setupPorts = [endpoint.registrationPort];
           })

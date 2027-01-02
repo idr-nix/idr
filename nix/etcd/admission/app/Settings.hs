@@ -1,4 +1,4 @@
-module Settings (Server (..), Group (..), Client (..), Endpoint (..), load, readCredentials, monotonicMs) where
+module Settings (Server (..), Group (..), Client (..), Endpoint (..), Hosts (..), Host (..), Fixed (..), load, readCredentials, monotonicMs) where
 
 import Control.Monad (unless)
 import Data.Aeson (FromJSON)
@@ -57,6 +57,29 @@ data Endpoint = Endpoint
     registrationPort :: Int,
     secrets :: [FilePath]
   }
+  deriving (Generic, FromJSON)
+
+data Hosts = Hosts
+  { version :: Int,
+    interface :: String,
+    -- The networks of machine connectivity's stable addresses.
+    transport :: [String],
+    peers :: [Host]
+  }
+  deriving (Generic, FromJSON)
+
+data Host = Host
+  { -- In machine connectivity's list.
+    name :: Text,
+    publicKey :: String,
+    port :: Int,
+    -- Of its members inside the tunnel.
+    addresses :: [String],
+    configured :: Maybe Fixed
+  }
+  deriving (Generic, FromJSON)
+
+data Fixed = Fixed {host :: String, endpoint :: String}
   deriving (Generic, FromJSON)
 
 load :: (FromJSON a) => (a -> Int) -> FilePath -> IO a

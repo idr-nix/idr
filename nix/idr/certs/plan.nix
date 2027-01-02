@@ -7,6 +7,7 @@
   secrets,
 }: let
   machines = self.nixosConfigurations or {};
+  inherit (idr-lib.lab) infix;
   prefix = "${self}/";
   local = file: lib.hasPrefix prefix (toString file);
   relative = file: lib.removePrefix prefix (toString file);
@@ -47,6 +48,7 @@
             inherit (g) rotate;
             public = g.public or false;
           }
+          // lib.optionalAttrs (g.written or false) {written = true;}
           // lib.optionalAttrs (g ? retainFor) {inherit (g) retainFor public;})
       ]
       else if lib.hasSuffix ".json" (toString g.file)
@@ -132,13 +134,13 @@
     histories = lib.filter (r: r ? retainFor) group;
   in
     assert lib.assertMsg (owners != []) "Declare the generator for ${name} in the owning project before requesting its next value.";
-    assert lib.assertMsg (!(groups ? ${name}) || ((generate.ssh.type or null) == "ed25519" && lib.hasSuffix ".enc.json" file))
+    assert lib.assertMsg (!(groups ? ${name}) || ((generate.ssh.type or null) == "ed25519" && lib.hasSuffix ".${infix}.json" file))
     "Mesh authority ${name} needs a generated Ed25519 SSH key in a JSON SOPS file.";
     assert lib.assertMsg (lib.all (r: recipe r == recipe first) owners) "Conflicting generators or rotation policies for ${name}.";
     assert lib.assertMsg (key != "" && key != "sops" && !(lib.hasInfix "/" key) && !(lib.hasSuffix "_unencrypted" key)) "Choose a single private SOPS field for ${name}.";
-    assert lib.assertMsg (lib.hasSuffix ".enc.json" file || lib.hasSuffix ".enc.yaml" file) "Use an .enc.json or .enc.yaml file for ${name}.";
-    assert lib.assertMsg (!(generate ? nixSigningKey) || lib.hasSuffix ".enc.json" file) "Nix signing keys need a JSON SOPS file for published trust: ${name}.";
-    assert lib.assertMsg (!(generate ? ca) || lib.hasSuffix ".enc.json" file) "A certificate authority needs a JSON SOPS file for its public certificate: ${name}.";
+    assert lib.assertMsg (lib.hasSuffix ".${infix}.json" file || lib.hasSuffix ".${infix}.yaml" file) "Use an .${infix}.json or .${infix}.yaml file for ${name}.";
+    assert lib.assertMsg (!(generate ? nixSigningKey) || lib.hasSuffix ".${infix}.json" file) "Nix signing keys need a JSON SOPS file for published trust: ${name}.";
+    assert lib.assertMsg (!(generate ? ca) || lib.hasSuffix ".${infix}.json" file) "A certificate authority needs a JSON SOPS file for its public certificate: ${name}.";
     assert lib.assertMsg (!(generate ? acme) || (generate.acme.email != "" && generate.acme.domains != [])) "Set ACME email and domains for ${name}.";
       first
       // lib.optionalAttrs (groups ? ${name}) {meshAccess = grantsFor name;}

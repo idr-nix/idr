@@ -194,7 +194,7 @@ def main [
   let workspace_id = workspace-id
   $env.IDR_WORKSPACE_ID = $workspace_id
 
-  let metadata = nix --offline eval $"($env.PRJ_ROOT)#nixosConfigurations.\"($machine_name)\".config.system.build.idr.meta.disko" --json | from json
+  let metadata = nix --offline eval $"($env.PRJ_ROOT)#idrDiskoImagesInfo.\"($machine_name)\".metadata" --json | from json
   let disks = $metadata.disks | values
   let disk_key_metadata = $metadata.preFormatFiles | get -o "/disk-key.txt"
   let disk_unlock_configured = $disk_key_metadata.key? != null
@@ -302,7 +302,7 @@ def main [
             } else if $host_keys != $previous_host_keys {
               try {
                 # Refresh after a boot or host-key change without evaluating Nix on every poll.
-                let metadata = nix --offline eval $"($project_root)#nixosConfigurations.\"($machine_name)\".config.system.build.idr.meta.disko" --json | from json
+                let metadata = nix --offline eval $"($project_root)#idrDiskoImagesInfo.\"($machine_name)\".metadata" --json | from json
                 let initrd_key = $metadata.postFormatFiles | values | where key == "initrd_ssh_host_ed25519_key" | first
                 let public_key = open $initrd_key.sopsFile | get initrd_ssh_host_ed25519_key_pub_unencrypted
                   | split row " " | first 2 | str join " "

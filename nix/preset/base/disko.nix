@@ -34,6 +34,7 @@ in {
             '';
             type = lib.types.path;
             default = cfg.base.defaultSopsFile;
+            apply = top.idr-lib.lab.file;
           };
           key = lib.mkOption {
             type = lib.types.nullOr lib.types.str;
@@ -69,6 +70,7 @@ in {
             '';
             type = lib.types.path;
             default = cfg.base.defaultSopsFile;
+            apply = top.idr-lib.lab.file;
           };
           key = lib.mkOption {
             type = lib.types.nullOr lib.types.str;
@@ -88,6 +90,7 @@ in {
       system.build.idr.meta = {
         machine = config.networking.hostName;
         machineId = cfg.base.id;
+        lab = top.idr-lib.lab.enable;
         system = pkgs.stdenv.hostPlatform.system;
         inherit (cfg.base) defaultSopsFile;
         inherit (config.system.build) formatMount formatMountNoDeps diskoScript diskoScriptNoDeps mountScript mountScriptNoDeps toplevel;

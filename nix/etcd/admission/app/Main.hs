@@ -2,6 +2,7 @@ module Main (main) where
 
 import Client (follow)
 import Data.Map.Strict qualified as Map
+import Hosts qualified
 import IDR.Common.Process (limitDescriptors)
 import Launch
 import Server (serve)
@@ -30,7 +31,10 @@ main =
       c <- client path
       mapM adopt fds >>= follow c
     ["retire", prefix] -> retire prefix
-    _ -> die "Usage: idr-etcd-admission open-server CONFIG | open-client CONFIG | retire PREFIX"
+    ["hosts", path] -> do
+      limitDescriptors
+      load (\h -> (h :: Hosts).version) path >>= Hosts.follow
+    _ -> die "Usage: idr-etcd-admission open-server CONFIG | open-client CONFIG | retire PREFIX | hosts CONFIG"
   where
     server = load (\s -> (s :: Server).version)
     client = load (\c -> (c :: Client).version)

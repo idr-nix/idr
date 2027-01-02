@@ -16,6 +16,23 @@ top: {lib, ...}: {
       secrets = {};
     };
     publicKey = "ux8jp7IGMJlRw4SwkQhC82m5PBLhEXwktRdR3SE7u1c=";
+    # A network of local VMs, and the machines' addresses in one workspace.
+    vmNetwork = "fd42:8844:1234";
+    workspace = "12ab34cd";
+    machineIds = {
+      alpha = "a1fa00000001";
+      local = "10ca00000001";
+    };
+    vmAddress = name: "${vmNetwork}:12ab:34cd:${lib.concatStringsSep ":" (lib.genList (i: builtins.substring (4 * i) 4 machineIds.${name}) 3)}";
+    inWorkspace = name: {
+      idr.preset.base.id = machineIds.${name};
+      networking.interfaces.eth1.ipv6.addresses = [
+        {
+          address = vmAddress name;
+          prefixLength = 48;
+        }
+      ];
+    };
     server = identity.serverInterface "main" "alpha";
     client = identity.clientInterface "main" "alpha";
     connection = group:
@@ -44,15 +61,34 @@ top: {lib, ...}: {
       imports = with top.self.modules.nixosTest; [disk-storage kvm-clock];
       defaults = {
         imports =
-          (with top.self.modules.nixos; [etcd sops secrets systemd])
-          ++ [(lib.modules.importApply ../../../telemetry/checks/collector.nix {inherit top;})];
+          (with top.self.modules.nixos; [etcd sops secrets systemd qemu-host])
+          ++ [
+            (lib.modules.importApply ../../../telemetry/checks/collector.nix {inherit top;})
+            # The base preset gives a machine its ID.
+            {
+              options.idr.preset.base.id = lib.mkOption {
+                type = lib.types.nullOr lib.types.str;
+                default = null;
+              };
+            }
+          ];
+        idr.qemu.networkPrefix = vmNetwork;
         _module.args.inputs = top.inputs;
         networking.useDHCP = false;
         networking.nftables.enable = true;
         environment.systemPackages = [guest.wireguard-tools guest.nftables guest.tcpdump guest.tcpreplay guest.curl];
       };
       nodes.alpha = {config, ...}: {
+        imports = [(inWorkspace "alpha")];
         idr.network.physical.enable = true;
+        # The datagrams that reach the member at its address as a VM.
+        idr.network.namespaces.physical.nftables.tables.arrivals.content = ''
+          counter workspace {}
+          chain arriving {
+            type filter hook prerouting priority raw; policy accept;
+            meta l4proto udp ip6 daddr ${vmAddress "alpha"} counter name workspace
+          }
+        '';
         # The other machines exercise the same network without a receiver.
         systemd.services.receive-traces = let
           source = config.system.services.telemetry-collector.idr.telemetry.collector.inventory.sources.idr-connectivity-traces;
@@ -135,6 +171,15 @@ top: {lib, ...}: {
         };
         systemd.services.stranger-registration.serviceConfig.BindReadOnlyPaths = ["/run/forged:/run/idr-connectivity"];
       };
+      # The role as a local VM.
+      nodes.local = {
+        imports = [role (inWorkspace "local")];
+        idr.network.physical.enable = true;
+        virtualisation.credentials."idr.workspace-id" = {
+          mechanism = "fw_cfg";
+          text = workspace;
+        };
+      };
       # Its uplinks stay in the root namespace.
       nodes.gamma = {
         imports = [role];
@@ -213,6 +258,17 @@ top: {lib, ...}: {
             beta.wait_until_succeeds(sockets + " | grep .", timeout=10)
             watching = beta.succeed(sockets)
             beta.succeed("systemctl is-active watch")
+
+        with subtest("a local VM finds the member in its workspace"):
+            def arrived():
+                listed = json.loads(alpha.succeed("ip netns exec physical nft -j list counter inet arrivals workspace"))
+                return next(entry["counter"]["packets"] for entry in listed["nftables"] if "counter" in entry)
+
+            assert "${groups.app.endpoint.host.workspaceAddress}" == "${vmNetwork}:0:0:a1fa:0000:0001"
+            reaches(local, timeout=120)
+            local.succeed(etcdctl("get sample --print-value-only") + " | grep -x first")
+            assert arrived() > 0
+            local.shutdown()
 
         with subtest("a group takes no more replicas than its limit"):
             beta.succeed("systemctl start spare")

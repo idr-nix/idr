@@ -1,10 +1,11 @@
-use idr-common.nu [save-atomic]
+use idr-common.nu [save-atomic sops-infix lab lab-recipient]
 
-def has-sops-metadata [file: path] {
+# The SOPS metadata of each document in a file.
+def sops-metadata [file: path] {
   # Machine setup writes plaintext placeholders before its first encryption.
   # Parse the document instead of using `sops filestatus`, which also reports
   # false for damaged metadata (for example a missing MAC or version).
-  let document = if ($file | str ends-with ".enc.bin") {
+  let document = if ($file | str ends-with $".(sops-infix).bin") {
     open --raw $file | from json
   } else {
     open $file
@@ -16,9 +17,9 @@ def has-sops-metadata [file: path] {
   } else {
     []
   }
-  $documents | any {|document|
-    ($document | describe | str starts-with "record") and ("sops" in $document)
-  }
+  $documents
+    | where {|document| ($document | describe | str starts-with "record") and ("sops" in $document) }
+    | get sops
 }
 
 # What `sops updatekeys` made of a file: `current` when its recipients
@@ -48,11 +49,23 @@ def main [--pending] {
   let files = if $pending {
     if ($pending_files_path | path exists) {open $pending_files_path} else {[]}
   } else {
-    fd --hidden --exclude .git -t f -e enc.json -e enc.bin -e enc.yaml --print0 --strip-cwd-prefix
+    fd --hidden --exclude .git -t f ...([json bin yaml] | each {|extension| [-e $"(sops-infix).($extension)"] } | flatten) --print0 --strip-cwd-prefix
       | split row (char nul)
       | where $it != ""
   } | where ($it | path exists)
-    | where {|file| has-sops-metadata $file}
+    | where {|file| sops-metadata $file | is-not-empty }
+
+  if (lab) {
+    # The policy would make everyone a recipient of a file that a project
+    # named like a lab file before lab files existed.
+    let everyone = lab-recipient
+    let foreign = $files | where {|file|
+      sops-metadata $file | any {|metadata| $everyone not-in ($metadata.age? | default [] | get recipient) }
+    }
+    if ($foreign | is-not-empty) {
+      error make {msg: $"($foreign | str join ', ') is named as a lab file, which everyone can decrypt, but is not encrypted for everyone. Rename it unless it is a lab file. If it is, add ($everyone) to its recipients: sops rotate --in-place --add-age ($everyone) <file>"}
+    }
+  }
 
   if ($files | is-empty) {
     rm --force $pending_files_path

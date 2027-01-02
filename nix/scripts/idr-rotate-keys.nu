@@ -1,4 +1,4 @@
-use idr-common.nu [save-atomic]
+use idr-common.nu [save-atomic sops-infix flake-attribute lab lab-name report-rotated followed following]
 use idr-generate-secrets.nu [generate-secrets rotation-metadata]
 use idr-sops-stage.nu [selected-rule file-policy]
 use idr-sops-write-lan-keys.nu [lan-discovery-key]
@@ -58,6 +58,7 @@ def main [
   --generated     # Rotate credentials with generation rules instead of machine keys.
   --only: string  # One generated credential, by project-relative file#key.
   --initialize    # Fill missing local values, without running provider scripts.
+  --lab           # Work on the lab files, which lab machines read.
 ] {
   ulimit --core-size 0
   if $initialize and ($force or $generated or $only != null) {
@@ -70,6 +71,12 @@ def main [
   if $node == null { error make {msg: "Supply a machine name, --generated or --only file#key."} }
   let timestamp = date now | format date "%s" | into int
   let target = resolve-target $node
+  if $target.lab and not (lab) {
+    # A lab machine's files follow the lab flavour's policy: the command
+    # line runs this again for lab files.
+    report-rotated $node "lab"
+    return
+  }
   if $target.sourceSopsFile? == null {
     error make {msg: "The machine's secrets file must belong to the current project."}
   }
@@ -77,21 +84,39 @@ def main [
   if $disk_field != null and $target.sourceDiskKeyFile == null {
     error make {msg: "The machine's disk-key file must belong to the current project."}
   }
+  # In a run for lab files, a machine's node stands for its lab files.
+  let sibling = (lab) and not $target.lab
+  let sops_file = if $sibling { $target.sourceSopsFile | lab-name } else { $target.sourceSopsFile }
+  let disk_file = if $sibling and $disk_field != null { $target.sourceDiskKeyFile | lab-name } else { $target.sourceDiskKeyFile }
+  if $sibling and not ($sops_file | path exists) {
+    print $"($node) has no lab files."
+    return
+  }
   let root = $env.PRJ_ROOT | path expand
   cd $root
-  let managed_files = [{path: $target.sourceSopsFile, fields: [ssh_host_ed25519_key initrd_ssh_host_ed25519_key root_password lan_discovery_ed25519_key]}]
-    | append (if $disk_field == null { [] } else { [{path: $target.sourceDiskKeyFile, fields: [$disk_field]}] })
+  let managed_files = [{path: $sops_file, fields: [ssh_host_ed25519_key initrd_ssh_host_ed25519_key root_password lan_discovery_ed25519_key]}]
+    | append (if $disk_field == null { [] } else { [{path: $disk_file, fields: [$disk_field]}] })
     | group-by path | transpose path files
     | each {|file|
       let path = writable-file $file.path $root
       let original = open --raw $path
       let metadata = $original | from json
       let private_fields = $file.files.fields | flatten
-      let fields = $private_fields | where {|field| $field in $metadata and ($force or (expired $metadata $field $timestamp)) }
+      let name = $path | path relative-to $root
+      # A machine's lab keys are replaced with its own. A new host key
+      # leaves every lab VM that exists without its files, so none is
+      # replaced for its date on the way.
+      let fields = $private_fields | where {|field|
+        $field in $metadata and (if (following) {
+          (followed $"($name)#($field)") != null
+        } else {
+          $force or (expired $metadata $field $timestamp)
+        })
+      }
       {path: $path, original: $original, fields: $fields, privateFields: $private_fields}
     } | where {|file| $file.fields | is-not-empty }
   if ($managed_files | is-empty) {
-    print "No managed keys are due for rotation."
+    print $"No managed (if (lab) { 'lab ' })keys are due for rotation."
     return
   }
   mut updates = []
@@ -159,7 +184,7 @@ def main [
   let old_age = $old_age
   let new_age = $new_age
 
-  let policy = nix eval --json $"($root)#idr.sops" | complete | checked "Could not read the SOPS policy" | from json
+  let policy = nix eval --json (flake-attribute "idr.sops") | complete | checked "Could not read the SOPS policy" | from json
   if $policy == null { error make {msg: "The project has no SOPS creation rules."} }
   let new_policy = if $old_age != "" {
     $policy | update creation_rules ($policy.creation_rules | each {|rule| replace-rule-age $rule $old_age $new_age })
@@ -207,7 +232,7 @@ def main [
     }
 
     let files = if $old_age == "" { [] } else {
-      git ls-files --cached --others --exclude-standard -z -- '*.enc.json' '*.enc.yaml' '*.enc.bin'
+      git ls-files --cached --others --exclude-standard -z -- ...([json yaml bin] | each {|extension| $"*.(sops-infix).($extension)" })
         | complete | checked "Could not list repository secret files"
         | split row (char nul) | where {|file| $file != "" and ($file | path exists) } | uniq
     }
@@ -247,6 +272,11 @@ def main [
     for file in $candidates {
       open --raw $file.candidate | save-atomic $file.path
       print $"Rotated ($file.path | path relative-to $root)"
+    }
+    for update in $updates {
+      for field in $update.fields {
+        report-rotated $"($update.path | path relative-to $root)#($field)"
+      }
     }
   } finally {|error|
     rm -rf $directory

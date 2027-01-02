@@ -74,9 +74,14 @@ hostname = "192.0.2.40"
 port = 64998
 sshPublicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPsWVu+D+kh5+H3bFWqcqF8M5QPB9eB9nny5QJn29a+1"
 agePublicKey = "age1ppz7rsx6djul63rm70t65whuzgmxhx805ptncy7s343drsneh5as0wkvfu"
+lab.sshPublicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOUvE77sUZmUYHtpLl6LMHHfW0GTBqZqnUNxsvlvbs8E"
+lab.agePublicKey = "age1fqrd5kjlk3kyw20lh8edk00vxyup2qvefjxdr9yn38632ckj2duq58kyfn"
 ```
 
 Use the server's SSH host public key and its corresponding age public key.
+Under `lab`, give the same two from the server's `secrets.lab.json`: on
+[lab machines](lab-vms.md), the fields of a member's `lab` table replace the
+member's own, so that the server's lab VM takes its place.
 `hostname` accepts an IP address or hostname; `port` is the notification port and
 defaults to `64998`.
 

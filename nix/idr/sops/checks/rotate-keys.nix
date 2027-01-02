@@ -123,6 +123,13 @@ top: {lib, ...}: {
 
         with subtest("prepare application credentials and prove the original host access"):
             operator("direnv exec . sops nix/machine/test-machine/secrets.enc.json")
+            # The shell entry that gives the machine a discovery key gives its
+            # lab machine one too.
+            discovery = [
+                json.loads(operator("cat nix/machine/test-machine/secrets." + flavour + ".json"))["lan_discovery_ed25519_key_pub_unencrypted"]
+                for flavour in ["enc", "lab"]
+            ]
+            assert discovery[0] != discovery[1]
             operator("direnv exec . sops nix/role/some-role/secrets.enc.json")
             operator("git add nix/machine/test-machine/secrets.enc.json nix/role/some-role/secrets.enc.json")
             save_host_identity("old-host")

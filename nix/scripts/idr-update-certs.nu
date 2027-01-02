@@ -1,8 +1,17 @@
-use idr-common.nu [save-atomic]
+use idr-common.nu [save-atomic sops-policy lab lab-name report-rotated followed following]
 use idr-sops-stage.nu [current check-missing decrypt stage publish-candidate checked decode]
+
+# The lab flavour's updater has the root that every lab machine trusts. It
+# issues a lab machine's certificates in place of an ACME directory.
+def lab-root [] {
+  if "IDR_LAB_ROOT_KEY" in $env {
+    {certificate: $env.IDR_LAB_ROOT_CERTIFICATE, key: $env.IDR_LAB_ROOT_KEY}
+  }
+}
 
 # The directory that issues a certificate: its own, or Lego's.
 def acme-server [cert: record] {
+  if (lab-root) != null { return "idr-lab-root" }
   $cert.acmeServer? | default ($env.LEGO_SERVER? | default "https://acme-v02.api.letsencrypt.org/directory")
 }
 
@@ -45,11 +54,12 @@ def cert-state [cert_name: string, cert: record, saved: record, force: bool] {
   let age = $cert.renewAfter * 1day
   let key_date = $saved | get -o $"($cert_name)_key_date_unencrypted" | default $issued | into datetime
   let rotation = $cert.rotate.interval? | default $age | into duration
-  let due = $cert.rotate != null and ($force or $key_date + $rotation <= (date now))
+  let follow = followed $"($file)#($cert_name)"
+  let due = $cert.rotate != null and ($force or $key_date + $rotation <= (date now) or $follow == "rotate")
   if $due { return "issue" }
   # Older entries came from the environment's directory.
   let issuer = $saved | get -o $"($cert_name)_acme_server_unencrypted" | default (acme-server {})
-  if ($issued | into datetime) + $age <= (date now) or $issuer != (acme-server $cert) { return "renew" }
+  if ($issued | into datetime) + $age <= (date now) or $issuer != (acme-server $cert) or $follow != null { return "renew" }
   if $domains != null {
     return (if ($domains | sort) == $declared { "current" } else { "renew" })
   }
@@ -88,6 +98,10 @@ def account-exists [server: string, email: string] {
   $registered and $key_file_exists
 }
 
+def is-ip [name: string] {
+  $name =~ '^[0-9]+(\.[0-9]+){3}$' or ":" in $name
+}
+
 def validate-chain [base: string, names: list<string>] {
   let cert = $"($base).crt"
   let issuer = $"($base).issuer.crt"
@@ -99,7 +113,7 @@ def validate-chain [base: string, names: list<string>] {
   ^openssl verify ...$trust -purpose sslserver $cert | complete | checked "Checking ACME certificate chain and validity" | ignore
   let sans = ^openssl x509 -in $cert -noout -ext subjectAltName | lines | skip 1 | str join "," | split row "," | str trim
   let hosts = $sans | where $it starts-with "DNS:" | str replace "DNS:" "" | str lowercase | sort
-  let ips = $names | where {|n| $n =~ '^[0-9]+(\.[0-9]+){3}$' or ":" in $n}
+  let ips = $names | where {|n| is-ip $n }
   let dns = $names | where {|n| $n not-in $ips}
   let expected = if ($dns | is-empty) { [] } else {
     $dns | str join "\n" | ^idn2 --quiet | lines | str lowercase | sort
@@ -110,6 +124,59 @@ def validate-chain [base: string, names: list<string>] {
   for ip in $ips {
     ^openssl verify ...$trust -verify_ip $ip $cert | complete | checked "Checking certificate IP" | ignore
   }
+}
+
+def issue-lab-cert [entry: record, root: record] {
+  let cert = $entry.config
+  let name = $entry.name
+  let directory = mktemp -d --tmpdir idr-lab-cert.XXXXXXXXXX | str trim
+  mut issued = {}
+  try {
+    let key = if $entry.state == "renew" { $entry.privateKey } else {
+      ^openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 | complete | checked "Generating a certificate key"
+    }
+    let key_file = $directory | path join key
+    $key | save $key_file
+    let names = $cert.domains | each {|domain|
+      if (is-ip $domain) { $"IP:($domain)" } else { $"DNS:($domain | ^idn2 --quiet | str trim)" }
+    }
+    # A common name holds 64 characters. Without one, the names are critical.
+    let common = $names | where {|n| $n starts-with "DNS:" } | str replace "DNS:" "" | where {|n| ($n | str length) <= 64 } | get -o 0
+    let extensions = $directory | path join extensions
+    [
+      $"subjectAltName=(if $common == null { 'critical,' })($names | str join ',')"
+      "basicConstraints=critical,CA:FALSE"
+      "keyUsage=critical,digitalSignature"
+      "extendedKeyUsage=serverAuth"
+    ] | str join "\n" | save $extensions
+    let request = ^openssl req -new -key $key_file -subj (if $common == null { "/" } else { $"/CN=($common)" })
+      | complete | checked "Requesting a lab certificate"
+    # As long as a certificate that is renewed at a third of its life, which
+    # is the default for one of 90 days.
+    let leaf = $request
+      | ^openssl x509 -req -CA $root.certificate -CAkey $root.key -set_serial $"0x(random binary 16 | encode hex)" -days ($cert.renewAfter * 3) -extfile $extensions
+      | complete | checked "Issuing a lab certificate"
+    let leaf_file = $directory | path join leaf
+    $leaf | save $leaf_file
+    ^openssl verify -CAfile $root.certificate -purpose sslserver $leaf_file | complete | checked "Checking the lab certificate" | ignore
+    check-pair $name $leaf $key --replacing $entry.replacing?
+    let now = date now | timestamp
+    $issued = {ref: $entry.ref, fields: {
+      $"($name)_cert": $leaf
+      $"($name)_cert_key": $key
+      $"($name)_cert_pem": ($leaf + $key)
+      $"($name)_issue_date_unencrypted": $now
+      $"($name)_key_date_unencrypted": ($entry.keyDate? | default $now | timestamp)
+      $"($name)_acme_server_unencrypted": (acme-server $cert)
+      $"($name)_domains_unencrypted": $cert.domains
+    }}
+    # The cleanup takes what this block gives for its error.
+    null
+  } finally {|error|
+    rm -rf $directory
+    if $error != null { error make $error }
+  }
+  $issued
 }
 
 def issue-cert [entry: record] {
@@ -187,11 +254,13 @@ def private-fields [entry: record] {
 
 # Read each selected file once, even if it holds both private and ACME
 # certificates. Nothing is published until all changes are verified.
-def inspect-file [group: record, force: bool] {
+def inspect-file [group: record, force: bool, initialize: bool] {
   let file = $group.file
   let original = current $file
   let saved = if $original == null { {} } else { $original | decode $file }
   let acme = $group.entries | where root == null | each {|entry|
+    # Initializing issues a missing certificate and renews none.
+    if $initialize and $"($entry.name)_issue_date_unencrypted" in $saved { return null }
     mut state = cert-state $entry.name $entry.config $saved $force
     if $state == "issue" and $"($entry.name)_issue_date_unencrypted" in $saved and ($entry.config.blocked? | default [] | is-not-empty) {
       let message = $"Cannot rotate ($entry.ref): ($entry.config.blocked | str join ', ')"
@@ -241,7 +310,11 @@ def private-updates [files: list, selected: list, force: bool, initialize: bool]
   } | transpose -rd
   let sources = $entries | get config.sopsFile | uniq
   let data = $files | where {|f| $f.file in $sources} | select file data | transpose -rd
-  let result = {certificates: $certificates, selected: $refs, files: $data, force: $force, initialize: $initialize}
+  let follow = $entries | reduce --fold {} {|e, all|
+    let change = followed $e.ref
+    if $change == null { $all } else { $all | insert $e.ref $change }
+  }
+  let result = {certificates: $certificates, selected: $refs, files: $data, force: $force, initialize: $initialize, follow: $follow}
     | to json --raw | ^$env.IDR_PRIVATE_PKI | complete
   if $result.exit_code != 0 { error make {msg: $"Private certificate issuance failed: ($result.stderr | str trim)"} }
   if $result.stderr != "" { print --stderr --no-newline $result.stderr }
@@ -270,6 +343,10 @@ def issue [plans: list] {
     }
   } | flatten
   if ($due | is-empty) { return {} }
+  let root = lab-root
+  if $root != null {
+    return ($due | each {|cert| issue-lab-cert $cert $root } | transpose -rd)
+  }
   if "LEGO_PATH" not-in $env {
     $env.LEGO_PATH = $env.PRJ_DATA_DIR? | default ($env.PWD | path join ".data") | path join "lego" | path expand
   }
@@ -303,9 +380,12 @@ def candidate [plan: record, issued: record, force: bool] {
 def update-batch [available: list, selected: list, force: bool, initialize: bool] {
   let refs = $selected | each {|e| $e.ref}
   let roots = $selected | each {|e| $e.root} | uniq
-  let files = $available | where {|e| $e.root in $roots or (not $initialize and $e.ref in $refs)}
+  # Initializing fills in what needs no provider: private authorities, and
+  # with the lab root also what ACME would issue.
+  let local = not $initialize or (lab-root) != null
+  let files = $available | where {|e| $e.root in $roots or ($local and $e.ref in $refs)}
     | group-by {|entry| $entry.config.sopsFile} | transpose file entries
-    | each {|group| inspect-file $group $force }
+    | each {|group| inspect-file $group $force $initialize }
   if ($files | is-empty) { return }
   hide-env -i SOPS_AGE_RECIPIENTS SOPS_KMS_ARN SOPS_GCP_KMS_IDS SOPS_HUAWEICLOUD_KMS_IDS SOPS_AZURE_KEYVAULT_URLS SOPS_VAULT_URIS SOPS_PGP_FP
   let needed = if $initialize { $files | get needed | flatten | uniq } else { $roots }
@@ -317,7 +397,7 @@ def update-batch [available: list, selected: list, force: bool, initialize: bool
   }
   if ($snapshots | is-empty) { return }
   let patches = private-updates $snapshots $refs $force $initialize
-  let policy = open .sops.yaml
+  let policy = open (sops-policy)
   let directory = mktemp -d --tmpdir idr-certs.XXXXXXXXXX | str trim
   try {
     let plans = $snapshots | enumerate | each {|f|
@@ -336,25 +416,52 @@ def update-batch [available: list, selected: list, force: bool, initialize: bool
       git add -- $update.file
       print $"Updated ($update.file)"
     }
+    # A first certificate replaces none.
+    for plan in $plans {
+      let before = $plan.data
+      for entry in ($plan.changes | where {|e| $e.state != "domains" and $"($e.name)_issue_date_unencrypted" in $before }) {
+        report-rotated $entry.ref (if $entry.state == "renew" { "renew" } else { "rotate" })
+      }
+      let changed = $plan.patch.updates
+      for entry in ($snapshots | where file == $plan.file | get private | flatten | where {|e| $"($e.name)_issue_date_unencrypted" in $before }) {
+        let fields = if $entry.config.ca { [_ca_key _ca_cert_unencrypted] } else { [_cert_key _leaf] } | each {|suffix| $entry.name + $suffix }
+        if $fields.0 in $changed {
+          report-rotated $entry.ref
+        } else if $fields.1 in $changed {
+          report-rotated $entry.ref "renew"
+        }
+      }
+    }
   } finally {|error|
     rm -rf $directory
     if $error != null { error make $error }
   }
 }
 
-def main [--force, --initialize, ...cert_names: string] {
+def main [
+  --force
+  --initialize
+  --lab # Issue the certificates of lab machines.
+  ...cert_names: string
+] {
   umask rwx------ | ignore
   ulimit --core-size 0
   if $initialize and $force { error make {msg: "Use --initialize separately from a rotation."} }
   $env.PRJ_ROOT = $env.PRJ_ROOT? | default $env.PWD
   cd $env.PRJ_ROOT
+  let cert_names = if (lab) { $cert_names | each {|name| $name | lab-name } } else { $cert_names }
   let manifest = open $env.IDR_CERTS_FILE
   let available = $manifest | transpose ref config | each {|e|
     let family = if ($e.config.private? | default false) { root $manifest $e.ref }
     $e | merge {name: $e.config.name, root: $family}
   }
-  let selected = if ($cert_names | is-empty) { $available } else {
-    $cert_names | uniq | each {|selector|
+  # A lab machine can be configured without a certificate of its machine.
+  let named = if (following) {
+    $cert_names | where {|selector| $available | any {|e| $selector in [$e.ref $e.name] } }
+  } else { $cert_names }
+  if ($cert_names | is-not-empty) and ($named | is-empty) { return }
+  let selected = if ($named | is-empty) { $available } else {
+    $named | uniq | each {|selector|
       let found = $available | where {|e| $selector in [$e.ref $e.name]}
       if ($found | is-empty) { error make {msg: $"Unknown certificate ($selector)"} }
       if ($found | length) > 1 { error make {msg: $"Ambiguous certificate ($selector). Choose one of ($found.ref | str join ', ')" } }

@@ -1,4 +1,4 @@
-use idr-common.nu [save-atomic]
+use idr-common.nu [save-atomic lab lab-name sops-policy report-rotated followed following]
 use idr-mesh-access.nu [mesh-access-plan sign-mesh-access]
 use idr-sops-stage.nu [current decode check-missing checked decrypt stage publish-candidate]
 
@@ -206,7 +206,7 @@ def plans [file: string, rules: list, initialize: bool, force: bool, now: int, s
     let saved = rotation-metadata $metadata $key
     let interval = $rule.rotate?.interval? | default ($saved.interval? | default ($env.IDR_ROTATION_DEFAULT_INTERVAL? | default "90day"))
     let age = $now - ($saved.modified_ts? | default $now | into int)
-    let due = $age * 1sec >= ($interval | into duration)
+    let due = $age * 1sec >= ($interval | into duration) or (followed $"($file)#($key)") != null
     mut rotate = not $initialize and $rule.rotate != null and $key in $metadata and ($force or (not $enroll and $due and ($missing | is-empty)))
     if $rotate and $history.active {
       let message = $"Cannot rotate ($file)#($key) while the preceding generation is still in use"
@@ -351,16 +351,22 @@ def candidate [plan: record, force: bool, now: int] {
   publish-candidate $plan $updates $drop
 }
 
-export def generate-secrets [node: any, initialize: bool, force: bool, only: any] {
+export def generate-secrets [node: any, initialize: bool, force: bool, selector: any] {
   umask rwx------ | ignore
   cd $env.PRJ_ROOT
-  let selected = open --raw $env.IDR_GENERATORS_FILE | from json | where {|r|
+  let only = if (lab) and $selector != null { $selector | lab-name } else { $selector }
+  let matching = open --raw $env.IDR_GENERATORS_FILE | from json | where {|r|
     ($node == null or $node in $r.nodes) and ($only == null or $only == $"($r.file)#($r.key)")
   }
-  if ($selected | is-empty) and ($only != null or $node != null) {
-    error make {msg: "No matching generated secret"}
+  if ($matching | is-empty) and ($only != null or $node != null) {
+    # A lab machine can be configured without a secret of its machine.
+    if (following) { return }
+    error make {msg: $"No matching generated secret(if ($node | default '' | str starts-with 'lab-') { '. For the lab values of a machine, give its own name and --lab.' })"}
   }
-  let certs = $selected | where {|r| $r.generate.ca? != null or $r.generate.certificate? != null or (not $initialize and $r.generate.acme? != null)}
+  # Someone writes the lab value of a secret whose script is not run for it.
+  let selected = $matching | where {|r| not ($r.written? | default false) }
+  # The lab root issues a lab certificate here, with no provider.
+  let certs = $selected | where {|r| $r.generate.ca? != null or $r.generate.certificate? != null or ((not $initialize or (lab)) and $r.generate.acme? != null)}
   let local = $selected | where {|r|
     $r.generate.ca? == null and $r.generate.certificate? == null and $r.generate.acme? == null and (not $initialize or $r.generate.script? == null)
   }
@@ -370,7 +376,7 @@ export def generate-secrets [node: any, initialize: bool, force: bool, only: any
   if ($files | is-not-empty) {
     let directory = mktemp -d --tmpdir idr-generate.XXXXXXXXXX | str trim
     try {
-      let policy = open .sops.yaml
+      let policy = open (sops-policy)
       let staged = $files | enumerate | each {|f|
         let private = $f.item.fields | each {|r|
           [$r.key] | append (if $r.next { [$r.pending] } else { [] }) | append (if $r.history.private { [$r.history.previous] } else { [] })
@@ -388,6 +394,9 @@ export def generate-secrets [node: any, initialize: bool, force: bool, only: any
         open --raw $c.candidate | save-atomic $c.file
         if $c.original == null { git add -- $c.file }
         print $"Updated ($c.file)"
+      }
+      for f in $staged {
+        for r in ($f.fields | where promote) { report-rotated $"($f.file)#($r.key)" }
       }
     } finally {|error|
       rm -rf $directory

@@ -210,6 +210,34 @@ top: {lib, ...}: {
             assert not any("192.168.1.3" in addresses for addresses in history()), history()
             laptop.succeed("systemctl stop idr-connectivity-lan.socket idr-connectivity-lan.service")
             assert published() == []
+
+        with subtest("as VMs on one link, the laptop finds the machine only in its own workspace"):
+            # What the runner of local VMs gives a machine.
+            def enter(machine, workspace, host):
+                address = f"fd42:8844:1234:{workspace[:4]}:{workspace[4:]}::{host}"
+                machine.succeed(
+                    "mkdir -p /run/credstore",
+                    f"printf %s {workspace} > /run/credstore/idr.workspace-id",
+                    "ip -n physical address flush dev eth1 to fd42:8844:1234::/48",
+                    f"ip -n physical address add {address}/48 dev eth1 nodad",
+                    "systemctl restart idr-connectivity-lan",
+                )
+                return address
+
+            # A VM has no other address to send from.
+            for machine in [laptop, alpha]:
+                machine.succeed("ip -n physical addrlabel add prefix fd42:8844:1234::/48 label 99")
+            enter(laptop, "aaaa1111", "1")
+            here = enter(alpha, "aaaa1111", "a")
+            laptop.wait_until_succeeds(f"grep -F '\"alpha\":[\"{here}\"]' /run/idr-connectivity-lan/peers.json", timeout=90)
+            there = enter(alpha, "bbbb2222", "a")
+            laptop.wait_until_succeeds("grep -F '\"alpha\":[]' /run/idr-connectivity-lan/peers.json", timeout=60)
+            laptop.sleep(20)
+            assert published() == []
+            # Only the workspace kept the two apart.
+            for machine in [alpha, laptop]:
+                machine.succeed("rm /run/credstore/idr.workspace-id", "systemctl restart idr-connectivity-lan")
+            laptop.wait_until_succeeds(f"grep -F '\"{there}\"' /run/idr-connectivity-lan/peers.json", timeout=90)
       '';
     });
   };

@@ -50,6 +50,8 @@ After [starting the local VM](local-vms.md), deploy to its generated `vm-` node:
 deploy -s .#vm-some-machine -- -L
 ```
 
+A [lab VM](lab-vms.md) has the node `lab-some-machine`.
+
 ### Connection settings and timeouts
 
 Configure the destination in the machine's `flake-module.nix`, as described in

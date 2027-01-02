@@ -36,6 +36,7 @@ executable idr-etcd-admission
   other-modules:
     Client
     Device
+    Hosts
     Launch
     MAlonzo.Code.Admission
     MAlonzo.Code.Agda.Builtin.Bool

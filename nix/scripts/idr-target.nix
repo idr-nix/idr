@@ -27,6 +27,7 @@ in {
     # Retain source context so evaluation materializes this immutable snapshot.
     projectSource = flake.outPath;
     inherit (meta) machine system sshHostPublicKey initrdHostPublicKey initrdHostPublicKeys initrdPort;
+    lab = meta.lab or false;
     inherit (target) hostname;
     sshUser =
       if sshUsers == []
@@ -50,7 +51,8 @@ in {
       if profile.path.idr.qemuProcess != null
       then {
         process = profile.path.idr.qemuProcess;
-        inherit (meta) machine;
+        # The name of the VM's directory.
+        machine = lib.optionalString (meta.lab or false) "lab-" + meta.machine;
         disks = builtins.attrValues meta.disko.disks;
       }
       else null;

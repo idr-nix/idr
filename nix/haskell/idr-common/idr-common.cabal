@@ -19,6 +19,7 @@ library
     IDR.Common.Process
     IDR.Common.Readiness
     IDR.Common.State
+    IDR.Common.Workspace
 
   other-modules:    IDR.Common.File.Acl
   extra-libraries:  acl

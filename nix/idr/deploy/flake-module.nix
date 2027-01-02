@@ -4,6 +4,7 @@ top: {
   getSystem,
   ...
 }: let
+  inherit (top.idr-lib) lab;
   sshConfigFor = system:
     import ./ssh-config.nix {
       inherit lib;
@@ -24,7 +25,7 @@ top: {
       minimum = machine.config.idr.deploy.minimumActivationTimeout or 0;
     in {
       ${name} = minimum;
-      "vm-${name}" = minimum;
+      ${lab.vm name} = minimum;
     })
     config.flake.nixosConfigurations;
   withActivationTimeout = deploy: name: node: let
@@ -40,10 +41,29 @@ top: {
         "The system profile of ${name} needs an activationTimeout of at least ${toString minimum} seconds, but the effective value is ${toString timeout}."; timeout;
       }
     else node;
+  # deploy-rs reads no other nodes than the project's own, so a lab machine's
+  # node is among them. Its name and host are known without the lab flavour,
+  # which the shell's SSH configuration must not evaluate. The project's
+  # settings of the node are in both flavours, so the lab flavour's profiles
+  # have them.
+  labNodes = deploy:
+    lib.optionalAttrs (!lab.enable) (lib.concatMapAttrs (name: machine: let
+      node = config.flake.idr.lab.deploy.nodes."lab-${name}";
+    in
+      lib.optionalAttrs (machine.config.system.build ? idrQemu) (
+        assert lib.assertMsg (!(config.flake.nixosConfigurations ? "lab-${name}")) "The machine lab-${name} has the name of the lab VM of ${name}. Rename one of them.";
+        assert lib.assertMsg ((deploy.nodes."lab-${name}".hostname or "lab-${name}") == "lab-${name}") "The deploy node lab-${name} has the name of the lab VM of ${name}, whose system it would get. Rename it."; {
+          "lab-${name}" =
+            {hostname = "lab-${name}";}
+            // (deploy.nodes."lab-${name}" or {})
+            // {inherit (node) profiles activationTimeout;};
+        }
+      ))
+    config.flake.nixosConfigurations);
 in {
   options.flake.deploy = lib.mkOption {
     type = lib.types.attrsOf lib.types.anything;
-    apply = deploy: deploy // {nodes = lib.mapAttrs (withActivationTimeout deploy) deploy.nodes;};
+    apply = deploy: deploy // {nodes = lib.mapAttrs (withActivationTimeout deploy) deploy.nodes // labNodes deploy;};
     description = ''
       deploy-rs configuration. Each NixOS configuration has a system profile
       that deploys to its networking.hostName by default. Its
@@ -104,10 +124,10 @@ in {
           // lib.optionalAttrs (rolling != null) {inherit activationTimeout;};
       }
       // lib.optionalAttrs (machine.config.system.build ? idrQemu) {
-        "vm-${name}" = {
-          hostname = lib.mkDefault "vm-${name}";
+        ${lab.vm name} = {
+          hostname = lib.mkDefault (lab.vm name);
           inherit activationTimeout;
-          profiles = profiles "vm-${name}";
+          profiles = profiles (lab.vm name);
         };
       })
     config.flake.nixosConfigurations;

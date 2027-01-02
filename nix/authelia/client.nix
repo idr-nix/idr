@@ -31,14 +31,18 @@ in {
         };
       };
       config = {
-        secret = {
-          key = lib.mkDefault name;
-          format = "json";
-          rotate = null;
+        secret = let
           generate = {
             public = true;
             inherit script;
           };
+        in {
+          key = lib.mkDefault name;
+          format = "json";
+          rotate = null;
+          inherit generate;
+          # The script asks no provider.
+          lab = {inherit generate;};
         };
         digest.template = let
           value = config.secret.publicKey;

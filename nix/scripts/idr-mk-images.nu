@@ -40,6 +40,17 @@ def reusable [directory: string, machine: string, format: string, identity: reco
   } catch { false }
 }
 
+# Machines with the same disk layout, as a machine and its lab VM, write the
+# same files. A receipt of another machine would then certify these images.
+def forget-receipts [directory: string, format: string, names: list<string>] {
+  let receipts = ls --all $directory | get name
+    | where {|file| ($file | path basename) =~ $'^\.idr-mk-images-.+-($format)\.json$' }
+  for receipt in $receipts {
+    let written = try { open --raw $receipt | from json | get identity.disks | values | get imageName } catch { $names }
+    if ($written | any {|name| $name in $names }) { rm -f $receipt }
+  }
+}
+
 def write-receipt [directory: string, machine: string, format: string, identity: record] {
   {version: 1, identity: $identity, format: $format}
     | to json -r | save-atomic (receipt-path $directory $machine $format)
@@ -231,7 +242,7 @@ def --wrapped main [
     if $input.directory != $destination or $input.format != $type or ($qemu_args | is-not-empty) {
       # Invalidate before replacing any member. A failure must not certify a
       # mixture of an earlier generation and newly converted images.
-      rm -f (receipt-path $destination $machine_name $type)
+      forget-receipts $destination $type ($selected | get imageName)
       let opts = match $type {
         "vmdk" => ["-c" "-o" "subformat=streamOptimized"]
         _ => []

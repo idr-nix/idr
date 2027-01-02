@@ -11,6 +11,10 @@ top: {
   physical = config.idr.network.physical.units;
   transport6 = "${cfg.ipv6Prefix}::/48";
   lanType = import ./lan/endpoint-type.nix {inherit lib top;};
+  # The /48 of local VMs, zeros for the workspace ID, a machine ID.
+  workspaceAddressType = types.nullOr (types.strMatching "([0-9a-f]{1,4}:){3}0:0(:[0-9a-f]{1,4}){3}");
+  vmNetwork = config.idr.qemu.networkPrefix or null;
+  machineId = config.idr.preset.base.id or null;
   source = types.nullOr top.idr-lib.types.secretSource;
   defaults =
     if cfg.server == null
@@ -149,7 +153,17 @@ top: {
             default = null;
             description = "Optional signed LAN discovery endpoint on the remote machine.";
           };
+          workspaceAddress = mkOption {
+            type = workspaceAddressType;
+            default = null;
+            description = "The remote machine's `idr.connectivity.workspaceAddress`. Only as a local or lab VM this machine looks for the peer there, with its own workspace ID in place of the zeros.";
+          };
           port = port 61009 "Connectivity listener of the remote machine.";
+          optional = mkOption {
+            type = types.bool;
+            default = false;
+            description = "Whether the consumer also reaches the remote machine in a way of its own. Such a peer needs no way to find it at startup.";
+          };
         };
     }));
   enabled = lib.filterAttrs (_: endpoint: endpoint.enable);
@@ -220,6 +234,7 @@ top: {
       group c
       // {
         inherit (c) addresses port;
+        workspace = c.workspaceAddress;
         lan =
           if c.lan != null
           then n
@@ -338,6 +353,16 @@ in {
       default = [];
       description = "Advertised direct addresses in addition to local candidates. These must be numeric IP literals.";
     };
+    workspaceAddress = mkOption {
+      type = workspaceAddressType;
+      default =
+        if (cfg.lan.advertise && cfg.lan.interfaces == []) || vmNetwork == null || machineId == null
+        then null
+        else "${vmNetwork}:0:0:${lib.concatStringsSep ":" (lib.genList (i: builtins.substring (4 * i) 4 machineId) 3)}";
+      defaultText = lib.literalMD "the address of this machine's local VM, with zeros for the workspace ID; null with `lan.advertise` on all uplinks";
+      example = "fd3e:aacc:e60e:0:0:1e6f:6e96:b47c";
+      description = "Where the machines that run beside this one as local or lab VMs look for it, with their own workspace ID in place of the zeros. Service modules export it with their endpoints. Null leaves them the other ways of finding this machine.";
+    };
     ipv4Prefix = mkOption {
       type = types.strMatching ''([0-9]{1,3})\.([0-9]{1,3})'';
       default = "10.250";
@@ -408,7 +433,7 @@ in {
           message = "idr.connectivity.publish: DHT client names must not be empty.";
         }
         {
-          assertion = lib.all (p: p.addresses != [] || p.lan != null || nats != {} || (cfg.dht.enable && p.dhtClient != null)) (lib.attrValues cfg.peers);
+          assertion = lib.all (p: p.optional || p.addresses != [] || p.lan != null || nats != {} || (cfg.dht.enable && p.dhtClient != null) || (top.idr-lib.lab.enable && p.workspaceAddress != null)) (lib.attrValues cfg.peers);
           message = "idr.connectivity: to find a peer at startup, provide addresses, its signed LAN endpoint, NATS or DHT discovery.";
         }
         {
@@ -492,6 +517,7 @@ in {
             StateDirectory = run;
             StateDirectoryMode = "0700";
             SupplementaryGroups = lib.unique (map (s: s.group) secrets ++ lib.optional mesh "idr-mesh-transport");
+            ImportCredential = ["idr.workspace-id"];
             # The discovery service retains its directory across restarts.
             # Its original path traverses /run/private, accessible only to root.
             BindReadOnlyPaths = lib.optional lan "-/run/idr-connectivity-lan:/run/idr-connectivity-verified";

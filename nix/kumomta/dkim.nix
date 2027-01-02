@@ -107,14 +107,19 @@ in {
           description = "Base64 public key for the p= tag of an existing key pair. Leave unset for a paired generator.";
         };
       };
-      config.privateKey = lib.mkIf config.generate {
-        key = lib.mkDefault (owner domain name);
-        generate = {
+      config.privateKey = let
+        pair = {
           public = true;
           script = generate config.algo;
         };
-        rotate = null;
-      };
+      in
+        lib.mkIf config.generate {
+          key = lib.mkDefault (owner domain name);
+          generate = pair;
+          # The script asks no provider.
+          lab.generate = pair;
+          rotate = null;
+        };
     })));
   };
 

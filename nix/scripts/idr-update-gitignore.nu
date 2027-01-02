@@ -8,6 +8,7 @@ export def main [] {
     { comment: "# nix build symlinks", rule: "/result-*" },
     { comment: "# nixos test VM", rule: "/*-efi-vars.fd" },
     { comment: "# generated SOPS configuration", rule: "/.sops.yaml" },
+    { comment: "# generated SOPS configuration of lab files", rule: "/.sops.lab.yaml" },
     { comment: "# generated documentation", rule: "/docs/generated" },
     { comment: "# mdbook generated website", rule: "/book" },
   ]

@@ -34,14 +34,18 @@ in {
           description = "JSON SOPS destination for the shared VAPID key pair. The field defaults to vapid.";
         };
       };
-      config.key = {
-        key = lib.mkDefault "vapid";
-        format = "json";
-        rotate = null;
-        generate = {
+      config.key = let
+        pair = {
           public = true;
           script = generate;
         };
+      in {
+        key = lib.mkDefault "vapid";
+        format = "json";
+        rotate = null;
+        generate = pair;
+        # The script asks no provider.
+        lab.generate = pair;
       };
     });
   };

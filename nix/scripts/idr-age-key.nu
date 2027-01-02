@@ -1,4 +1,12 @@
 def main [] {
+  # Everyone can decrypt a lab file.
+  if "IDR_LAB_AGE_KEY_FILE" in $env {
+    let key = open --raw $env.IDR_LAB_AGE_KEY_FILE | lines
+    if $"# public key: ($env.SOPS_AGE_RECIPIENT)" in $key {
+      return ($key | where {|line| $line starts-with "AGE-SECRET-KEY-" } | first)
+    }
+  }
+
   let team = open $env.IDR_TEAM_JSON_FILE
   if "IDR_USER" in $env and $env.IDR_USER in $team {
     let user = $team | get $env.IDR_USER

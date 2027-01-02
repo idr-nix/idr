@@ -5,18 +5,18 @@
     flake-parts,
     nixpkgs,
     ...
-  }: let
-    idr-lib = import ./nix/lib/lib.nix {
-      inherit (nixpkgs) lib;
-      inherit (inputs) team;
-    };
-  in
+  }:
     flake-parts.lib.mkFlake {inputs = inputs // {idr = self;};} (top @ {
       config,
       withSystem,
       moduleWithSystem,
       ...
     }: let
+      idr-lib = import ./nix/lib/lib.nix {
+        inherit (nixpkgs) lib;
+        inherit (inputs) team;
+        lab = top.idr-lab or false;
+      };
       flakeModules = idr-lib.importFlakeModules ./nix top;
     in {
       idr.projectName = "idr";

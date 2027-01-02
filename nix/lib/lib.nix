@@ -15,6 +15,26 @@ top @ {lib, ...}: let
     ["defaultBuildInputs"]
     ["defaultNativeBuildInputs"]
   ];
+  isLab = top.lab or false;
+  # A lab file has a name that no production rule or glob matches, so the
+  # tools of one flavour cannot re-encrypt the files of the other.
+  labSibling = file: let
+    base = baseNameOf file;
+    parts = builtins.match "(.*)\\.enc\\.([^.]+)" base;
+  in
+    if builtins.match ".*\\.lab\\.[^.]+" base != null
+    then file
+    else if parts == null
+    then null
+    else dirOf file + "/${lib.elemAt parts 0}.lab.${lib.elemAt parts 1}";
+  labFile = file: let
+    sibling = labSibling file;
+  in
+    if !isLab
+    then file
+    else if sibling == null
+    then throw "A lab machine reads <name>.lab.<extension> in place of <name>.enc.<extension>. ${toString file} has another name."
+    else sibling;
   secretSourceWith = extra: inputType:
     lib.types.submodule ({name, ...}: let
       fields = {
@@ -45,6 +65,7 @@ top @ {lib, ...}: let
           '';
           type = lib.types.nullOr lib.types.path;
           default = null;
+          apply = lib.mapNullable labFile;
         };
         format = lib.mkOption {
           description = ''
@@ -210,10 +231,13 @@ top @ {lib, ...}: let
       else "-") (lib.stringToCharacters (builtins.substring 0 32 name));
   in "file-${word}-${builtins.substring 0 8 (builtins.hashString "sha512" path)}";
 
+  initialize = "idr-rotate-keys --initialize${lib.optionalString isLab " --lab"}";
   publicField = file: key:
     if !lib.hasSuffix ".json" (toString file)
     then throw "Reading ${key} during evaluation requires a JSON SOPS file."
-    else (lib.importJSON file).${key} or (throw "Missing public field ${key} in ${toString file}. Run idr-rotate-keys --initialize in the owning project.");
+    else if isLab && !builtins.pathExists file
+    then throw "Missing lab file ${toString file}. Run ${initialize} in the owning project."
+    else (lib.importJSON file).${key} or (throw "Missing public field ${key} in ${toString file}. Run ${initialize} in the owning project.");
 
   # A declaration in idr.secrets, rather than a SOPS file or its derivation.
   isDeclaration = value: lib.isAttrs value && !(value ? outPath);
@@ -223,10 +247,15 @@ top @ {lib, ...}: let
   # their configurations would evaluate them.
   oneCertificate = what: values: let
     declarations = lib.filter isDeclaration values;
-    fileOf = value:
+    # A lab machine reads the lab file of either.
+    fileOf = value: let
+      sibling = labSibling value;
+    in
       toString (
         if isDeclaration value
         then value.sopsFile
+        else if isLab && sibling != null
+        then sibling
         else value
       );
   in
@@ -238,14 +267,104 @@ top @ {lib, ...}: let
 in
   lib.fix (idr-lib: rec {
     /**
-    Information about team.
+    Information about team. In the lab flavour, the `lab` table of a member
+    replaces the fields that it names, as the keys of a machine's lab files
+    replace the machine's.
     */
     team = let
       team_path = "${top.team}/team.toml";
+      members =
+        if builtins.pathExists team_path
+        then builtins.fromTOML (builtins.readFile team_path)
+        else {};
     in
-      if builtins.pathExists team_path
-      then builtins.fromTOML (builtins.readFile team_path)
-      else {};
+      if isLab
+      then lib.mapAttrs (_: member: member // (member.lab or {})) members
+      else members;
+
+    /**
+    The lab flavour, in which machines read `<name>.lab.<extension>` in place
+    of each SOPS file `<name>.enc.<extension>`. Anyone can decrypt a lab file,
+    so a lab machine runs without access to the project's secrets.
+
+    `enable`
+    : Whether this evaluation is the lab flavour
+
+    `file`
+    : The file that this evaluation reads for a SOPS file
+
+    `sibling`
+    : The lab file of a SOPS file, or null when its name has none
+
+    `infix`
+    : The word before the extension of the SOPS files that this evaluation
+      reads: `lab`, or `enc`
+
+    `vm`
+    : The name of a machine's local VM in this evaluation, also of its
+      process, deploy node and SSH host: `lab-<machine>`, or `vm-<machine>`
+
+    `networkPrefix`
+    : The network of the lab VMs that belongs to a network of local VMs
+      (`idr.qemu.networkPrefix`), so that a machine's two VMs have different
+      addresses
+
+    `age.recipient`, `age.identity`, `age.identitySecret`
+    : The public age key that takes the place of every team member in a lab
+      file's recipients: its recipient, its identity, and the identity as a
+      secret
+
+    `root.certificate`, `root.key`, `root.caCert`, `root.caKey`
+    : The authority that issues a lab machine's certificates for
+      `generate.acme`, which every lab machine trusts: its certificate and
+      key, and the certificate as a PEM file in the store and the key as a
+      secret, as `certificate` gives them for an authority
+
+    All but `enable`, `file`, `sibling`, `infix`, `vm`, `networkPrefix` and `age.recipient` can only be read in the lab
+    flavour: a machine that trusted this authority outside of it would trust
+    everyone.
+    */
+    lab = let
+      only = name: value:
+        if isLab
+        then value
+        else throw "idr-lib.lab.${name} is public and only for lab machines. Read it where idr-lib.lab.enable holds.";
+      keyFile = lib.splitString "\n" (builtins.readFile ./lab/age.txt);
+      line = prefix: lib.removePrefix prefix (lib.findFirst (lib.hasPrefix prefix) (throw "nix/lib/lab/age.txt has no line that starts with ${prefix}") keyFile);
+    in {
+      enable = isLab;
+      file = labFile;
+      sibling = labSibling;
+      networkPrefix = prefix: let
+        hash = builtins.hashString "sha256" "idr-lab:${prefix}";
+      in "fd${builtins.substring 0 2 hash}:${builtins.substring 2 4 hash}:${builtins.substring 6 4 hash}";
+      vm = machine: "${
+        if isLab
+        then "lab"
+        else "vm"
+      }-${machine}";
+      infix =
+        if isLab
+        then "lab"
+        else "enc";
+      # For the tools of either flavour, which hand these to lab commands.
+      files = {
+        age = ./lab/age.txt;
+        rootCertificate = ./lab/root.crt;
+        rootKey = ./lab/root.key;
+      };
+      age = {
+        recipient = line "# public key: ";
+        identity = only "age.identity" ("AGE-SECRET-KEY-" + line "AGE-SECRET-KEY-");
+        identitySecret = only "age.identitySecret" (idr-lib.secretFrom "idr-lab-age-identity" {path = ./lab/age.txt;});
+      };
+      root = only "root" {
+        certificate = builtins.readFile ./lab/root.crt;
+        key = builtins.readFile ./lab/root.key;
+        caCert = "${./lab/root.crt}";
+        caKey = idr-lib.secretFrom "idr-lab-root-key" {path = ./lab/root.key;};
+      };
+    };
 
     /**
     Sandboxes for the serviceConfig of systemd services.
@@ -778,7 +897,7 @@ in
       prepared = lib.elemAt parts 1;
     in
       assert lib.assertMsg (idr-lib.rotatingPassword secret) "Login rotation requires a rotating generate.random or generate.password secret.";
-      assert lib.assertMsg (lib.hasSuffix ".enc.json" (toString file)) "Rotating logins read the public generation from a JSON SOPS file."; rec {
+      assert lib.assertMsg (lib.hasSuffix ".${idr-lib.lab.infix}.json" (toString file)) "Rotating logins read the public generation from a JSON SOPS file."; rec {
         inherit generation;
         user = slot 0;
         nextUser = slot 1;
@@ -1140,7 +1259,13 @@ in
     : The arguments passed to each module
     */
     importFlakeModules = directory: args: let
-      args' = args // {inherit idr-lib;};
+      # A project whose flake.nix takes this function from the inputs of its
+      # outputs calls the production library in its lab flavour too.
+      flavoured =
+        if (args.idr-lab or false) && !isLab
+        then import ./lib.nix (top // {lab = true;})
+        else idr-lib;
+      args' = args // {idr-lib = flavoured;};
     in
       lib.concatMapAttrs (name: _: let
         modulePath = directory + "/${name}/flake-module.nix";
@@ -1924,8 +2049,9 @@ in
     sopsFile
     : The JSON SOPS file holding the certificate
     */
-    certificateDomains = name: sopsFile: let
+    certificateDomains = name: given: let
       key = "${name}_domains_unencrypted";
+      sopsFile = labFile given;
     in
       # Nix reads JSON, but not YAML.
       if lib.hasSuffix ".json" (toString sopsFile)
@@ -1951,8 +2077,9 @@ in
     sopsFile
     : The JSON SOPS file holding the authority
     */
-    certificateAuthority = name: sopsFile: let
+    certificateAuthority = name: given: let
       key = "${name}_ca_cert_unencrypted";
+      sopsFile = labFile given;
     in
       if lib.hasSuffix ".json" (toString sopsFile)
       then builtins.toFile (lib.strings.sanitizeDerivationName "${name}-ca.pem") ((lib.importJSON sopsFile).${key} or (throw "Certificate ${name}: ${toString sopsFile} has no ${key}; it is no certificate authority, or idr-update-certs has not run."))
@@ -2020,7 +2147,7 @@ in
     certificate = {
       name,
       sopsFile,
-      ca ? lib.hasSuffix ".json" (toString sopsFile) && (lib.importJSON sopsFile) ? "${name}_ca_cert_unencrypted",
+      ca ? lib.hasSuffix ".json" (toString sopsFile) && (lib.importJSON (labFile sopsFile)) ? "${name}_ca_cert_unencrypted",
       recipientMachines ? [],
       rotationKey ? null,
     }: let
@@ -2060,6 +2187,7 @@ in
         sopsFile = lib.mkOption {
           description = "SOPS file containing the secret.";
           type = lib.types.path;
+          apply = labFile;
         };
         key = lib.mkOption {
           description = "Key of the secret in the file.";
@@ -2157,7 +2285,7 @@ in
     meshAuthority = signer: let
       owner = signer.generation or {};
     in
-      assert lib.assertMsg ((owner.generate.ssh.type or null) == "ed25519" && owner.part == "private" && !owner.next && lib.hasSuffix ".enc.json" (toString owner.file))
+      assert lib.assertMsg ((owner.generate.ssh.type or null) == "ed25519" && owner.part == "private" && !owner.next && lib.hasSuffix ".${idr-lib.lab.infix}.json" (toString owner.file))
       "A mesh authority needs a generated Ed25519 SSH key in its own JSON SOPS file."; {inherit (owner) file key;};
 
     types.meshAuthority = lib.types.submodule {

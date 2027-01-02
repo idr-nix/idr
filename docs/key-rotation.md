@@ -14,6 +14,10 @@ shared across machines rotates once, even when every replica declares it.
 | `idr-rotate-keys --initialize` | Missing local credentials, including requested next values |
 | [`idr-update-certs`](../nix/idr/certs/README.md#issue-and-update) | Certificates and authorities |
 
+A rotation, also of [machine keys](#machine-keys), replaces the
+[lab values](lab-vms.md#rotate-lab-values) of what it replaces. Commit them
+together.
+
 Supply provider credentials for the selected [scripts](../nix/secrets/README.md#run-a-generator-in-ci)
 and certificate issuers. Review and commit the encrypted changes, then
 deploy **all** machines that use those values, including machines in other

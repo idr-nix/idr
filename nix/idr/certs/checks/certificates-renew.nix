@@ -51,6 +51,11 @@ top: {lib, ...}: {
 
         first_key = saved_public_key("nix/role/tls/certs.enc.yaml", "tls-first_cert_key")
 
+        def lab_values(path):
+            return json.loads(operator(
+                "SOPS_AGE_KEY_FILE=${top.idr-lib.lab.files.age} sops decrypt --output-type json " + shlex.quote(path)
+            ))
+
         with subtest("leave certificates younger than the days to renew untouched"):
             set_issue_age(29)
             operator("sha256sum nix/role/tls/certs.enc.yaml > /tmp/recent-cert.sha256")
@@ -58,12 +63,19 @@ top: {lib, ...}: {
             operator("sha256sum --check /tmp/recent-cert.sha256")
 
         with subtest("replace thirty-day-old certificates and reuse their ACME account"):
+            lab_recent = lab_values("nix/role/tls/certs.lab.yaml")
             set_issue_age(30)
             operator(update)
             renewed = decrypt("nix/role/tls/certs.enc.yaml")
             assert renewed["tls-first_cert"] != original["tls-first_cert"]
             assert saved_public_key("nix/role/tls/certs.enc.yaml", "tls-first_cert_key") == first_key
             assert renewed["application_token"] == original["application_token"]
+            # The lab certificate is renewed with it, before its own date, and
+            # keeps its key as well.
+            lab_renewed = lab_values("nix/role/tls/certs.lab.yaml")
+            assert lab_renewed["tls-first_cert"] != lab_recent["tls-first_cert"]
+            assert lab_renewed["tls-first_cert_key"] == lab_recent["tls-first_cert_key"]
+            assert lab_renewed["tls-second_cert"] == lab_recent["tls-second_cert"]
             # Read-only checks must not reload startup metadata after renewal.
             operator("sha256sum --check /tmp/account-before.sha256")
             assert operator("find .data/custom-acme -name account.json | wc -l").strip() == "1"
@@ -156,11 +168,16 @@ top: {lib, ...}: {
             operator("direnv exec . sha256sum " + authority + " > /tmp/authority.sha256")
             operator(update_authority)
             operator("sha256sum --check /tmp/authority.sha256")
+            lab_made = json.loads(operator("cat nix/role/tls/authority.lab.json"))
             authority_age(90)
             operator(update_authority)
             replaced = json.loads(operator("cat " + authority))
             assert replaced["tls-authority_ca_cert_unencrypted"] != made["tls-authority_ca_cert_unencrypted"]
             assert replaced["tls-authority_ca_cert_unencrypted"] == made["tls-authority_next_ca_cert_unencrypted"]
+            # The lab authority gives way to its own prepared one with it.
+            lab_replaced = json.loads(operator("cat nix/role/tls/authority.lab.json"))
+            assert lab_replaced["tls-authority_ca_cert_unencrypted"] == lab_made["tls-authority_next_ca_cert_unencrypted"]
+            assert lab_replaced["tls-authority_next_ca_cert_unencrypted"] != lab_made["tls-authority_next_ca_cert_unencrypted"]
             assert saved_public_key(authority, "tls-authority_ca_key") == future_key
             assert saved_public_key(authority, "tls-authority_next_ca_key") != future_key
             operator("direnv exec . sha256sum " + authority + " > /tmp/authority.sha256")

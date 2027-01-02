@@ -66,6 +66,7 @@ top: {
         lan = lib.mkIf connectivity.lan.advertise (lib.mkDefault connectivity.lan.endpoint);
         port = lib.mkDefault connectivity.listenPort;
         addresses = lib.mkDefault connectivity.publicAddresses;
+        workspaceAddress = lib.mkDefault connectivity.workspaceAddress;
       };
       systemd.service.enable = lib.mkIf (!cfg.enable) false;
     });
@@ -171,6 +172,45 @@ top: {
       lib.nameValuePair (peerKey index) peer.psk)
     cfg.privateNetwork.peers);
   networkCredentials = lib.mapAttrsToList (name: secret: "${name}:${secret.path}") networkSecrets;
+  # A pair of hosts that gets no answer at the configured endpoint finds each
+  # other through machine connectivity, under a name that both derive from the
+  # members that they declare of each other, in the clusters that both have
+  # members in. Their keys would not do: the names of idr.secrets depend on
+  # these names. A peer is looked for where its endpoint says how: on the
+  # local network or as a VM. Any other peer has only its configured endpoint,
+  # or calls this host where it has none, and its host needs no machine
+  # connectivity for it. Which peers are looked for does not depend on their
+  # addresses: a project may take these from its deploy nodes, which are
+  # evaluated with this machine's units.
+  raftGroup = listener: caller: "etcd-raft-${top.idr-lib.shortHash 32 (builtins.toJSON [listener caller])}";
+  hosted = cluster: lib.sort lib.lessThan (map (instance: instance.name) (lib.filter (instance: instance.cluster == cluster) members));
+  shared = peer: lib.filterAttrs (cluster: names: names != [] && hosted cluster != []) peer.etcdPeers;
+  here = peer: lib.mapAttrs (cluster: _: hosted cluster) (shared peer);
+  there = peer: lib.mapAttrs (_: lib.sort lib.lessThan) (shared peer);
+  literal = address: top.idr-lib.isIPv4 address || top.idr-lib.isIPv6 address;
+  fixed = peer: peer.endpoint.address != null;
+  found = lib.filter (peer: shared peer != {} && (peer.endpoint.lan != null || peer.endpoint.workspaceAddress != null)) cfg.privateNetwork.peers;
+  configuredEndpoint = peer: "${top.idr-lib.normalizeHost peer.endpoint.address}:${toString peer.endpoint.port}";
+  hostSettings = pkgs.writers.writeJSON "idr-etcd-hosts.json" {
+    version = 1;
+    inherit interface;
+    transport = ["${connectivity.ipv6Prefix}::/48" "${connectivity.ipv4Prefix}.0.0/16"];
+    peers =
+      map (peer: {
+        name = raftGroup (there peer) (here peer);
+        publicKey = peer.pubKey;
+        inherit (peer.endpoint) port;
+        addresses = lib.concatLists (lib.mapAttrsToList (cluster: map (address cfg.privateNetwork.ipv6Prefix cluster)) peer.etcdPeers);
+        configured =
+          if fixed peer
+          then {
+            host = peer.endpoint.address;
+            endpoint = configuredEndpoint peer;
+          }
+          else null;
+      })
+      found;
+  };
   networkTargets = lib.unique (map (secret: secret.restartTarget) (lib.attrValues networkSecrets));
   # A member with a certificate authority issues its own certificate, as root,
   # into a directory whose served files etcd's group reads.
@@ -282,7 +322,12 @@ top: {
         protocol = "udp";
         port = cfg.privateNetwork.listenPort;
       })
-      cfg.privateNetwork.peers)
+      (lib.filter fixed cfg.privateNetwork.peers))
+    # A peer without an address calls from wherever it is.
+    ++ lib.optional (lib.any (peer: !fixed peer) cfg.privateNetwork.peers) {
+      protocol = "udp";
+      port = cfg.privateNetwork.listenPort;
+    }
     ++ fromPeers membershipPort (lib.attrValues coordinators)
     ++ fromPeers turn.port turnMembers;
   inputRules = lib.concatMapStringsSep "\n" (rule: let
@@ -292,7 +337,7 @@ top: {
       else "ip";
   in
     lib.optionalString (rule ? interface) ''iifname "${rule.interface}" ''
-    + "${family} saddr ${rule.source} "
+    + lib.optionalString (rule ? source) "${family} saddr ${rule.source} "
     + lib.optionalString (rule ? destination) "${family} daddr ${rule.destination} "
     + "${rule.protocol} dport ${toString rule.port} accept")
   rules;
@@ -332,6 +377,17 @@ in {
           seconds = (member.certDays + 3) * 86400;
         }) (lib.attrValues issuing));
     })
+    {
+      idr.etcd.privateNetwork.endpoint = {
+        port = cfg.privateNetwork.listenPort;
+        connectivityPort = connectivity.listenPort;
+        lan =
+          if connectivity.lan.advertise
+          then connectivity.lan.endpoint
+          else null;
+        inherit (connectivity) workspaceAddress;
+      };
+    }
     (lib.mkIf (cfg.enable && hasMembers) {systemd.services = lib.mkMerge (map controllerStartup clustered);})
     (lib.mkIf (cfg.enable && hasMembers) {
       assertions =
@@ -431,6 +487,30 @@ in {
         inherit interface fallbackMTU;
         namespace = "physical";
       };
+      idr.connectivity = lib.mkIf (found != []) {
+        enable = true;
+        allowedPorts = [cfg.privateNetwork.listenPort];
+        # WireGuard takes one preshared key for a peer.
+        publish = lib.listToAttrs (map (peer:
+          lib.nameValuePair (raftGroup (here peer) (there peer)) {
+            inherit (peer) psk;
+            previousPsk = null;
+            ports = [cfg.privateNetwork.listenPort];
+          })
+        found);
+        peers = lib.listToAttrs (map (peer:
+          lib.nameValuePair (raftGroup (there peer) (here peer)) {
+            inherit (peer) psk;
+            previousPsk = null;
+            ports = [peer.endpoint.port];
+            addresses = lib.optional (fixed peer && literal peer.endpoint.address) peer.endpoint.address;
+            # The tunnel has its endpoint, or the peer calls this host.
+            optional = true;
+            inherit (peer.endpoint) lan workspaceAddress;
+            port = peer.endpoint.connectivityPort;
+          })
+        found);
+      };
       idr.network.physical = lib.mkIf physical.enabled {
         netdevs.${interface} = "private";
         extraInputRules = inputRules;
@@ -474,16 +554,16 @@ in {
             PrivateKey = "@${privateKey}";
             ListenPort = cfg.privateNetwork.listenPort;
           };
-          wireguardPeers =
-            lib.imap0 (index: peer: {
+          wireguardPeers = lib.imap0 (index: peer:
+            {
               PublicKey = peer.pubKey;
               PresharedKey = "@${peerKey index}";
               AllowedIPs = lib.concatLists (lib.mapAttrsToList (cluster: names:
                 map (name: "${address cfg.privateNetwork.ipv6Prefix cluster name}/128") names)
               peer.etcdPeers);
-              Endpoint = "${top.idr-lib.normalizeHost peer.endpoint.address}:${toString peer.endpoint.port}";
-            })
-            cfg.privateNetwork.peers;
+            }
+            // lib.optionalAttrs (fixed peer) {Endpoint = configuredEndpoint peer;})
+          cfg.privateNetwork.peers;
         };
         networks.${interface} = {
           matchConfig.Name = interface;
@@ -544,6 +624,21 @@ in {
               AmbientCapabilities = ["CAP_NET_ADMIN"];
             };
           };
+          # Each start of the tunnel brings the configured endpoints back.
+          idr-etcd-wg-endpoints = lib.mkIf (found != []) (physical.service {
+            description = "Point the etcd members' tunnel at their hosts";
+            wantedBy = ["multi-user.target" "idr-etcd-wg-keys.service"];
+            partOf = ["idr-etcd-wg-keys.service"];
+            after = ["idr-etcd-wg-keys.service"];
+            path = [pkgs.wireguard-tools pkgs.conntrack-tools];
+            serviceConfig = hardening.network {
+              Type = "notify";
+              ExecStart = "${lib.getExe (pkgs.callPackage ./admission {})} hosts ${hostSettings}";
+              AmbientCapabilities = ["CAP_NET_ADMIN"];
+              Restart = "always";
+              RestartSec = 2;
+            };
+          });
         }
         // lib.mapAttrs' (_: instance: let
           unit = "idr-etcd-rbac-${instance.cluster}";
@@ -582,6 +677,7 @@ in {
       idr.telemetry.sources.idr-etcd = {
         units =
           lib.optional raft "idr-etcd-wg-keys.service"
+          ++ lib.optional (raft && found != []) "idr-etcd-wg-endpoints.service"
           ++ lib.concatMap (unit: ["${unit}.socket" "${unit}@.service"]) (map admissionUnit (lib.attrValues coordinators) ++ map (instance: (turnListener instance).unit) turnMembers)
           ++ lib.concatMap (name: ["${tlsUnit name}.service" "idr-etcd-tls-renew-${name}.service" "idr-etcd-tls-renew-${name}.timer"]) (lib.attrNames issuing);
         # One definition each: members whose names become alike conflict

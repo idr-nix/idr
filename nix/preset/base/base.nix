@@ -79,6 +79,7 @@ in {
       '';
       type = lib.types.nullOr lib.types.path;
       default = null;
+      apply = lib.mapNullable top.idr-lib.lab.file;
     };
     sopsRecipientMachines = lib.mkOption {
       description = ''

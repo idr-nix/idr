@@ -28,6 +28,18 @@ another password prompt. This fallback does not write persistent host
 configuration. For a NixOS host, use the [QEMU host module](../nix/qemu-host/README.md)
 to configure the bridge and helper.
 
+### Machines that talk to each other
+
+The VMs of one workspace reach each other through
+[machine connectivity](../nix/connectivity/README.md#local-and-lab-vms) as
+their machines do, at the addresses above.
+
+### Traffic out of the VM network
+
+A local or lab VM sends nothing to an address outside its own network, even
+when the host routes there. A local VM holds the machine's own secrets, and
+what it runs would use them as the machine does.
+
 ### Workspace IDs
 
 `IDR_WORKSPACE_ID` accepts eight hexadecimal digits. It defaults to `00000000`
@@ -71,3 +83,7 @@ Set `idr.qemu.networkPrefix` in each machine's NixOS configuration to change the
 default `fd3e:aacc:e60e` prefix. Use three lowercase hexadecimal groups in the
 form `fdxx:xxxx:xxxx`, without a prefix length. Use the same prefix for all VMs
 sharing the bridge and for the NixOS host module.
+
+[Lab VMs](lab-vms.md) share the bridge and use a second prefix, which is
+derived from this one: `fd67:d721:80c3` by default. The generated `lab-` SSH
+aliases select its addresses.

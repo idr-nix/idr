@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 
 file = Path("nix/machine/test-machine/config/generated.enc.json")
+lab_file = Path("nix/machine/test-machine/config/generated.lab.json")
 calls = Path(".data/vendor-calls")
 token = secrets.token_hex(24)
 
@@ -75,6 +76,10 @@ def requests():
     return [line.split() for line in calls.read_text().splitlines()]
 
 
+def lab():
+    return json.loads(subprocess.check_output(["sops", "decrypt", lab_file]))
+
+
 generated = state()
 check_access(generated)
 assert "token" not in generated
@@ -117,8 +122,10 @@ for field in ("signer", "password", "token", "cache"):
         check=True,
     )
 untouched = file.read_bytes()
+lab_before = lab()
 rotate(fail=True, VENDOR_API_TOKEN=token, DROP_REPLY="yes")
 assert file.read_bytes() == untouched
+assert lab() == lab_before
 # Rotating a SOPS data key changes ciphertext while the provider request is pending.
 subprocess.run(["sops", "rotate", "--in-place", file], check=True)
 assert json.loads(untouched)["token"] != json.loads(file.read_bytes())["token"]
@@ -141,6 +148,19 @@ assert after["cache_pub_unencrypted"] == before["cache_next_pub_unencrypted"]
 assert len(after["cache_trust_unencrypted"]) == 3
 assert before["cache_pub_unencrypted"] in after["cache_trust_unencrypted"]
 
+# The lab values of what was rotated are promoted in the same way, before
+# their own dates. No script runs for a lab value.
+lab_after = lab()
+for field in ("signer", "password", "cache"):
+    assert lab_after[field] == lab_before[field + "_next"] != lab_before[field]
+    assert lab_after[field + "_next"] not in (lab_before[field], lab_before[field + "_next"])
+assert lab_after["password_previous"] == lab_before["password"]
+assert lab_after["password_generation_unencrypted"]["generation"] == lab_before["password_generation_unencrypted"]["generation"] + 1
+for field in ("tunnel", "shared", "installation"):
+    assert lab_after[field] == lab_before[field]
+assert not any(name.startswith("token") for name in lab_after)
+assert token.encode() not in lab_file.read_bytes()
+
 rotate("--force", VENDOR_API_TOKEN=token)
 forced = state()
 check_access(forced)
@@ -157,6 +177,10 @@ assert not set(after["cache_trust_unencrypted"]).intersection(forced["cache_trus
 assert generated["installation"] == after["installation"] == forced["installation"]
 for field in ("tunnel", "shared"):
     assert initial[field] == after[field] != forced[field]
+lab_forced = lab()
+for field in ("signer", "password", "cache", "tunnel", "shared"):
+    assert lab_forced[field] not in (lab_after[field], lab_after.get(field + "_next"))
+assert lab_forced["installation"] == lab_after["installation"]
 
 # Re-evaluate the tracked checkout, as a consumer of the prepared public key would.
 refs = json.loads(subprocess.check_output([

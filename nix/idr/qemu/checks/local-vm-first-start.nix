@@ -153,6 +153,16 @@ top: {lib, ...}: {
                 vm_log = machine.succeed("cat " + log_file)
                 assert vm_log.count("idr-mk-images: using generated raw images") == 1, vm_log
                 assert "idr-mk-images: reusing" not in vm_log, vm_log
+
+            with subtest("the VM sends nothing to an address outside its network"):
+                guest = lambda command: shell + "ssh vm-test-machine " + shlex.quote(command)
+                reach = guest("ip netns exec physical ping -6 -c 1 -W 2 2001:db8:77::1")
+                # The host at an address outside, and a route to it in the VM.
+                machine.succeed("ip -6 address add 2001:db8:77::1/64 dev idr0 nodad")
+                machine.succeed(guest("ip -n physical -6 route add 2001:db8:77::/64 dev eno1"), timeout=120)
+                machine.fail(reach, timeout=120)
+                # Only the limit holds it back.
+                machine.succeed(guest("ip netns exec physical nft delete table inet idr_qemu_egress"), reach, timeout=120)
         except Exception:
             failed = True
             if daemon_started:

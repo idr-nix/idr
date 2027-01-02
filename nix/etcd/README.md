@@ -113,16 +113,18 @@ idr.etcd = {
   privateNetwork = {
     listenPort = 61010;
     privKey = config.idr.secrets."etcd-wireguard-key-${meta.id}";
-    peers = [
+    peers = let
+      host = name: top.self.nixosConfigurations.${name}.config;
+    in [
       {
-        endpoint = { address = "192.0.2.12"; port = 61010; };
-        pubKey = top.self.nixosConfigurations.beta.config.idr.secrets."etcd-wireguard-key-${meta.id}".publicKey;
+        endpoint = (host "beta").idr.etcd.privateNetwork.endpoint // { address = "192.0.2.12"; };
+        pubKey = (host "beta").idr.secrets."etcd-wireguard-key-${meta.id}".publicKey;
         psk = config.idr.secrets."etcd-alpha-beta-psk-${meta.id}";
         etcdPeers.main = ["beta"];
       }
       {
-        endpoint = { address = "2001:db8::13"; port = 61010; };
-        pubKey = top.self.nixosConfigurations.gamma.config.idr.secrets."etcd-wireguard-key-${meta.id}".publicKey;
+        endpoint = (host "gamma").idr.etcd.privateNetwork.endpoint // { address = "2001:db8::13"; };
+        pubKey = (host "gamma").idr.secrets."etcd-wireguard-key-${meta.id}".publicKey;
         psk = config.idr.secrets."etcd-alpha-gamma-psk-${meta.id}";
         etcdPeers.main = ["gamma"];
       }
@@ -164,6 +166,17 @@ and WireGuard with `ip netns exec physical wg show idr-etcd-wg`.
 For changing uplinks, set `idr.network.wireguardMTU.enable = true` on the
 member machines to [adjust the MTU per peer](../network/README.md#adapt-wireguard-to-the-path-mtu).
 Each cluster keeps its source address on the shared interface.
+
+A pair of hosts that gets no answer at the `address` finds each other
+through [machine connectivity](../connectivity/README.md), with the pair's
+preshared key: on the local network for a host that
+[advertises itself](../connectivity/lan/README.md), and as
+[local or lab VMs](../connectivity/README.md#local-and-lab-vms) of one
+workspace. A host's `endpoint` carries what the others need for that, so a
+peer that is given an `address` and a `port` alone stays at them. Allow UDP
+61009 between the hosts as well. A pair that answers at the `address` stays
+there. A host that is given no `address` calls the others at theirs, which
+then accept the WireGuard port from every source.
 
 IDR publishes the HTTPS client port to `allowedIPs` and keeps local access
 through loopback and the host's static addresses for `publicHostname`.

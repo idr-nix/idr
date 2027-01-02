@@ -36,7 +36,10 @@ data Input = Input
     selected :: [Ref],
     files :: Map FilePath Fields,
     force :: Bool,
-    initialize :: Bool
+    initialize :: Bool,
+    -- What the run that this one follows has replaced, for lab files: here
+    -- it is due whatever its date, with its key if that run rotated the key.
+    follow :: Map Ref String
   }
   deriving (Generic, FromJSON)
 
@@ -198,7 +201,8 @@ reconcile now input ref s authority old = do
       due start seconds = addUTCTime (fromInteger seconds) start <= now
       age = 86400 * s.renewAfter
       prepare = s.next && isNothing (old >>= successor)
-      eligible a r = due (fromMaybe a.issued a.keyDate) (fromMaybe age r.interval)
+      followed = M.lookup ref input.follow
+      eligible a r = followed == Just "rotate" || due (fromMaybe a.issued a.keyDate) (fromMaybe age r.interval)
       replace =
         isJust old
           && isJust s.rotate
@@ -217,7 +221,7 @@ reconcile now input ref s authority old = do
   let renew a end =
         targeted
           && (not s.ca || isJust s.validDays)
-          && (due a.issued age || now >= addUTCTime (diffUTCTime end a.issued * 2 / 3) a.issued)
+          && (isJust followed || due a.issued age || now >= addUTCTime (diffUTCTime end a.issued * 2 / 3) a.issued)
       outdated = fromMaybe False (renew <$> old <*> expiry)
       refresh = isNothing old || rotateKey || resetTrust || outdated || (altered && not input.initialize)
   when (input.initialize && altered) (fail "the issuer or declaration changed; run idr-update-certs")

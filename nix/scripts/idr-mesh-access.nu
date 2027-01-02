@@ -23,7 +23,7 @@ export def mesh-access-plan [rule: record, metadata: record, active: bool] {
   if $rule.meshAccess? == null and not $active { return null }
   let field = $"($rule.key)_access_unencrypted"
   let saved = $metadata | get -o $field
-  if $rule.generate.ssh?.type? != "ed25519" or (not ($rule.file | str ends-with ".enc.json")) {
+  if $rule.generate.ssh?.type? != "ed25519" or (not ($rule.file | str ends-with ".json")) {
     error make {msg: "Mesh access signing needs an Ed25519 key in a JSON SOPS file"}
   }
   if $active != ($saved != null) or ($active and $saved.version? != 1) {

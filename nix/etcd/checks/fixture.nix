@@ -3,6 +3,8 @@
 {
   top,
   authority ? false,
+  # Members that get no answer at the address they have of each other.
+  apart ? [],
 }: {lib, ...}: let
   members = ["alpha" "beta" "gamma"];
   addresses = {
@@ -50,7 +52,11 @@ in {
       ETCDCTL_COMMAND_TIMEOUT = "5s";
     };
   };
-  nodes = lib.genAttrs members (name: {config, ...}: let
+  nodes = lib.genAttrs members (name: {
+    config,
+    nodes,
+    ...
+  }: let
     others = lib.filter (peer: peer != name) members;
     pair = peer: lib.concatStringsSep "-" (lib.sort builtins.lessThan [name peer]);
     secrets =
@@ -85,13 +91,16 @@ in {
       privKey = config.idr.secrets."${name}-wireguard-key";
       peers =
         map (peer: {
-          endpoint = {
-            address =
-              if name == "gamma" || peer == "gamma"
-              then ipv6Addresses.${peer}
-              else addresses.${peer};
-            port = 61010;
-          };
+          endpoint =
+            nodes.${peer}.idr.etcd.privateNetwork.endpoint
+            // {
+              address =
+                if lib.elem name apart && lib.elem peer apart
+                then "203.0.113.1"
+                else if name == "gamma" || peer == "gamma"
+                then ipv6Addresses.${peer}
+                else addresses.${peer};
+            };
           pubKey = publicKeys.${peer};
           psk = config.idr.secrets."${pair peer}-psk";
           etcdPeers = lib.genAttrs (top.idr-lib.concatMapServices (_: service: lib.optional ((service.idr.etcd.mode or null) == "host") service.idr.etcd.cluster) config.system.services) (_: [peer]);

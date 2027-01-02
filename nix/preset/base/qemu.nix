@@ -209,7 +209,9 @@ in {
     sopsFilename = lib.removePrefix "${cfg.base.inputs.self}/" (toString cfg.base.defaultSopsFile);
     runtimeEnvironment =
       {
-        IDR_QEMU_MACHINE = config.networking.hostName;
+        # The VM's name, also of its directory: a lab VM is apart from the
+        # machine's local VM.
+        IDR_QEMU_MACHINE = lib.optionalString top.idr-lib.lab.enable "lab-" + config.networking.hostName;
         IDR_QEMU_MACHINE_ID = cfg.base.id;
         IDR_QEMU_SYSTEM = pkgs.stdenv.hostPlatform.system;
         IDR_QEMU_NETWORK_PREFIX = config.idr.qemu.networkPrefix;

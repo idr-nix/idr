@@ -12,6 +12,7 @@
 - [Certificates](./nix/idr/certs/README.md)
 - [Backups](./nix/backup/README.md)
 - [Local VMs](./docs/local-vms.md)
+  - [Lab VMs](./docs/lab-vms.md)
 - [microVMs](./docs/microvm.md)
   - [MicroVM recovery](./docs/microvm-recovery.md)
 - [Local networking and workspaces](./docs/local-networking.md)

@@ -16,12 +16,14 @@ import Control.Exception (bracket)
 import Control.Monad (forever, void, when)
 import Data.Aeson (FromJSON)
 import Data.Bits ((.&.))
-import Data.IP (IP (IPv4, IPv6), fromIPv4, fromIPv6b, isMatchedTo, makeAddrRange)
+import Data.IP (IP (IPv4, IPv6), fromIPv4, fromIPv6, fromIPv6b, isMatchedTo, makeAddrRange, toIPv6)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Set (Set)
 import Data.Set qualified as Set
 import GHC.Generics (Generic)
+import IDR.Common.Workspace (Workspace)
+import IDR.Common.Workspace qualified as Workspace
 import IDR.Netlink (AddressInfo (..), Route (..), addresses, ipv4, ipv6, linkRowsWithFlags, number, routeTable, string, subscribe, withRoute)
 import Network.Socket (close)
 import Network.Socket.ByteString (recv)
@@ -72,8 +74,8 @@ routable (IPv6 a) = case fromIPv6b a of
   first : _ -> first /= 0xff
   [] -> False
 
-observe :: Selection -> IO (Map Int Interface)
-observe selection = withRoute $ \s -> do
+observe :: Maybe Workspace -> Selection -> IO (Map Int Interface)
+observe workspace selection = withRoute $ \s -> do
   links <- linkRowsWithFlags s $ \index flags attrs -> do
     -- IFLA_IFNAME and IFLA_GROUP
     let name = string 3 attrs
@@ -90,11 +92,17 @@ observe selection = withRoute $ \s -> do
         Interface
           { name,
             families = Set.fromList [familyOf a.local | a <- usable],
-            own = Set.fromList [a.local | a <- usable, a.global, routable a.local],
-            networks = Set.fromList [n | r <- table, Just n <- [direct index r]]
+            own,
+            networks = maybe reached inside workspace
           }
         where
           usable = [a | a <- held, a.interface == index, not (unusable a)]
+          own = Set.fromList [a.local | a <- usable, a.global, routable a.local]
+          reached = Set.fromList [n | r <- table, Just n <- [direct index r]]
+          -- The VMs of every workspace share a link, and the VMs of one
+          -- machine a signing key. A VM's workspace is the first 80 bits of
+          -- its address.
+          inside w = Set.fromList [(IPv6 (toIPv6 (take 5 groups ++ [0, 0, 0])), 80) | IPv6 a <- Set.toList own, let groups = fromIPv6 a, Workspace.place w groups == groups]
   pure (Map.fromList [(index, interface index name) | (index, name, True) <- links])
   where
     unusable :: AddressInfo -> Bool
@@ -106,13 +114,14 @@ observe selection = withRoute $ \s -> do
 
 follow :: Selection -> (IO (Map Int Interface) -> IO (Map Int Interface)) -> (Map Int Interface -> IO ()) -> IO ()
 follow selection measured publish = bracket (subscribe 0 groups) close $ \events -> do
+  workspace <- Workspace.current
   let notified = void (recv events 65536)
       -- One change often brings several notifications.
       settle = do
         more <- race (threadDelay 200000) notified
         when (more == Right ()) (threadDelay 100000)
   forever $ do
-    measured (observe selection) >>= publish
+    measured (observe workspace selection) >>= publish
     changed <- timeout 60000000 notified
     when (changed /= Nothing) settle
   where

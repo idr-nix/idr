@@ -59,7 +59,8 @@ ssh vm-some-machine
 ```
 
 The development shell's SSH wrapper connects as root using a local key encrypted
-with the machine's SOPS policy. Your shell must be able to decrypt it.
+with the machine's SOPS policy. Your shell must be able to decrypt it. Without
+access to the machine's secrets, run its [lab VM](lab-vms.md).
 
 Encrypted disks unlock automatically, including after guest reboots. To disable
 this for testing, follow [manual unlocking](unlock-disks.md#local-vms).

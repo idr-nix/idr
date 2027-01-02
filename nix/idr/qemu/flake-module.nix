@@ -2,7 +2,9 @@ top: {
   lib,
   self,
   ...
-}: {
+}: let
+  inherit (top.idr-lib) lab;
+in {
   perSystem = {
     system,
     pkgs,
@@ -206,42 +208,51 @@ top: {
         source ${scripts}/idr-qemu-ready.nu
       '';
 
+    # The lab machine's process and SSH host are in the project's own shell
+    # too, beside the machine's. They are written from the machine's
+    # configuration, so the shell does not evaluate the lab flavour: a lab
+    # machine differs in its secrets, and the probe reads its host key from
+    # its lab file. Its package is an output of the lab flavour alone, which
+    # nix flake check does not evaluate.
+    labMachines = lib.optionalAttrs (!lab.enable) machineConfigurations;
+
+    machineProcess = vm: package: networkPrefix: cfg: sopsFile: let
+      publicKey = cfg.system.build.idr.meta.sshHostPublicKey;
+    in {
+      # Offline: with the devshell's documented prerequisites in the store,
+      # a local VM starts without a network. What the store lacks of the
+      # machine's own packages is then built, not fetched.
+      command = ''
+        exec ${lib.getExe pkgs.nix} ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux "--offline "}-L run ${lib.escapeShellArg "${self}#${package}"} -- "$@"
+      '';
+      availability.restart = "no";
+      disabled = true;
+      namespace = vm;
+      readiness_probe = lib.mkIf (cfg.services.openssh.enable && publicKey != null) (lib.mkDefault {
+        exec.command = lib.escapeShellArgs ([
+            (lib.getExe sshReadiness)
+            networkPrefix
+            cfg.idr.preset.base.id
+            (toString (builtins.head cfg.services.openssh.ports))
+            publicKey
+          ]
+          ++ lib.optionals (sopsFile != null) [
+            "--sops-file"
+            (lib.removePrefix "${self}/" (toString sopsFile))
+          ]);
+        period_seconds = 10;
+        timeout_seconds = 5;
+        # Allow 30 days for image builds and booting, including the first immediate probe.
+        failure_threshold = builtins.div (30 * 24 * 60 * 60) 10 + 1;
+      });
+    };
     machineProcesses =
-      lib.concatMapAttrs (machineName: machine: let
-        cfg = machine.config;
-        publicKey = cfg.system.build.idr.meta.sshHostPublicKey;
-        sopsFile = cfg.system.build.idr.meta.defaultSopsFile or null;
-      in {
-        "vm-${machineName}" = {
-          # Offline: with the devshell's documented prerequisites in the store,
-          # a local VM starts without a network. What the store lacks of the
-          # machine's own packages is then built, not fetched.
-          command = ''
-            exec ${lib.getExe pkgs.nix} ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux "--offline "}-L run ${lib.escapeShellArg "${self}#vm-${machineName}"} -- "$@"
-          '';
-          availability.restart = "no";
-          disabled = true;
-          namespace = "vm-${machineName}";
-          readiness_probe = lib.mkIf (cfg.services.openssh.enable && publicKey != null) (lib.mkDefault {
-            exec.command = lib.escapeShellArgs ([
-                (lib.getExe sshReadiness)
-                cfg.idr.qemu.networkPrefix
-                cfg.idr.preset.base.id
-                (toString (builtins.head cfg.services.openssh.ports))
-                publicKey
-              ]
-              ++ lib.optionals (sopsFile != null) [
-                "--sops-file"
-                (lib.removePrefix "${self}/" (toString sopsFile))
-              ]);
-            period_seconds = 10;
-            timeout_seconds = 5;
-            # Allow 30 days for image builds and booting, including the first immediate probe.
-            failure_threshold = builtins.div (30 * 24 * 60 * 60) 10 + 1;
-          });
-        };
-      })
-      machineConfigurations;
+      lib.mapAttrs' (name: machine:
+        lib.nameValuePair (lab.vm name) (machineProcess (lab.vm name) (lab.vm name) machine.config.idr.qemu.networkPrefix machine.config (machine.config.system.build.idr.meta.defaultSopsFile or null)))
+      machineConfigurations
+      // lib.mapAttrs' (name: machine:
+        lib.nameValuePair "lab-${name}" (machineProcess "lab-${name}" "idr.lab.lab-${name}" (lab.networkPrefix machine.config.idr.qemu.networkPrefix) machine.config (lib.mapNullable lab.sibling (machine.config.system.build.idr.meta.defaultSopsFile or null))))
+      labMachines;
 
     sshKey =
       pkgs.writers.writeNuBin "idr-ssh-key" {
@@ -257,37 +268,57 @@ top: {
         && lib.any (machine: machine.pkgs.stdenv.hostPlatform.system != hostLinuxSystem) (builtins.attrValues imageConfigurations)
       ) [hostLinuxPkgs.pkgsStatic.qemu-user];
 
-    legacyPackages.idrQemuSshConfig = lib.concatStringsSep "\n" (lib.mapAttrsToList (name: machine: let
+    legacyPackages.idrQemuSshConfig = let
+      # The lab machine is in the network of lab VMs and has a key and an
+      # agent of its own.
+      host = labMachine: vm: name: machine: let
         cfg = machine.config;
         machineId = lib.concatStringsSep ":" (lib.genList (i: builtins.substring (i * 4) 4 cfg.idr.preset.base.id) 3);
+        # The VM's directory, which holds its key, and its agent's socket.
+        directory = lib.optionalString labMachine "lab-" + name;
+        agent = lib.optionalString labMachine "lab-" + cfg.idr.preset.base.id;
       in ''
-        Host vm-${name}
-          HostName ${cfg.idr.qemu.networkPrefix}:@WORKSPACE_ID@:${machineId}
+        Host ${vm}
+          HostName ${
+          if labMachine
+          then lab.networkPrefix cfg.idr.qemu.networkPrefix
+          else cfg.idr.qemu.networkPrefix
+        }:@WORKSPACE_ID@:${machineId}
           User root
           Port ${toString (builtins.head cfg.services.openssh.ports)}
-          IdentityAgent "''${PRJ_DATA_DIR}/@AGENT_PREFIX@-${cfg.idr.preset.base.id}.sock"
+          IdentityAgent "''${PRJ_DATA_DIR}/@AGENT_PREFIX@-${agent}.sock"
           IdentitiesOnly no
-        Match originalhost vm-${name} !final exec "${lib.getExe sshKey} add ${lib.escapeShellArgs [name cfg.idr.preset.base.id]}"
-      '')
-      machineConfigurations);
+        Match originalhost ${vm} !final exec "${lib.getExe sshKey} add ${lib.escapeShellArgs [directory agent]}"
+      '';
+    in
+      lib.concatStringsSep "\n" (
+        lib.mapAttrsToList (name: host false (lab.vm name) name) machineConfigurations
+        ++ lib.mapAttrsToList (name: host true "lab-${name}" name) labMachines
+      );
 
     process-compose.idr.settings.processes = machineProcesses;
 
     legacyPackages = {
       idrDiskoImagesScript = imageBuilders;
+      # By the VM's name, which idr-mk-images and the VM itself read by. A lab
+      # VM's are the lab flavour's, which only reading them evaluates. Every
+      # machine has an entry, so that reading one evaluates no other machine.
       idrDiskoImagesInfo =
-        lib.mapAttrs (name: machine: {
+        lib.mapAttrs' (name: _:
+          lib.nameValuePair "lab-${name}" self.idr.lab.legacyPackages.${system}.idrDiskoImagesInfo.${name})
+        (lib.optionalAttrs (!lab.enable) (self.nixosConfigurations or {}))
+        // lib.mapAttrs (name: machine: {
           metadata = machine.config.system.build.idr.meta.disko;
           builder = imageBuilders.${name}.drvPath;
         })
-        imageConfigurations;
+        (self.nixosConfigurations or {});
     };
 
     packages = lib.mapAttrs' (name: machine: let
       process = qemuProcess machine;
     in
-      lib.nameValuePair "vm-${name}" (pkgs.writeShellApplication {
-        name = "vm-${name}";
+      lib.nameValuePair (lab.vm name) (pkgs.writeShellApplication {
+        name = lab.vm name;
         text = lib.concatMapStrings (variable: "export ${lib.escapeShellArg variable}\n") (process.environment or []) + process.command;
       }))
     machineConfigurations;

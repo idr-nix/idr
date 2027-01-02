@@ -62,19 +62,20 @@ top: {lib, ...}: {
                 publish("application", "Update role secret recipients")
                 operator("nix flake update application")
 
-            def role_secret():
+            def role_secret(lab=False):
                 return operator(
-                    "nix eval --raw .#nixosConfigurations.test-machine.config.sops.secrets.api-token.sopsFile"
+                    "nix eval --raw .#" + ("idr.lab." if lab else "")
+                    + "nixosConfigurations.test-machine.config.sops.secrets.api-token.sopsFile"
                 ).strip()
 
-            def assert_host_accesses(checks, save_identity=None):
+            def assert_host_accesses(checks, save_identity=None, lab=False):
                 if save_identity is not None:
                     operator("direnv exec . bash -euo pipefail -c " + shlex.quote(
                         "sops decrypt --extract '[\"ssh_host_ed25519_key\"]' "
-                        "nix/machine/test-machine/secrets.enc.json | ssh-to-age -private-key "
+                        "nix/machine/test-machine/secrets." + ("lab" if lab else "enc") + ".json | ssh-to-age -private-key "
                         "> ~/.config/idr/" + save_identity + ".age"
                     ))
-                secret = shlex.quote(role_secret())
+                secret = shlex.quote(role_secret(lab))
                 for name, allowed in checks:
                     decrypt = (
                         "direnv exec . env -u SOPS_AGE_KEY_CMD "
@@ -129,6 +130,8 @@ top: {lib, ...}: {
                   publish("team-work", "Give the operator access to the application role")
                   operator("nix flake update team", "application")
                   operator("direnv exec . sops nix/role/some-role/secrets.enc.json", "application")
+                  # The value that lab machines read, which is no secret.
+                  operator("direnv exec . sops nix/role/some-role/secrets.lab.json", "application")
                   # The cache takes a module of IDR through the application's idr input:
                   # the machine evaluates it only if that input follows the project's.
                   role_config = (
@@ -168,14 +171,20 @@ top: {lib, ...}: {
 
               with subtest("publish external machine membership and update both repository inputs"):
                   public_key = json.loads(operator("cat nix/machine/test-machine/secrets.enc.json"))["ssh_host_ed25519_key_age_pub_unencrypted"]
+                  lab_key = json.loads(operator("cat nix/machine/test-machine/secrets.lab.json"))["ssh_host_ed25519_key_age_pub_unencrypted"]
                   member = (
                       '\n["test-machine-${machineId}"]\nsystem = true\nagePublicKey = "' + public_key
+                      + '"\nlab.agePublicKey = "' + lab_key
                       + '"\ngroups = ["role-' + role + '"]\n'
                   )
                   operator("printf %s " + shlex.quote(member) + " >> team.toml", "team-work")
                   publish("team-work", "Grant the external machine access to the role")
                   update_application()
                   assert_host_accesses([("old-host", True)])
+
+              with subtest("the machine's lab VM reads the role's lab value with its lab key"):
+                  assert role_secret(lab=True).endswith("secrets.lab.json"), role_secret(lab=True)
+                  assert_host_accesses([("lab-host", True), ("old-host", False)], save_identity="lab-host", lab=True)
 
               with subtest("export the verified repositories and synthetic identities"):
                   # Keep Git history and remote-tracking refs for subsequent pushes.

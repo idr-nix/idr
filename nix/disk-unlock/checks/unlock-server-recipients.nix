@@ -26,6 +26,9 @@ top: {lib, ...}: {
               ssh-keygen -q -t ed25519 -N "" -f .config/idr/unlock-server-ssh
               ssh-to-age -i .config/idr/unlock-server-ssh -private-key > .config/idr/unlock-server.age
               ssh-to-age < .config/idr/unlock-server-ssh.pub > .config/idr/unlock-server.age.pub
+              ssh-keygen -q -t ed25519 -N "" -f .config/idr/lab-unlock-server-ssh
+              ssh-to-age -i .config/idr/lab-unlock-server-ssh -private-key > .config/idr/lab-unlock-server.age
+              ssh-to-age < .config/idr/lab-unlock-server-ssh.pub > .config/idr/lab-unlock-server.age.pub
               cat >> team/team.toml <<EOF
               ["unlock-server-123456abcdef"]
               system = true
@@ -34,6 +37,8 @@ top: {lib, ...}: {
               port = 64998
               sshPublicKey = "$(cat .config/idr/unlock-server-ssh.pub)"
               agePublicKey = "$(cat .config/idr/unlock-server.age.pub)"
+              lab.sshPublicKey = "$(cat .config/idr/lab-unlock-server-ssh.pub)"
+              lab.agePublicKey = "$(cat .config/idr/lab-unlock-server.age.pub)"
               EOF
               printf '{"api_token":"%s"}\n' "$(head -c 32 /dev/urandom | base64)" > .config/idr/application.json
             '';
@@ -56,6 +61,7 @@ top: {lib, ...}: {
       };
 
       testScript = ''
+        import json
         import shlex
 
         def operator(command):
@@ -94,6 +100,30 @@ top: {lib, ...}: {
                 else:
                     failure = machine.fail("su - operator -c " + shlex.quote("cd project && " + decrypt + " 2>&1"), timeout=900)
                     assert "Failed to get the data key" in failure, failure
+
+        with subtest("the unlock server's lab VM takes the place of the server for lab machines, with its lab keys"):
+            for path in operator("printf '%s\\n' nix/machine/test-machine/*.lab.json").splitlines():
+                for identity in ["lab-unlock-server", "unlock-server"]:
+                    decrypt = (
+                        "direnv exec . env -u SOPS_AGE_KEY_CMD "
+                        "SOPS_AGE_KEY_FILE=\"$HOME\"/.config/idr/" + identity + ".age "
+                        "sops decrypt --output /dev/null " + shlex.quote(path)
+                    )
+                    if identity == "lab-unlock-server" and path.endswith("disk-key.lab.json"):
+                        operator(decrypt)
+                    else:
+                        failure = machine.fail("su - operator -c " + shlex.quote("cd project && " + decrypt + " 2>&1"), timeout=900)
+                        assert "Failed to get the data key" in failure, failure
+            authorized = "nixosConfigurations.test-machine.config.boot.initrd.network.ssh.authorizedKeys"
+            keys = {
+                flavour: json.loads(operator("direnv exec . nix eval --json .#" + flavour + authorized))
+                for flavour in ["", "idr.lab."]
+            }
+            server = " ".join(operator("cat ~/.config/idr/unlock-server-ssh.pub").split()[:2])
+            lab_server = " ".join(operator("cat ~/.config/idr/lab-unlock-server-ssh.pub").split()[:2])
+            in_initrd = lambda key, flavour: any(key in line for line in keys[flavour])
+            assert in_initrd(server, "") and not in_initrd(lab_server, ""), keys
+            assert in_initrd(lab_server, "idr.lab.") and not in_initrd(server, "idr.lab."), keys
       '';
     });
   };

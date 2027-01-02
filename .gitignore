@@ -31,3 +31,6 @@
 
 # cabal build state used by haskell-language-server
 dist-newstyle/
+
+# generated SOPS configuration of lab files
+/.sops.lab.yaml

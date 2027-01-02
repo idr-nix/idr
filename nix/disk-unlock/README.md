@@ -9,7 +9,8 @@ Targets, SSH settings, and encrypted disk keys come from their deploy-rs configu
 Add a system team member named `<machine-name>-<machine-id>` with the
 `unlock-server` group, its notification `hostname` and `port`, and its SSH and age
 public keys. Use `ssh_host_ed25519_key_pub_unencrypted` and
-`ssh_host_ed25519_key_age_pub_unencrypted` from that server's machine secrets.
+`ssh_host_ed25519_key_age_pub_unencrypted` from that server's machine secrets,
+and from its lab secrets for the member's `lab` keys.
 
 Update the team input in the affected projects and enter their development
 shells. IDR adds unlock-server recipients to `disk-key.enc.json` files. Other

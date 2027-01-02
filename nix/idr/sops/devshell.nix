@@ -26,9 +26,9 @@ top: {
     '';
 
   idr-rotate-keys = pkgs.writers.writeNuBin "idr-rotate-keys" ''
-    def --wrapped main [...args: string] {
-      exec idr-with-project-lock ${rotate}/bin/idr-rotate-keys ...$args
-    }
+    const name = "idr-rotate-keys"
+    const tool = "${rotate}/bin/idr-rotate-keys"
+    source ${scripts}/idr-rotation.nu
   '';
 
   idr-revoke-old-disk-keys =
@@ -73,6 +73,10 @@ in {
         name = "IDR_TEAM_JSON_FILE";
         value = pkgs.writers.writeJSON "team.json" config.idr.team;
       }
+      {
+        name = "IDR_LAB_AGE_KEY_FILE";
+        value = "${top.idr-lib.lab.files.age}";
+      }
     ];
     commands = [
       {
@@ -90,7 +94,7 @@ in {
         package = pkgs.sops;
       }
     ];
-    packages = [idr-age-key idr-setup-machine pkgs.ssh-to-age];
+    packages = [idr-age-key idr-setup-machine idr-generate-ssh-key pkgs.ssh-to-age];
     idr.additionalPaths = [pkgs.remarshal];
   };
 }

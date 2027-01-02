@@ -39,6 +39,9 @@ For HTTP-01, set
 Give the updater write access to the webroot and let the HTTP server
 traverse it.
 
+A [lab VM](../../../docs/lab-vms.md#lab-values) gets a certificate for the
+same names from the lab root, with no provider.
+
 ### Issue and update
 
 Run `idr-update-certs` in the development shell to issue missing and due

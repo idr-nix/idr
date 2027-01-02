@@ -8,6 +8,7 @@ module IDR.Connectivity.Local
     onLink,
     addressOK,
     publicAddress,
+    inWorkspace,
     discover,
     Inventory (..),
     inventory,
@@ -41,6 +42,8 @@ import Data.Time.Clock.POSIX (POSIXTime)
 import IDR.Common.File qualified as File
 import IDR.Common.Log (logLine, trySync)
 import IDR.Common.State (decodeJson)
+import IDR.Common.Workspace (Workspace)
+import IDR.Common.Workspace qualified as Workspace
 import IDR.Connectivity.Types
 import IDR.Netlink qualified as NL
 import Network.Socket (close)
@@ -135,6 +138,24 @@ discover cfg net = do
 
 checkIP :: String -> IO IP
 checkIP = maybe (fail "Expected an IP address") pure . ipAddress
+
+-- Only a local or lab VM has a workspace. No other machine looks for a peer
+-- at a workspace address.
+inWorkspace :: Config -> IO Config
+inWorkspace cfg = do
+  current <- Workspace.current
+  peers <- traverse (maybe pure place current) cfg.peers
+  pure (cfg :: Config) {peers = peers}
+  where
+    place :: Workspace -> Request -> IO Request
+    place workspace request
+      | Just text <- request.workspace =
+          checkIP text >>= \case
+            IPv6 ip ->
+              let address = toIPv6 (Workspace.place workspace (fromIPv6 ip))
+               in pure (request :: Request) {addresses = show address : request.addresses}
+            IPv4 _ -> fail "Expected an IPv6 workspace address"
+      | otherwise = pure request
 
 objectBytes :: (ToJSON a) => a -> B.ByteString
 objectBytes a = L.toStrict (encode a) <> "\n"

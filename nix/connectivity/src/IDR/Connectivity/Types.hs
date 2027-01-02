@@ -36,7 +36,8 @@ quiet = Activity mempty mempty
 
 data Group = Group {psk :: FilePath, previous :: Maybe FilePath, ports :: [Word16], setupPorts :: [Word16]} deriving (Generic, FromJSON)
 
-data Request = Request {psk :: FilePath, previous :: Maybe FilePath, ports :: [Word16], setupPorts :: [Word16], port :: Word16, lan :: Maybe Text, addresses :: [String]} deriving (Generic, FromJSON)
+-- The workspace address has zeros where a local VM has its workspace ID.
+data Request = Request {psk :: FilePath, previous :: Maybe FilePath, ports :: [Word16], setupPorts :: [Word16], port :: Word16, lan :: Maybe Text, addresses :: [String], workspace :: Maybe String} deriving (Generic, FromJSON)
 
 data StunServer = StunServer
   { name :: Text,

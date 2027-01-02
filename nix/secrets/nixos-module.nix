@@ -6,7 +6,11 @@ top: moduleArgs @ {
   options,
   ...
 }: let
-  inherit (top.idr-lib) isFileSource secretInputs;
+  inherit (top.idr-lib) isFileSource lab secretInputs;
+  # Anyone can decrypt a lab file, and a lab machine can decrypt nothing else.
+  otherFlavour =
+    lib.unique (lib.filter (file: (lab.sibling file == file) != lab.enable)
+      (map (secret: toString secret.sopsFile) (lib.attrValues (config.sops.secrets or {}))));
   isSopsSecret = source: source.sopsFile != null;
   isPrevious = source: (source.previousOf or null) != null;
   retained = lib.filterAttrs (_: isPrevious) sources;
@@ -212,6 +216,19 @@ in {
   ];
 
   options.idr = {
+    lab.enable = lib.mkOption {
+      type = lib.types.bool;
+      readOnly = true;
+      default = lab.enable;
+      defaultText = lib.literalExpression "top.idr-lib.lab.enable";
+      description = ''
+        Whether this is a lab machine: one of the project's lab flavour, which
+        reads lab files in place of the project's SOPS files and runs without
+        access to its secrets. Use it where a lab machine needs another
+        configuration, such as another provider for a key that has no lab
+        value.
+      '';
+    };
     migrateSecretGroupsOnBoot = lib.mkEnableOption "moving active private groups of runtime secrets from GIDs 400–999 to idr.privateIdRange at boot";
     secrets = lib.mkOption {
       description = ''
@@ -377,6 +394,21 @@ in {
     };
   };
   config = lib.mkMerge [
+    {
+      assertions = [
+        {
+          assertion = otherFlavour == [];
+          message =
+            if lab.enable
+            then "A lab machine reads lab files only, and not ${lib.concatStringsSep ", " otherFlavour}. Declare the secret in idr.secrets, or name its file with top.idr-lib.lab.file."
+            else "Everyone can decrypt a lab file, and this is no lab machine: ${lib.concatStringsSep ", " otherFlavour}.";
+        }
+      ];
+    }
+    (lib.mkIf lab.enable {
+      # It issues what generate.acme declares, in place of a public authority.
+      security.pki.certificateFiles = [lab.root.caCert];
+    })
     (lib.optionalAttrs (options ? idr.telemetry && options ? sops) {
       # The collector's configuration uses secrets and depends on the list
       # of sources. Claim these names independently of the secrets in use.

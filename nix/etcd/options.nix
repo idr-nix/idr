@@ -184,18 +184,39 @@ in {
         type = secret;
         description = "This host's WireGuard private key. Needed once a member has peers.";
       };
+      endpoint = mkOption {
+        type = types.raw;
+        readOnly = true;
+        description = "Where the hosts of the other members find this one through `idr.connectivity`. Give it as this host's `endpoint` in their `peers`, with the `address` of a host that has a fixed one.";
+      };
       peers = mkOption {
         default = [];
         type = types.listOf (types.submodule {
           options = {
             endpoint = {
               address = mkOption {
-                type = types.str;
-                description = "Remote host's public IPv4 or IPv6 address.";
+                type = types.nullOr types.str;
+                default = null;
+                description = "Remote host's fixed public IPv4 or IPv6 address, if it has one.";
               };
               port = mkOption {
                 type = types.port;
                 description = "Remote host's WireGuard UDP port.";
+              };
+              connectivityPort = mkOption {
+                type = types.port;
+                default = 61009;
+                description = "Remote host's `idr.connectivity.listenPort`.";
+              };
+              lan = mkOption {
+                type = types.nullOr types.raw;
+                default = null;
+                description = "Remote host's `idr.connectivity.lan.endpoint`, to find it on the local network.";
+              };
+              workspaceAddress = mkOption {
+                type = types.nullOr types.str;
+                default = null;
+                description = "Remote host's `idr.connectivity.workspaceAddress`, to find it as a local or lab VM.";
               };
             };
             pubKey = mkOption {

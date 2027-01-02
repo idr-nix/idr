@@ -11,7 +11,8 @@ idr-mk-images some-machine .data/images
 
 The command takes a machine name from `nixosConfigurations` and an optional
 destination directory. The directory must already exist; omitting it writes to
-the current directory.
+the current directory. Give `lab-some-machine` for the images of the
+machine's [lab VM](lab-vms.md), which need no access to those secrets.
 
 Each disk produces `<imageName>.<format>`, such as `disk-1.qcow2` and
 `disk-2.qcow2`. Disko's `imageName` defaults to the disk's configuration name;

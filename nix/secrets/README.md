@@ -38,7 +38,8 @@ and `reloadUnits` add systemd units to notify when the secret changes.
 ### Generate a SOPS value
 
 Set `generate` on the secret that owns the SOPS field. This machine module
-declares a password, a storage key and a signing identity.
+declares a password, a storage key, a signing identity and a token that you
+write yourself.
 
 ```nix
 top: {config, ...}: let
@@ -67,6 +68,11 @@ in {
     };
     signerPublic.publicKeyOf = s.signer;
     nextSignerPublic.nextOf = s.signerPublic;
+    providerToken = {
+      sopsFile = ./provider.enc.json;
+      key = "token";
+      lab.generate.random = {};
+    };
   };
 }
 ```
@@ -89,6 +95,10 @@ encrypted files. Commit them before deploying from other checkouts. By default
 [`idr-rotate-keys --generated`](../../docs/key-rotation.md#generated-secrets)
 replaces each value when due. Set `rotate = null` to generate a value once
 and keep it, for example when changing it requires a data migration.
+
+A [lab VM](../../docs/lab-vms.md#lab-values) reads a lab value in place of
+each, without access to the project's secrets. It is generated as `generate`
+says, or as `lab.generate` says, as for the token above.
 
 You can also declare a generated value in a [modular service](#modular-services)
 or, for a shared declaration, in a role's `flake-module.nix`. Read the

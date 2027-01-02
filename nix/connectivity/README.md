@@ -2,8 +2,9 @@
 
 Use `idr.connectivity` when a machine can move, has no stable public
 address, or needs a fallback for blocked UDP ports. A single daemon finds
-paths for the [service mesh](../mesh/README.md) and
-[clients of host etcd](../etcd/admission/README.md). On a LAN you can start
+paths for the [service mesh](../mesh/README.md), the
+[members of host etcd](../etcd/README.md#cluster-members) and
+[their clients](../etcd/admission/README.md). On a LAN you can start
 with just the machines themselves. No external service is configured by
 default.
 
@@ -324,10 +325,15 @@ in {
       inherit (grant) ports setupPorts;
       port = host.idr.connectivity.listenPort;
       addresses = ["192.0.2.11"];
+      inherit (host.idr.connectivity) workspaceAddress;
     };
   };
 }
 ```
+
+A peer needs an address, a LAN endpoint, NATS or DHT to be found at
+startup. Set `optional` for a peer that the consumer also reaches in a way
+of its own.
 
 For a generated PSK, both machines keep
 [the previous value](../secrets/README.md#keep-the-previous-value-during-rotation)
@@ -341,6 +347,25 @@ Answers there do not confirm that data is getting through. Use the
 first address in `peers.tunnel` in `/run/idr-connectivity/peers.json`
 in the uplink namespace, keeping the service’s UDP port. For a custom WireGuard interface register it under
 [`idr.network.wireguardMTU.interfaces`](../network/README.md#follow-machine-connectivity).
+
+### Local and lab VMs
+
+Started as [local](../../docs/local-vms.md) or [lab](../../docs/lab-vms.md)
+VMs, machines find each other without settings of their own. A VM looks
+for a peer at the address that the peer's VM has in the same
+[workspace](../../docs/local-networking.md). The peer's endpoint carries
+that address as `workspaceAddress`: host etcd exports it to its clients and to
+the hosts of its other members, and the example above inherits it. A machine that sets
+`idr.connectivity.lan.advertise` without `lan.interfaces` is found on the
+local network instead.
+To leave a machine's VM to the addresses you configure:
+
+```nix
+# Alpha
+top: {...}: {
+  idr.connectivity.workspaceAddress = null;
+}
+```
 
 ### Three UDP members without the service mesh
 

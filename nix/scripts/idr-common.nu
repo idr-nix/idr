@@ -6,6 +6,61 @@ def host-id [] {
   machine-id | default --empty (sys host | get hostname)
 }
 
+# Whether idr-with-lab runs this tool, for lab files: <name>.lab.<extension>
+# beside each SOPS file <name>.enc.<extension>.
+export def lab [] {
+  ($env.IDR_LAB? | default "") != ""
+}
+
+# The public age key that every lab file is encrypted for.
+export def lab-recipient [] {
+  open --raw $env.IDR_LAB_AGE_KEY_FILE | lines | parse "# public key: {recipient}" | get recipient.0
+}
+
+export def sops-infix [] {
+  if (lab) { "lab" } else { "enc" }
+}
+
+# sops matches a rule's path from the directory of its policy, so both
+# policies are in the project's root.
+export def sops-policy [] {
+  if (lab) { ".sops.lab.yaml" } else { ".sops.yaml" }
+}
+
+# The name of a secret's lab value, file#key, from that of the secret.
+export def lab-name []: string -> string {
+  $in | str replace --regex '\.enc\.([^./#]+)(#|$)' '.lab.$1$2'
+}
+
+# Tells the tool's command line that this run has replaced a value, for the
+# run for lab files that follows it: "rotate", "renew" for a certificate that
+# keeps its key, or "lab" for a run that was asked for lab files itself.
+export def report-rotated [name: string, change: string = "rotate"] {
+  let report = $env.IDR_ROTATED? | default ""
+  if $report != "" {
+    $"({name: ($name | lab-name), change: $change} | to json --raw)\n" | save --append $report
+  }
+}
+
+# Whether this run for lab files follows one that a tool made for the
+# project's own values, and was not asked for itself. IDR_LAB_FOLLOW is then
+# the file of what that run has replaced.
+export def following [] {
+  ($env.IDR_LAB_FOLLOW? | default "") != ""
+}
+
+# How the run that this one follows has replaced the value whose lab value
+# this is, so that it is replaced in the same way whatever its date.
+export def followed [name: string] {
+  if (following) { open --raw $env.IDR_LAB_FOLLOW | from json | get --optional $name }
+}
+
+# The lab flavour is the project's output idr.lab.
+export def flake-attribute [attribute: string] {
+  let prefix = if (lab) { "idr.lab." } else { "" }
+  $"($env.PRJ_ROOT)#($prefix)($attribute)"
+}
+
 export def host-data-dir [] {
   let machine_id = machine-id
   if $machine_id == "" {

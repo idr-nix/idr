@@ -7,6 +7,7 @@ top: args @ {
   ...
 }: let
   inherit (lib) mkOption types;
+  inherit (top.idr-lib) lab;
   scripts = ../../scripts;
 in {
   options.idr = {
@@ -131,7 +132,8 @@ in {
       };
     };
 
-    idr.files.".sops.yaml" = lib.mkIf (builtins.length args.config.idr.sops.creation_rules > 0) {
+    # The lab flavour's policy goes to a file of its own, which idr-with-lab writes.
+    idr.files.".sops.yaml" = lib.mkIf (!lab.enable && builtins.length args.config.idr.sops.creation_rules > 0) {
       copy = true;
       content = pkgs.writers.writeYAML ".sops.yaml" args.config.flake.idr.sops;
       postWrite = ''
@@ -151,13 +153,29 @@ in {
         // {
           creation_rules =
             builtins.map
-            (item: item.rule)
+            (item:
+              assert lib.assertMsg (lab.enable || (item.rule.path_regex or "") == "\\.lab\\.(json|yaml|bin)$" || !(lib.hasInfix lab.age.recipient (builtins.toJSON item.rule)))
+              "A SOPS creation rule names the public age key of lab files, which everyone can decrypt with: ${lab.age.recipient}. Remove it from the team and from idr.sops.creation_rules.";
+                item.rule)
             (lib.sort (a: b: a.priority > b.priority) config.idr.sops.creation_rules);
         };
 
     idr.roleDirs = ["nix/role"];
     idr.machineDirs = ["nix/machine"];
     idr.sops.creation_rules = let
+      # Anyone can decrypt a lab file: one public key takes the place of
+      # every person. A machine that is a member has a lab key of its own.
+      members = group: let
+        inGroup = lib.filter (member: builtins.elem group (member.groups or [])) (lib.attrValues top.self.lib.team);
+      in
+        if lab.enable
+        then [lab.age.recipient] ++ lib.concatMap (member: lib.optional (member ? lab.agePublicKey) member.lab.agePublicKey) inGroup
+        else lib.concatMap (member: lib.optional (member ? agePublicKey) member.agePublicKey) inGroup;
+      labFirst = 1000000;
+      own = priority:
+        if lab.enable
+        then labFirst + priority
+        else priority;
       machineRecipient = machine: let
         name = machine.config.networking.hostName or "<unnamed>";
         file = machine.config.idr.preset.base.defaultSopsFile or null;
@@ -190,14 +208,7 @@ in {
                 lib.optionalAttrs
                 (cfg.idr.preset.base.defaultSopsFile != null && lib.hasSuffix ".json" cfg.idr.preset.base.defaultSopsFile)
                 (builtins.fromJSON (builtins.readFile cfg.idr.preset.base.defaultSopsFile));
-              recipients = lib.flatten (lib.mapAttrsToList
-                (
-                  member_name: member:
-                    lib.optional
-                    (member ? groups && builtins.elem "host-${hostName}-${id}" member.groups && member ? agePublicKey)
-                    member.agePublicKey
-                )
-                top.self.lib.team);
+              recipients = members "host-${hostName}-${id}";
             in
               lib.optional hasConfig {
                 recipients = lib.unique (
@@ -209,8 +220,8 @@ in {
                     sops.ssh_host_ed25519_key_age_pub_unencrypted
                   )
                 );
-                path_regex = "^${prefix}\\/.*\\.enc\\.(json|yaml|bin)$";
-                diskKeyPathRegex = "^${prefix}\\/disk-key\\.enc\\.json$";
+                path_regex = "^${prefix}\\/.*\\.${lab.infix}\\.(json|yaml|bin)$";
+                diskKeyPathRegex = "^${prefix}\\/disk-key\\.${lab.infix}\\.json$";
                 dir = machineDir;
                 roles =
                   lib.optionals
@@ -221,11 +232,7 @@ in {
               }
           )
           (subDirectories config.idr.machineDirs));
-      unlockServerRecipients = lib.concatMap (member:
-        lib.optional
-        (builtins.elem "unlock-server" (member.groups or []) && member ? agePublicKey)
-        member.agePublicKey)
-      (lib.attrValues top.self.lib.team);
+      unlockServerRecipients = members "unlock-server";
       roles =
         lib.flatten
         (builtins.map
@@ -234,21 +241,14 @@ in {
               roleName = builtins.baseNameOf roleDir;
               prefix = lib.escape ["/" "-"] (lib.escapeRegex roleDir);
               meta = config.idr.meta.roles.${roleName} or null;
-              recipients = lib.flatten (lib.mapAttrsToList
-                (
-                  member_name: member:
-                    lib.optional
-                    (member ? groups && builtins.elem "role-${meta.name}" member.groups && member ? agePublicKey)
-                    member.agePublicKey
-                )
-                top.self.lib.team);
+              recipients = members "role-${meta.name}";
               relatedMachines = builtins.filter (machine: builtins.elem meta.name machine.roles) machines;
             in
               lib.optional (meta != null) {
                 recipients =
                   lib.unique
                   (recipients ++ (lib.flatten (builtins.map (machine: machine.recipients) relatedMachines)));
-                path_regex = "^${prefix}\\/.*\\.enc\\.(json|yaml|bin)$";
+                path_regex = "^${prefix}\\/.*\\.${lab.infix}\\.(json|yaml|bin)$";
                 name = roleName;
                 dir = roleDir;
               }
@@ -272,17 +272,22 @@ in {
       # projects that its source lists, also for a file that the machine only
       # names for others, such as for its gateway. The file keeps the
       # recipients of its directory. Files outside the project, or outside
-      # machine and role directories, follow their own rules.
+      # machine and role directories, follow their own rules. Those rules
+      # name people, whom a lab file does not have: it follows its readers.
       shared = reader: recipient: source: let
         file = projectFile source.file;
-        owner = lib.findFirst (entry: lib.hasPrefix "${entry.dir}/" file) null (machines ++ roles);
+        directory = lib.findFirst (entry: lib.hasPrefix "${entry.dir}/" file) null (machines ++ roles);
+        owner =
+          if directory == null && lab.enable
+          then {recipients = [lab.age.recipient];}
+          else directory;
         added =
           lib.optional (source.reader && recipient != null && !(builtins.elem recipient owner.recipients)) recipient
           ++ map machineRecipient source.recipientMachines;
       in
         lib.optional (file != null && owner != null && added != []) (
           # The added recipients can decrypt the whole file.
-          if builtins.elem file defaultFiles
+          if directory != null && builtins.elem file defaultFiles
           then throw "${file} is the default SOPS file of a machine, but ${reader} shares it with other machines, which could then decrypt all of it. Keep secrets shared with other machines in a file of their own."
           else {
             inherit file;
@@ -307,15 +312,28 @@ in {
           shared "a project secret" null (entry // {reader = false;}))
         (top.idr-lib.secretSopsFiles (lib.attrValues (config.idr.secrets or {})));
     in
-      lib.mapAttrsToList (file: entries: {
-        priority = 1;
+      # Plain sops can make a lab file. The machines that read it become
+      # recipients when the lab files are brought up to date. A rule of the
+      # project's own may match a lab file too and names people: in either
+      # flavour a lab file follows the rules here alone, this one last.
+      [
+        {
+          priority = labFirst - 1;
+          rule = {
+            path_regex = "\\.lab\\.(json|yaml|bin)$";
+            age = [lab.age.recipient];
+          };
+        }
+      ]
+      ++ lib.mapAttrsToList (file: entries: {
+        priority = own 1;
         rule = {
           path_regex = "^${lib.escape ["/" "-"] (lib.escapeRegex file)}$";
           age = lib.unique (lib.concatMap (entry: entry.recipients) entries);
         };
       }) (lib.groupBy (entry: entry.file) sharedFiles)
       ++ (map (machine: {
-          priority = 1;
+          priority = own 1;
           rule = {
             path_regex = machine.diskKeyPathRegex;
             age = lib.unique (machine.recipients ++ unlockServerRecipients);
@@ -327,6 +345,7 @@ in {
         path_regex,
         ...
       }: {
+        priority = own 0;
         rule = {
           inherit path_regex;
           age = recipients;

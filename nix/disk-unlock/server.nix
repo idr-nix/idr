@@ -9,6 +9,15 @@ top: {
   hasSources = cfg.sources != [];
   members = lib.filterAttrs (_: member: builtins.elem "unlock-server" (member.groups or [])) top.idr-lib.team;
   member = members.${cfg.member};
+  # What the team must name for this server's lab VM, from its lab files.
+  labKeys = let
+    file = config.idr.preset.base.defaultSopsFile or null;
+    secrets = lib.optionalAttrs (file != null && lib.hasSuffix ".json" (toString file)) (lib.importJSON file);
+  in {
+    ssh = secrets.ssh_host_ed25519_key_pub_unencrypted or null;
+    age = secrets.ssh_host_ed25519_key_age_pub_unencrypted or null;
+  };
+  bare = key: lib.concatStringsSep " " (lib.take 2 (lib.splitString " " (toString key)));
   port = member.port or 64998;
   # A socket that changes its binding needs a new unit on a live switch.
   listener = "idr-disk-unlock-${toString port}";
@@ -74,6 +83,14 @@ in {
       {
         assertion = hasSources;
         message = "Set idr.disk-unlock.server.sources to at least one client address or network.";
+      }
+      {
+        assertion = !top.idr-lib.lab.enable || labKeys.age == null || ((member.lab.agePublicKey or null) == labKeys.age && bare (member.lab.sshPublicKey or "") == bare labKeys.ssh);
+        message = ''
+          The lab VM of this unlock server has keys of its own. Give them to the team member ${cfg.member}:
+          lab.sshPublicKey = "${toString labKeys.ssh}"
+          lab.agePublicKey = "${toString labKeys.age}"
+        '';
       }
     ];
 
